@@ -94,7 +94,12 @@ def validate_graph_trainer_engine(
         errors.append(
             "it needs engine_kwargs.tpu.use_simple_fsdp=True (TorchTitan's graph trainer shards with SimpleFSDP)"
         )
-    if not options.static_micro_batch_len:
+    if options.static_micro_batch_lens and len(options.static_micro_batch_lens) > 1:
+        errors.append(
+            f"static_micro_batch_lens={list(options.static_micro_batch_lens)} has multiple tiers ({_TODO_2}); "
+            "use a single static_micro_batch_len"
+        )
+    elif not options.static_micro_batch_len and not options.static_micro_batch_lens:
         errors.append(f"it needs engine_kwargs.tpu.static_micro_batch_len ({_TODO_2})")
     if options.use_fused_linear_cross_entropy is False:
         errors.append(
@@ -116,10 +121,15 @@ def validate_graph_trainer_engine(
             errors.append("precompile_train_step with the Tokamax KDA kernels needs kda_document_budget")
         if (options.graph_trainer or {}).get("optimizer_compile") == "in_graph":
             errors.append("precompile_train_step does not support graph_trainer.optimizer_compile='in_graph'")
-    if options.gdn_row_slot_len and options.static_micro_batch_len:
-        if int(options.static_micro_batch_len) % int(options.gdn_row_slot_len) != 0:
+    single_static_len = options.static_micro_batch_len or (
+        options.static_micro_batch_lens[0]
+        if options.static_micro_batch_lens and len(options.static_micro_batch_lens) == 1
+        else None
+    )
+    if options.gdn_row_slot_len and single_static_len:
+        if int(single_static_len) % int(options.gdn_row_slot_len) != 0:
             errors.append(
-                f"static_micro_batch_len={options.static_micro_batch_len} must be a multiple of "
+                f"static_micro_batch_len={single_static_len} must be a multiple of "
                 f"gdn_row_slot_len={options.gdn_row_slot_len}"
             )
     if errors:
