@@ -239,6 +239,8 @@ def checkpoint_engine():
 
 def loopback(checkpoint_engine, schedule, inventory, tp_rank, tp_size):
     """A sender and receiver joined by an in-memory slot instead of NIXL."""
+    from verl_hardware_plugin.accelerators.neuron.weight_sync.weight_layout import plan_box, plan_buckets
+
     payloads, sizes = deque(), []
     sender, receiver = SimpleNamespace(buffer=None), SimpleNamespace(buffer=None)
 
@@ -258,18 +260,21 @@ def loopback(checkpoint_engine, schedule, inventory, tp_rank, tp_size):
 
     sender.register, sender.push = (lambda numel: register(sender, numel)), push
     receiver.register, receiver.receive = (lambda numel: register(receiver, numel)), receive
+    buckets = plan_buckets(schedule, bucket_bytes=64)
+    shapes = {name: shape for name, shape, dtype in schedule}
     engine = SimpleNamespace(
         connected=True,
+        layout=None,
+        buckets=buckets,
         schedule=schedule,
-        bucket_size=64,
         endpoints={(0, tp_rank): sender},
-        inventories={(0, tp_rank): inventory},
+        plans={(0, tp_rank): [plan_box(bucket, shapes, inventory, tp_rank, tp_size) for bucket in buckets]},
         peers={0: "localhost"},
-        spec=SimpleNamespace(rollout_tp=tp_size, replicas=1),
         export_group=object(),
         device="cpu",
         rank=0,
     )
+    engine._send_adapters = lambda weights: checkpoint_engine.NeuronNixlCheckpointEngine._send_adapters(engine, weights)
     return engine, receiver, sizes, payloads
 
 
@@ -277,7 +282,6 @@ def loopback(checkpoint_engine, schedule, inventory, tp_rank, tp_size):
 def test_adapter_only_sync_merges_into_resident_shards_without_replacing_storage(
     checkpoint_engine, monkeypatch, tp_size
 ):
-    monkeypatch.setattr(checkpoint_engine, "synchronize", lambda: None)
     monkeypatch.setattr(torch.distributed, "barrier", lambda **kwargs: None)
     initial = fake_actor(seed=0)
     base = hf_weights(initial, merged=False)
