@@ -75,7 +75,7 @@ share a host, e.g. 32 x TP=1, 16 x TP=2, or 8 x TP=4 on four `2x2x1` rollout hos
 spreads the replicas evenly over the slices the rollout replicas hold, and each engine on a host gets its own slot of
 the host's devices (`TPU_LOCAL_RANK_OFFSET`), fixed ports, its own libtpu MegaScale coordinator (and explicit 4-D
 `1,1,1,1` single-core bounds for TP=1 so both cores of every chip can run independently), and compile caches under
-`/tmp/*_tp<N>_r<replica>`. The replicas on a host must all use the same TP size. TP=8 (a whole host) and multi-host
+`/tmp/*_tp<N>_s<slot>`. The replicas on a host must all use the same TP size. TP=8 (a whole host) and multi-host
 replicas launch as before.
 
 - **Applicability (TP=1 HBM & weight sync):** each TP=1 engine stores a full model copy on one `94.74 GiB` (96 GB)
@@ -88,7 +88,7 @@ replicas launch as before.
   binding 35B's 853 BF16 staging tensors (~64.6 GiB) alongside ~35 GiB FP8 rollout weights exceeds a single v7x core's
   `94.74 GiB` HBM, so 35B TP=1 full RL weight sync requires chunked staging or `EP=1` FP8 direct receive. Each host
   running 8 x TP=1 also receives 8 full weight copies per `update_weights` sync (4x the per-host volume of 2 x TP=4 and
-  2x that of 4 x TP=2) and compiles each replica independently on cold start due to per-replica cache directories.
+  2x that of 4 x TP=2) and compiles each slot independently on cold start due to per-slot cache directories.
 
 - **Ports:** the engines of a host use `[base, base + 460)`, with base `VERL_TPU_ROLLOUT_SUBHOST_PORT_BASE`
   (default `21000`, i.e. 21000-21459). The block must stay clear of Ray's worker ports (`ray start
