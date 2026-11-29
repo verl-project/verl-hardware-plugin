@@ -656,7 +656,7 @@ def _is_tpu_tensor(t: torch.Tensor) -> bool:
     return t.device.type == "tpu"
 
 
-def _natural_block_order(blocks: set[str] | list[str]) -> list[str]:
+def natural_block_order(blocks: set[str] | list[str]) -> list[str]:
     return sorted(blocks, key=lambda b: [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", b)])
 
 
@@ -1021,7 +1021,7 @@ def plan_ep_moe_layers(
     """Rollout side: validates the zero-copy expert-parallel wire layout against ``moe_modules`` up front."""
     if not moe_modules:
         return None, "vLLM MoE layouts not found"
-    ordered_blocks = _natural_block_order(expert_blocks)
+    ordered_blocks = natural_block_order(expert_blocks)
     if len(moe_modules) != len(ordered_blocks):
         return (
             None,
@@ -1254,6 +1254,9 @@ def _join_prefix(prefix: str, leaf: str) -> str:
     return f"{prefix}.{leaf}" if prefix else leaf
 
 
+_LAYER_IDX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
+
+
 def _is_linear_quantized(mod: Any) -> bool:
     if mod is None:
         return False
@@ -1465,6 +1468,136 @@ def discover_fp8_shared_experts(
             )
         )
     return plans, ""
+
+
+def plan_fp8_shared_experts(
+    shared_plans: Sequence[Fp8SharedExpertPlan],
+    expert_blocks: set[str] | list[str],
+    moe_modules: Sequence[tuple[str, Any]],
+    global_shapes: Mapping[str, Sequence[int]],
+    tp_size: int,
+    *,
+    global_dtypes: Optional[Mapping[str, str]] = None,
+    vllm_model: Any = None,
+) -> tuple[Optional[dict[str, Fp8SharedExpertPlan]], str]:
+    """Pairs discovered FP8 ``shared_expert`` plans with trainer blocks and validates layer alignment, TP divisibility,
+    wire dtypes, and per-rank local shard shapes against live vLLM ``shared_expert`` / ``_fmd_*`` tensors up front.
+    """
+    if not shared_plans:
+        return {}, ""
+    if tp_size < 1:
+        return None, f"invalid TP size {tp_size} for FP8 shared_expert direct install"
+    ordered_blocks = natural_block_order(expert_blocks)
+    if len(moe_modules) != len(ordered_blocks):
+        return (
+            None,
+            f"vLLM has {len(moe_modules)} fused-MoE layers, the trainer sent {len(ordered_blocks)} MoE blocks",
+        )
+    block_by_moe_id = {id(m): block for block, (_, m) in zip(ordered_blocks, moe_modules, strict=True)}
+    model_sd = vllm_model.state_dict() if vllm_model is not None and hasattr(vllm_model, "state_dict") else None
+    planned: dict[str, Fp8SharedExpertPlan] = {}
+
+    for sp in shared_plans:
+        block = block_by_moe_id.get(id(sp.moe_module))
+        if block is None:
+            return None, f"vLLM's {sp.moe_name} is not in moe_modules"
+
+        block_idx = _LAYER_IDX_RE.search(block)
+        vllm_idx = _LAYER_IDX_RE.search(sp.mlp_prefix)
+        moe_idx = _LAYER_IDX_RE.search(sp.moe_name)
+        if sp.fused_moe_decode_armed:
+            if block_idx is None or vllm_idx is None or moe_idx is None:
+                return None, (
+                    f"cannot verify layer alignment for fused_moe_decode between vLLM's {sp.moe_name} "
+                    f"and trainer block {block} (missing layers.<N>)"
+                )
+            if moe_idx.group(1) != vllm_idx.group(1):
+                return None, (
+                    f"vLLM's {sp.moe_name} (layer {moe_idx.group(1)}) does not align with "
+                    f"shared_expert prefix {sp.mlp_prefix} (layer {vllm_idx.group(1)})"
+                )
+        if block_idx is not None and vllm_idx is not None and block_idx.group(1) != vllm_idx.group(1):
+            return None, f"vLLM's {sp.moe_name} (layer {vllm_idx.group(1)}) does not align with trainer block {block}"
+
+        for lin_name, lin_mod in ((sp.gate_up_module_name, sp.gate_up_module), (sp.down_module_name, sp.down_module)):
+            mod_tp = getattr(lin_mod, "tp_size", None)
+            if mod_tp is not None and int(mod_tp) != tp_size:
+                return None, f"vLLM's {lin_name} tp_size {mod_tp} != {tp_size}"
+
+        shard_specs: list[tuple[str, Optional[int], tuple[int, int]]] = [
+            (".mlp.shared_expert.gate_proj.weight", 0, (sp.local_shared_inter, sp.hidden_size)),
+            (".mlp.shared_expert.up_proj.weight", 0, (sp.local_shared_inter, sp.hidden_size)),
+            (".mlp.shared_expert.down_proj.weight", 1, (sp.hidden_size, sp.local_shared_inter)),
+        ]
+        if sp.gate_weight_key is not None:
+            shard_specs.append((".mlp.shared_expert_gate.weight", None, (1, sp.hidden_size)))
+
+        local_shapes: dict[str, tuple[int, int]] = {}
+        for sfx, tp_dim, exp_local in shard_specs:
+            t_name = block + sfx
+            got_shape = global_shapes.get(t_name)
+            if got_shape is None:
+                return None, f"{block} lacks {sfx} required by FP8 shared_expert direct install"
+            got = [int(d) for d in got_shape]
+            if len(got) != 2:
+                return None, f"{t_name} is {got}, expected 2-D tensor for FP8 shared_expert direct install"
+            if global_dtypes is not None and t_name in global_dtypes:
+                w_dt = resolve_wire_dtype(global_dtypes[t_name])
+                if w_dt is None or w_dt not in UNQUANTIZED_PARAM_DTYPES:
+                    return None, (
+                        f"{t_name} has wire dtype {global_dtypes[t_name]!r}, expected unquantized float "
+                        "for FP8 shared_expert direct install"
+                    )
+            if tp_dim is not None:
+                if got[tp_dim] % tp_size != 0:
+                    return None, f"{t_name} {got} dim {tp_dim} does not split evenly over TP={tp_size}"
+                local = list(got)
+                local[tp_dim] = got[tp_dim] // tp_size
+                local_tuple = (local[0], local[1])
+            else:
+                local_tuple = (got[0], got[1])
+            if local_tuple != exp_local:
+                exp_global = list(exp_local)
+                if tp_dim is not None:
+                    exp_global[tp_dim] *= tp_size
+                return None, (
+                    f"{t_name} {got} shards to local {local_tuple} at TP={tp_size}, "
+                    f"but vLLM's FP8 shared_expert gives local {exp_local} (global {exp_global})"
+                )
+            local_shapes[sfx] = local_tuple
+
+        local_gate = local_shapes[".mlp.shared_expert.gate_proj.weight"]
+        local_up = local_shapes[".mlp.shared_expert.up_proj.weight"]
+        local_down = local_shapes[".mlp.shared_expert.down_proj.weight"]
+        expected_live_shapes: list[tuple[str, Optional[str], tuple[int, ...]]] = [
+            (sp.gate_up_weight_key, "_fmd_w1s", (local_gate[1], local_gate[0] + local_up[0])),
+            (sp.gate_up_scale_key, "_fmd_s1s", (local_gate[0] + local_up[0],)),
+            (sp.down_weight_key, "_fmd_w2s", (local_down[1], local_down[0])),
+            (sp.down_scale_key, "_fmd_s2s", (local_down[0],)),
+        ]
+        if sp.gate_weight_key is not None:
+            expected_live_shapes.append((sp.gate_weight_key, "_fmd_wg", local_shapes[".mlp.shared_expert_gate.weight"]))
+        for param_key, fmd_attr, exp_shape in expected_live_shapes:
+            if model_sd is not None:
+                live_p = model_sd.get(param_key)
+                if not isinstance(live_p, torch.Tensor) or tuple(_local(live_p).shape) != exp_shape:
+                    got_live = tuple(_local(live_p).shape) if isinstance(live_p, torch.Tensor) else None
+                    return None, (
+                        f"vLLM's {param_key} has shape {got_live}, "
+                        f"expected {exp_shape} from local shards at TP={tp_size}"
+                    )
+            if sp.has_fmd_buffers and fmd_attr is not None:
+                live_buf = getattr(sp.moe_module, fmd_attr, None)
+                if not isinstance(live_buf, torch.Tensor) or tuple(_local(live_buf).shape) != exp_shape:
+                    got_buf = tuple(_local(live_buf).shape) if isinstance(live_buf, torch.Tensor) else None
+                    return None, (
+                        f"vLLM's {sp.moe_name}.{fmd_attr} has shape {got_buf}, "
+                        f"expected {exp_shape} from local shards at TP={tp_size}"
+                    )
+
+        planned[block] = sp
+
+    return planned, ""
 
 
 def _fresh_tpu_buffer(t: torch.Tensor) -> torch.Tensor:

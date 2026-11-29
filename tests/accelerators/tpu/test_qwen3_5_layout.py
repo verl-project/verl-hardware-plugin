@@ -1447,7 +1447,21 @@ def test_plan_and_install_fp8_shared_expert_and_fused_moe_decode(fake_vllm_torch
 
     bad_shared_shapes = {**shapes0, "model.layers.0.mlp.shared_expert.gate_proj.weight": [shared_inter * 2, HID]}
     p_bad, why_bad = qwen3_5_layout.plan_direct_install(m0, bad_shared_shapes, cfg, tp_size, 0, global_dtypes=dtypes0)
-    assert p_bad is None and "FP8 shared_expert gives" in why_bad
+    assert p_bad is None and "shards to local" in why_bad and "FP8 shared_expert gives" in why_bad
+
+    indivisible_shapes = {**shapes0, "model.layers.0.mlp.shared_expert.down_proj.weight": [HID, shared_inter + 1]}
+    p_indiv, why_indiv = qwen3_5_layout.plan_direct_install(
+        m0, indivisible_shapes, cfg, tp_size, 0, global_dtypes=dtypes0
+    )
+    assert p_indiv is None and "does not split evenly over TP=2" in why_indiv
+
+    if mode in ("fmd_buffers", "static_dispatch"):
+        unparseable_shapes = {k.replace("model.layers.0", "model.blocks.0"): v for k, v in shapes0.items()}
+        unparseable_dtypes = {k.replace("model.layers.0", "model.blocks.0"): v for k, v in dtypes0.items()}
+        p_unp, why_unp = qwen3_5_layout.plan_direct_install(
+            m0, unparseable_shapes, cfg, tp_size, 0, global_dtypes=unparseable_dtypes
+        )
+        assert p_unp is None and "cannot verify layer alignment" in why_unp
 
     bad_shared_dtype = {**dtypes0, "model.layers.0.mlp.shared_expert.gate_proj.weight": "torch.float8_e4m3fn"}
     p_bad_dt, why_bad_dt = qwen3_5_layout.plan_direct_install(

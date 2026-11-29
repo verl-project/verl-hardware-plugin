@@ -428,3 +428,112 @@ def test_write_fp8_shared_expert_updates_live_params_and_fmd_buffers_with_parity
             sp, sd, lambda k: k if k in sd else None, "model.layers.0", gate1, up1, down1, gw1, check=bad_parity.check
         )
         assert len(bad_parity.mismatched) == 1 and "_fmd_w2s" in bad_parity.mismatched[0]
+
+
+def test_plan_fp8_shared_experts_refuses_unparseable_or_mismatched_layers_when_armed():
+    """Armed ``fused_moe_decode`` layers fail closed when ``layers.<N>`` cannot be parsed on either side."""
+    model, _ = _make_nested_fmd_model(hidden=8, shared_inter=2, armed=True)
+    moe_mods = [(n, m) for n, m in model.named_modules() if hasattr(m, "w13_weight") and hasattr(m, "quant_method")]
+    plans, why = moe_weights.discover_fp8_shared_experts(model, moe_mods)
+    assert why == "" and plans is not None
+
+    def make_shapes(block: str, tp: int = 2) -> dict[str, list[int]]:
+        return {
+            f"{block}.mlp.shared_expert.gate_proj.weight": [2 * tp, 8],
+            f"{block}.mlp.shared_expert.up_proj.weight": [2 * tp, 8],
+            f"{block}.mlp.shared_expert.down_proj.weight": [8, 2 * tp],
+            f"{block}.mlp.shared_expert_gate.weight": [1, 8],
+        }
+
+    # Happy path: both sides parse layers.0.
+    planned, why = moe_weights.plan_fp8_shared_experts(
+        plans, {"model.layers.0"}, moe_mods, make_shapes("model.layers.0"), tp_size=2, vllm_model=model
+    )
+    assert why == "" and planned is not None and list(planned) == ["model.layers.0"]
+
+    # Unparseable trainer block name (no layers.<N>) -> refused when armed.
+    p, w = moe_weights.plan_fp8_shared_experts(
+        plans, {"model.blocks.0"}, moe_mods, make_shapes("model.blocks.0"), tp_size=2, vllm_model=model
+    )
+    assert p is None and "cannot verify layer alignment" in w
+
+    # Mismatched layer index -> refused.
+    p, w = moe_weights.plan_fp8_shared_experts(
+        plans, {"model.layers.1"}, moe_mods, make_shapes("model.layers.1"), tp_size=2, vllm_model=model
+    )
+    assert p is None and "does not align" in w
+
+    # Unparseable vLLM module hierarchy (model.blocks.0.mlp instead of layers.0) -> refused when armed.
+    m_blocks = torch.nn.Module()
+    m_blocks.model = torch.nn.Module()
+    m_blocks.model.blocks = torch.nn.ModuleList([model.language_model.model.layers[0]])
+    blk_moe = [(n, m) for n, m in m_blocks.named_modules() if hasattr(m, "w13_weight") and hasattr(m, "quant_method")]
+    blk_plans, blk_why = moe_weights.discover_fp8_shared_experts(m_blocks, blk_moe)
+    assert blk_why == "" and blk_plans is not None
+    p, w = moe_weights.plan_fp8_shared_experts(
+        blk_plans, {"model.layers.0"}, blk_moe, make_shapes("model.layers.0"), tp_size=2, vllm_model=m_blocks
+    )
+    assert p is None and "cannot verify layer alignment" in w
+
+
+def test_plan_fp8_shared_experts_validates_tp_divisibility_and_local_shard_shapes():
+    """``plan_fp8_shared_experts`` checks TP divisibility and live local/``_fmd_*`` shapes up front at plan time."""
+    model, routed = _make_nested_fmd_model(hidden=8, shared_inter=2, armed=True, distinct_fmd_buffers=True)
+    moe_mods = [(n, m) for n, m in model.named_modules() if hasattr(m, "w13_weight") and hasattr(m, "quant_method")]
+    plans, why = moe_weights.discover_fp8_shared_experts(model, moe_mods)
+    assert why == "" and plans is not None
+
+    base_shapes = {
+        "model.layers.0.mlp.shared_expert.gate_proj.weight": [4, 8],
+        "model.layers.0.mlp.shared_expert.up_proj.weight": [4, 8],
+        "model.layers.0.mlp.shared_expert.down_proj.weight": [8, 4],
+        "model.layers.0.mlp.shared_expert_gate.weight": [1, 8],
+    }
+
+    # Global intermediate dim not divisible by tp_size -> refused at plan time.
+    for key, bad_shape in (
+        ("model.layers.0.mlp.shared_expert.gate_proj.weight", [5, 8]),
+        ("model.layers.0.mlp.shared_expert.up_proj.weight", [5, 8]),
+        ("model.layers.0.mlp.shared_expert.down_proj.weight", [8, 5]),
+    ):
+        p, w = moe_weights.plan_fp8_shared_experts(
+            plans, {"model.layers.0"}, moe_mods, {**base_shapes, key: bad_shape}, tp_size=2, vllm_model=model
+        )
+        assert p is None and "does not split evenly over TP=2" in w
+
+    # Non-2D wire tensor -> refused at plan time.
+    p, w = moe_weights.plan_fp8_shared_experts(
+        plans,
+        {"model.layers.0"},
+        moe_mods,
+        {**base_shapes, "model.layers.0.mlp.shared_expert.gate_proj.weight": [1, 4, 8]},
+        tp_size=2,
+        vllm_model=model,
+    )
+    assert p is None and "expected 2-D" in w
+
+    # Divisible global shape whose local shard mismatches live vLLM shared_expert (e.g. replicated vs TP=2).
+    for key, bad_shape in (
+        ("model.layers.0.mlp.shared_expert.gate_proj.weight", [8, 8]),
+        ("model.layers.0.mlp.shared_expert.down_proj.weight", [8, 8]),
+        ("model.layers.0.mlp.shared_expert_gate.weight", [2, 8]),
+    ):
+        p, w = moe_weights.plan_fp8_shared_experts(
+            plans, {"model.layers.0"}, moe_mods, {**base_shapes, key: bad_shape}, tp_size=2, vllm_model=model
+        )
+        assert p is None and "shards to local" in w
+
+    # Module tp_size mismatch -> refused at plan time.
+    plans[0].gate_up_module.tp_size = 1
+    p, w = moe_weights.plan_fp8_shared_experts(
+        plans, {"model.layers.0"}, moe_mods, base_shapes, tp_size=2, vllm_model=model
+    )
+    assert p is None and "tp_size 1 != 2" in w
+    del plans[0].gate_up_module.tp_size
+
+    # Drifted live _fmd_* buffer shape -> refused at plan time.
+    routed.register_buffer("_fmd_w1s", torch.zeros(8, 2, dtype=moe_weights.FP8_MOE_DTYPE), persistent=False)
+    p, w = moe_weights.plan_fp8_shared_experts(
+        plans, {"model.layers.0"}, moe_mods, base_shapes, tp_size=2, vllm_model=model
+    )
+    assert p is None and "_fmd_w1s" in w

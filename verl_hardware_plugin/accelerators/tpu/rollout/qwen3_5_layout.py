@@ -52,7 +52,6 @@ from typing import Any, Callable, Iterator, NamedTuple, Optional
 import torch
 
 from verl_hardware_plugin.accelerators.tpu.rollout.direct_install import (
-    UNQUANTIZED_PARAM_DTYPES,
     DirectInstallLayout,
     non_moe_quantized_reason,
 )
@@ -68,15 +67,14 @@ from verl_hardware_plugin.accelerators.tpu.rollout.moe_weights import (
     Fp8SharedExpertPlan,
     MoeRequant,
     ParityCheckFn,
-    _natural_block_order,
     allowed_fp8_shared_expert_modules,
     discover_fp8_shared_experts,
     ep_quant_loader_error,
     ep_zero_copy_targets,
     format_ep_expert_weight,
     plan_ep_moe_layers,
+    plan_fp8_shared_experts,
     plan_moe_layers,
-    resolve_wire_dtype,
     write_ep_scales,
     write_experts,
     write_fp8_shared_expert,
@@ -161,7 +159,6 @@ FUSED_TARGETS = (
 _ERROR_PREFIX = "tpu-sync direct install"
 _GDN_RE = re.compile(r"^(.*\.linear_attn)\.in_proj_q\.weight$")
 _EXPERTS_RE = re.compile(r"^(.*\.mlp\.experts)\.gate_proj$")
-_LAYER_IDX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
 
 
 class Qwen3_5Dims(NamedTuple):
@@ -496,40 +493,18 @@ def plan_direct_install(
             moe_layout, expert_parallel, moe_requant = moe_plan
 
         if shared_plans:
-            ordered_blocks = _natural_block_order(expert_blocks)
-            block_by_moe_id = {id(m): block for block, (_, m) in zip(ordered_blocks, moe_modules, strict=True)}
-            for sp in shared_plans:
-                block = block_by_moe_id[id(sp.moe_module)]
-                block_idx = _LAYER_IDX_RE.search(block)
-                vllm_idx = _LAYER_IDX_RE.search(sp.mlp_prefix)
-                if block_idx is not None and vllm_idx is not None and block_idx.group(1) != vllm_idx.group(1):
-                    return None, (
-                        f"vLLM's {sp.moe_name} (layer {vllm_idx.group(1)}) does not align with trainer block {block}"
-                    )
-                expected_shared_shapes: dict[str, list[int]] = {
-                    ".mlp.shared_expert.gate_proj.weight": [sp.local_shared_inter * tp_size, sp.hidden_size],
-                    ".mlp.shared_expert.up_proj.weight": [sp.local_shared_inter * tp_size, sp.hidden_size],
-                    ".mlp.shared_expert.down_proj.weight": [sp.hidden_size, sp.local_shared_inter * tp_size],
-                }
-                if sp.gate_weight_key is not None:
-                    expected_shared_shapes[".mlp.shared_expert_gate.weight"] = [1, sp.hidden_size]
-                for sfx, exp_shape in expected_shared_shapes.items():
-                    t_name = block + sfx
-                    got_shape = global_shapes.get(t_name)
-                    if got_shape is None:
-                        return None, f"{block} lacks {sfx} required by FP8 shared_expert direct install"
-                    if list(got_shape) != exp_shape:
-                        return None, (
-                            f"{t_name} is {list(got_shape)}, vLLM's FP8 shared_expert gives {exp_shape} at TP={tp_size}"
-                        )
-                    if global_dtypes is not None and t_name in global_dtypes:
-                        w_dt = resolve_wire_dtype(global_dtypes[t_name])
-                        if w_dt is None or w_dt not in UNQUANTIZED_PARAM_DTYPES:
-                            return None, (
-                                f"{t_name} has wire dtype {global_dtypes[t_name]!r}, expected unquantized float "
-                                "for FP8 shared_expert direct install"
-                            )
-                planned_shared_experts[block] = sp
+            planned_shared, shared_why = plan_fp8_shared_experts(
+                shared_plans,
+                expert_blocks,
+                moe_modules,
+                global_shapes,
+                tp_size,
+                global_dtypes=global_dtypes,
+                vllm_model=vllm_model,
+            )
+            if planned_shared is None:
+                return None, shared_why
+            planned_shared_experts = planned_shared
     elif dims.moe_intermediate_size and dims.moe_intermediate_size % tp_size:
         return None, f"moe_intermediate_size {dims.moe_intermediate_size} does not split over TP={tp_size}"
     return (

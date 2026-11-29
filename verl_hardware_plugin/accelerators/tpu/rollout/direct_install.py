@@ -26,14 +26,12 @@ import torch
 # Unscaled floating-point parameter dtypes that ``copy_into`` may write directly; quantized dtypes (FP8, int8, FP4)
 # carry separate scale tensors and would be silently corrupted by an unscaled ``copy_``.
 UNQUANTIZED_PARAM_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-_UNQUANTIZED_LINEAR_METHODS = (
+UNQUANTIZED_LINEAR_METHODS = (
     "UnquantizedLinearMethod",
     "VllmUnquantizedLinearMethod",
     "UnquantizedEmbeddingMethod",
 )
-UNQUANTIZED_LINEAR_METHODS = _UNQUANTIZED_LINEAR_METHODS
-_QUANTIZED_WEIGHT_ATTRS = ("weight_scale", "weight_scale_inv", "weight_packed", "qweight")
-QUANTIZED_WEIGHT_ATTRS = _QUANTIZED_WEIGHT_ATTRS
+QUANTIZED_WEIGHT_ATTRS = ("weight_scale", "weight_scale_inv", "weight_packed", "qweight")
 
 # ``(sharding_spec, local_shape)`` of a tensor on one TP rank, e.g. ``(["tp", ""], [rows // tp, cols])``.
 ShardingRule = tuple[list[str], list[int]]
@@ -184,10 +182,10 @@ def non_moe_quantized_reason(
     allowed_param_keys: set[str] = set()
     for mod_name, m in allowed_quantized_modules:
         if mod_name:
-            for leaf in ("weight", *_QUANTIZED_WEIGHT_ATTRS):
+            for leaf in ("weight", *QUANTIZED_WEIGHT_ATTRS):
                 allowed_param_keys.add(f"{mod_name}.{leaf}")
         if not isinstance(m, torch.nn.Module):
-            for attr in ("weight", *_QUANTIZED_WEIGHT_ATTRS):
+            for attr in ("weight", *QUANTIZED_WEIGHT_ATTRS):
                 t = getattr(m, attr, None)
                 if isinstance(t, torch.Tensor):
                     skip_param_ids.add(id(t))
@@ -195,9 +193,9 @@ def non_moe_quantized_reason(
         if id(m) in skip_ids:
             continue
         qm = getattr(m, "quant_method", None)
-        if qm is not None and hasattr(m, "weight") and type(qm).__name__ not in _UNQUANTIZED_LINEAR_METHODS:
+        if qm is not None and hasattr(m, "weight") and type(qm).__name__ not in UNQUANTIZED_LINEAR_METHODS:
             return f"vLLM's non-expert {name or type(m).__name__} uses quantized method {type(qm).__name__}"
-        for attr in _QUANTIZED_WEIGHT_ATTRS:
+        for attr in QUANTIZED_WEIGHT_ATTRS:
             if isinstance(getattr(m, attr, None), torch.Tensor):
                 return f"vLLM's non-expert {name or type(m).__name__} has {attr}"
     named_params = (
