@@ -975,9 +975,9 @@ def test_trainer_fp8_expert_parallel_matches_vllm_torchtpu_reference(block_size,
         assert t._tpu_sync_owned and t._tpu_sync_keep_dtype
 
     ref = _requantized_reference(
-        full[f"{EXPERTS}.gate_up_proj"][:, :inter],
-        full[f"{EXPERTS}.gate_up_proj"][:, inter:],
-        full[f"{EXPERTS}.down_proj"],
+        full[f"{EXPERTS}.gate_up_proj"][:, :inter].to(torch.bfloat16),
+        full[f"{EXPERTS}.gate_up_proj"][:, inter:].to(torch.bfloat16),
+        full[f"{EXPERTS}.down_proj"].to(torch.bfloat16),
         block_size=block_size,
     )
     _assert_bits_equal(w13, ref["w13_weight"], "w13_weight")

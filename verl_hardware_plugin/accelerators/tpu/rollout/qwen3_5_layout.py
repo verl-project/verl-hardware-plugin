@@ -238,8 +238,11 @@ def make_tpu_sync_local_layout(
                 for name in [n for n in chunk if n.endswith(ep.hf)]:
                     prefix = name[: -len(ep.hf)]
                     hf_tensor = chunk.pop(name)
-                    ep_tensor, scale = format_ep_expert_weight(hf_tensor, ep.kind, wire_quant)
-                    del hf_tensor
+                    # Match TrainerWeights._export_ep_tensor: round FP32 master weights to bf16 before FP8
+                    # quantization so sub-bf16 updates do not coherently flip FP8 half-ULP midpoint ties.
+                    base = hf_tensor.to(torch.bfloat16) if wire_quant is not None else hf_tensor
+                    ep_tensor, scale = format_ep_expert_weight(base, ep.kind, wire_quant)
+                    del base, hf_tensor
                     ep_tensor._tpu_sync_owned = True
                     if scale is not None:
                         ep_tensor._tpu_sync_keep_dtype = True
