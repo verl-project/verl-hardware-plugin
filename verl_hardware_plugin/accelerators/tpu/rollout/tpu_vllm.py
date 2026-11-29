@@ -246,11 +246,14 @@ def subhost_engine_env(slot: int, devices_per_engine: int, replica_rank: int) ->
         # per-launch engine ID groups the engine's TP workers for StartSession serialization.
         SUBHOST_OWNER_ENV: _CONTROLLER_ID,
         SUBHOST_ENGINE_ID_ENV: f"{_CONTROLLER_ID}:slot{slot}:r{replica_rank}:{uuid.uuid4().hex[:8]}",
-        # Compile caches of their own: a cache keyed by the replica alone hands one TP size's executables to another
-        # ("local device count is 0" when a TP=8 engine loaded TP=4 executables).
-        "VLLM_CACHE_ROOT": f"/tmp/vllm_cache_tp{devices_per_engine}_r{replica_rank}",
-        "TORCHINDUCTOR_CACHE_DIR": f"/tmp/inductor_cache_tp{devices_per_engine}_r{replica_rank}",
-        "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": f"/tmp/tpu_tier3_tp{devices_per_engine}_r{replica_rank}",
+        # Compile caches of their own: key by TP size and local host slot (not global replica_rank).
+        # Keying by replica alone handed one TP size's executables to another ("local device count is 0" when a TP=8
+        # engine loaded TP=4 executables). At TP=1 on TPU 7x, even slots (0, 2, 4, 6) have PJRT device id 0 while odd
+        # slots (1, 3, 5, 7) have device id 1, so keying by global replica_rank breaks warm-cluster reuse whenever Ray
+        # schedules a replica onto a slot of opposite parity; keying by slot keeps caches per physical device binding.
+        "VLLM_CACHE_ROOT": f"/tmp/vllm_cache_tp{devices_per_engine}_s{slot}",
+        "TORCHINDUCTOR_CACHE_DIR": f"/tmp/inductor_cache_tp{devices_per_engine}_s{slot}",
+        "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": f"/tmp/tpu_tier3_tp{devices_per_engine}_s{slot}",
     }
     if devices_per_engine == 1:
         # Standalone WORLD_SIZE=1 falls back to torch_tpu's 3-D "1,1,1" default bounds, which opens an entire

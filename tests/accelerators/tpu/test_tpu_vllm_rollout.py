@@ -401,7 +401,7 @@ def test_replica_gives_engines_on_one_host_disjoint_devices_and_ports(tpu_vllm, 
 
     assert [int(env["TPU_LOCAL_RANK_OFFSET"]) for env in envs] == [slot * chips for slot in range(per_host)]
     seen_ports = set()
-    for replica, env in zip(replicas, envs, strict=True):
+    for slot, (replica, env) in enumerate(zip(replicas, envs, strict=True)):
         assert env["FROM_UPSTREAM"] == "1"
         assert env["TORCH_TPU_TOPOLOGY"] == topology
         assert env["DEBUG_TPU_LOCAL_RANK_OFFSET"] == env["TPU_LOCAL_RANK_OFFSET"]
@@ -443,7 +443,7 @@ def test_replica_gives_engines_on_one_host_disjoint_devices_and_ports(tpu_vllm, 
             ("TORCHINDUCTOR_CACHE_DIR", "/tmp/inductor_cache"),
             ("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT", "/tmp/tpu_tier3"),
         ):
-            assert env[name] == f"{prefix}_tp{chips}_r{replica.replica_rank}"
+            assert env[name] == f"{prefix}_tp{chips}_s{slot}"
         ports = _engine_ports(env, chips)
         assert all(21000 <= port < 22000 for port in ports)  # clear of Ray's worker ports and the ephemeral range
         assert seen_ports.isdisjoint(ports)
@@ -453,6 +453,19 @@ def test_replica_gives_engines_on_one_host_disjoint_devices_and_ports(tpu_vllm, 
     # A restarted engine reusing the same slot gets a fresh engine ID so StartSession coordination files never collide.
     restarted = tpu_vllm.subhost_engine_env(slot=0, devices_per_engine=chips, replica_rank=0)
     assert restarted[tpu_vllm.SUBHOST_ENGINE_ID_ENV] not in engine_ids
+
+
+def test_subhost_compile_caches_key_by_slot_not_replica_rank(tpu_vllm):
+    # At TP=1 on TPU 7x, even and odd slots bind to different local PJRT device ids (0 vs 1).
+    # Moving the same global replica_rank across even/odd slots on a warm host must not share compile caches,
+    # while a different replica_rank landing on the same physical slot reuses that slot's cache.
+    cache_keys = ("VLLM_CACHE_ROOT", "TORCHINDUCTOR_CACHE_DIR", "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT")
+    even_r0 = tpu_vllm.subhost_engine_env(slot=0, devices_per_engine=1, replica_rank=0)
+    odd_r0 = tpu_vllm.subhost_engine_env(slot=1, devices_per_engine=1, replica_rank=0)
+    even_r7 = tpu_vllm.subhost_engine_env(slot=0, devices_per_engine=1, replica_rank=7)
+    for key in cache_keys:
+        assert even_r0[key] != odd_r0[key]
+        assert even_r0[key] == even_r7[key]
 
 
 def test_replica_rejects_more_engines_than_a_host_holds(tpu_vllm):
