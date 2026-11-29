@@ -740,9 +740,13 @@ class TPUSyncWorkerMixin:
         for target_suffix, src_suffixes in fused_targets:
             primary_src = src_suffixes[0]
             for name in list(self._tpu_sync_staging.keys()):
+                if name in consumed_staging:
+                    continue
                 if name.endswith(primary_src):
                     layer_prefix = name[: -len(primary_src)]
                     layer_src_keys = [layer_prefix + s for s in src_suffixes]
+                    if any(sk in consumed_staging for sk in layer_src_keys):
+                        continue
                     if all(sk in self._tpu_sync_staging for sk in layer_src_keys):
                         resolved_key = find_model_key(layer_prefix + target_suffix)
                         if resolved_key is not None:

@@ -69,3 +69,35 @@ def test_custom_table():
     assert (sel.layout.name, sel.plan, sel.reasons) == ("b", "plan-b", ["a refused"])
     with pytest.raises(AttributeError):  # frozen
         table[0].name = "x"
+
+
+def test_non_moe_quantized_reason_allowed_modules():
+    """``allowed_quantized_modules`` exempts only validated quantized modules while rejecting all others."""
+    VllmFp8LinearMethodTPU = type("VllmFp8LinearMethodTPU", (), {})
+
+    class _Fp8Linear(torch.nn.Module):
+        def __init__(self, n_in, n_out):
+            super().__init__()
+            self.quant_method = VllmFp8LinearMethodTPU()
+            self.weight = torch.nn.Parameter(torch.zeros(n_in, n_out, dtype=torch.float8_e4m3fn), requires_grad=False)
+            self.weight_scale = torch.nn.Parameter(torch.ones(n_out, dtype=torch.float32), requires_grad=False)
+
+    model = torch.nn.Module()
+    model.shared_expert = torch.nn.Module()
+    model.shared_expert.gate_up_proj = _Fp8Linear(4, 8)
+    model.shared_expert.down_proj = _Fp8Linear(4, 4)
+    model.other = torch.nn.Linear(4, 4, bias=False)
+
+    assert "VllmFp8LinearMethodTPU" in direct_install.non_moe_quantized_reason(model)
+    allowed = [
+        ("shared_expert.gate_up_proj", model.shared_expert.gate_up_proj),
+        ("shared_expert.down_proj", model.shared_expert.down_proj),
+    ]
+    assert direct_install.non_moe_quantized_reason(model, allowed_quantized_modules=allowed) == ""
+
+    # Any other quantized non-expert module or parameter is still rejected.
+    model.other.register_parameter("weight_scale", torch.nn.Parameter(torch.ones(4), requires_grad=False))
+    assert "has weight_scale" in direct_install.non_moe_quantized_reason(model, allowed_quantized_modules=allowed)
+    del model.other._parameters["weight_scale"]
+    model.other.weight = torch.nn.Parameter(torch.zeros(4, 4, dtype=torch.float8_e4m3fn), requires_grad=False)
+    assert "quantized dtype" in direct_install.non_moe_quantized_reason(model, allowed_quantized_modules=allowed)

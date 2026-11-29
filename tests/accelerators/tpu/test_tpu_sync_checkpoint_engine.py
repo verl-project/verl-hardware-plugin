@@ -3087,3 +3087,278 @@ def test_weight_sync_fails_the_step_when_a_cached_transfer_hangs(fake_tpu_sync, 
         if fake_tpu_sync.transfer_gate is not None:
             fake_tpu_sync.transfer_gate.set()
         fake_tpu_sync.transfer_gate = None
+
+
+@pytest.mark.parametrize("static_dispatch", [False, True])
+def test_qwen3_5_ep_fp8_fused_moe_decode_end_to_end(fake_tpu_sync, worker_ext, static_dispatch):
+    """End-to-end ``update_tpu_sync_weights`` for Qwen3.5 ``TP=2 (EP=2)`` FP8 + ``FUSED_MOE_DECODE_KERNEL=1`` (both
+    ``main`` ``_fmd_*`` buffers and PR #3648 static dispatch): auto-discovers ``moe_quant``, skips consumed FP8
+    ``shared_expert`` in Step 1 ``fused_targets``, passes ``verify_parity='all'`` on step 0, updates live params and
+    ``_fmd_*`` buffers on step 1, and catches ``_fmd_*`` / FP8 corruption via ``TPUSyncParityError``."""
+    from verl_hardware_plugin.accelerators.tpu.engines.weight_export import TrainerWeights
+    from verl_hardware_plugin.accelerators.tpu.rollout import moe_weights, qwen3_5_layout
+
+    VllmFp8MoEMethodTPU = type("VllmFp8MoEMethodTPU", (), {"_tpu_activation_str": "silu"})
+    VllmFp8LinearMethodTPU = type("VllmFp8LinearMethodTPU", (), {})
+    UnquantizedLinearMethod = type("UnquantizedLinearMethod", (), {})
+
+    tp = trainer_ranks = 2
+    nk, nv, hk, hv, conv_k = 2, 4, 4, 4, 4
+    k_dim, v_dim, hid = nk * hk, nv * hv, 8
+    num_experts, moe_inter, shared_inter = 4, 4, 4
+    local_e, local_sh = num_experts // tp, shared_inter // tp
+    cfg = SimpleNamespace(
+        model_type="qwen3_5_moe_text",
+        linear_num_key_heads=nk,
+        linear_num_value_heads=nv,
+        linear_key_head_dim=hk,
+        linear_value_head_dim=hv,
+        moe_intermediate_size=moe_inter,
+        num_experts=num_experts,
+        hidden_size=hid,
+    )
+    prefix = "model.layers.0"
+
+    def make_raw(seed):
+        g = torch.Generator().manual_seed(seed)
+
+        def rand(*shape):
+            return torch.randn(*shape, generator=g, dtype=torch.bfloat16)
+
+        return {
+            f"{prefix}.linear_attn.in_proj_qkv.weight": rand(2 * k_dim + v_dim, hid),
+            f"{prefix}.linear_attn.in_proj_z.weight": rand(v_dim, hid),
+            f"{prefix}.linear_attn.in_proj_b.weight": rand(nv, hid),
+            f"{prefix}.linear_attn.in_proj_a.weight": rand(nv, hid),
+            f"{prefix}.linear_attn.conv1d.weight": rand(2 * k_dim + v_dim, 1, conv_k),
+            f"{prefix}.linear_attn.A_log": rand(nv),
+            f"{prefix}.linear_attn.dt_bias": rand(nv),
+            f"{prefix}.linear_attn.out_proj.weight": rand(hid, v_dim),
+            f"{prefix}.mlp.gate.weight": rand(num_experts, hid),
+            f"{prefix}.mlp.experts.gate_up_proj": rand(num_experts, 2 * moe_inter, hid),
+            f"{prefix}.mlp.experts.down_proj": rand(num_experts, hid, moe_inter),
+            f"{prefix}.mlp.shared_expert.gate_proj.weight": rand(shared_inter, hid),
+            f"{prefix}.mlp.shared_expert.up_proj.weight": rand(shared_inter, hid),
+            f"{prefix}.mlp.shared_expert.down_proj.weight": rand(hid, shared_inter),
+            f"{prefix}.mlp.shared_expert_gate.weight": rand(1, hid),
+        }
+
+    def make_vllm_model(raw, rank):
+        def rank_rows(t, start, length):
+            per = length // tp
+            return t[start + rank * per : start + (rank + 1) * per]
+
+        root = nn.Module()
+        root.model = nn.Module()
+        layer0 = nn.Module()
+
+        gdn = nn.Module()
+        gdn.tp_size = tp
+        gdn.tp_rank = rank
+        qkv, conv = raw[f"{prefix}.linear_attn.in_proj_qkv.weight"], raw[f"{prefix}.linear_attn.conv1d.weight"]
+        qkvz = torch.cat(
+            [
+                rank_rows(qkv, 0, k_dim),
+                rank_rows(qkv, k_dim, k_dim),
+                rank_rows(qkv, 2 * k_dim, v_dim),
+                rank_rows(raw[f"{prefix}.linear_attn.in_proj_z.weight"], 0, v_dim),
+            ],
+            dim=0,
+        )
+        gdn.in_proj_qkvz = nn.Module()
+        gdn.in_proj_qkvz._tpu_weight_flipped = True
+        gdn.in_proj_qkvz.weight = nn.Parameter(qkvz.T.contiguous(), requires_grad=False)
+        ba = torch.cat(
+            [
+                rank_rows(raw[f"{prefix}.linear_attn.in_proj_b.weight"], 0, nv),
+                rank_rows(raw[f"{prefix}.linear_attn.in_proj_a.weight"], 0, nv),
+            ],
+            dim=0,
+        )
+        gdn.in_proj_ba = nn.Module()
+        gdn.in_proj_ba._tpu_weight_flipped = True
+        gdn.in_proj_ba.weight = nn.Parameter(ba.T.contiguous(), requires_grad=False)
+        gdn.conv1d = nn.Module()
+        gdn.conv1d.weight = nn.Parameter(
+            torch.cat(
+                [rank_rows(conv, 0, k_dim), rank_rows(conv, k_dim, k_dim), rank_rows(conv, 2 * k_dim, v_dim)], dim=0
+            ),
+            requires_grad=False,
+        )
+        gdn.A_log = nn.Parameter(rank_rows(raw[f"{prefix}.linear_attn.A_log"], 0, nv).clone(), requires_grad=False)
+        gdn.dt_bias = nn.Parameter(rank_rows(raw[f"{prefix}.linear_attn.dt_bias"], 0, nv).clone(), requires_grad=False)
+        v_per = v_dim // tp
+        gdn.out_proj = nn.Module()
+        gdn.out_proj._tpu_weight_flipped = True
+        gdn.out_proj.weight = nn.Parameter(
+            raw[f"{prefix}.linear_attn.out_proj.weight"][:, rank * v_per : (rank + 1) * v_per].T.contiguous(),
+            requires_grad=False,
+        )
+        layer0.linear_attn = gdn
+
+        mlp = nn.Module()
+        mlp.gate = nn.Module()
+        mlp.gate._tpu_weight_flipped = True
+        mlp.gate.weight = nn.Parameter(raw[f"{prefix}.mlp.gate.weight"].T.contiguous(), requires_grad=False)
+
+        e_sl = slice(rank * local_e, (rank + 1) * local_e)
+        quant = moe_weights.ExpertWireQuant(moe_weights.FP8_MOE_DTYPE, None)
+        q_w13, s_w13 = moe_weights.format_ep_expert_weight(
+            raw[f"{prefix}.mlp.experts.gate_up_proj"][e_sl], "w13", quant
+        )
+        q_w2, s_w2 = moe_weights.format_ep_expert_weight(raw[f"{prefix}.mlp.experts.down_proj"][e_sl], "w2", quant)
+        qm = VllmFp8MoEMethodTPU()
+        qm._fused_moe_decode_op = object()
+        if static_dispatch:
+            qm._fused_moe_decode_qm_static_dispatch = True
+        routed = nn.Module()
+        routed.quant_method = qm
+        routed.use_ep = True
+        routed.ep_size = tp
+        routed.ep_rank = rank
+        routed.global_num_experts = num_experts
+        routed.local_num_experts = local_e
+        routed.w13_weight = nn.Parameter(q_w13.clone(), requires_grad=False)
+        routed.w13_weight_scale_inv = nn.Parameter(s_w13.unsqueeze(2).clone(), requires_grad=False)
+        routed.w2_weight = nn.Parameter(q_w2.clone(), requires_grad=False)
+        routed.w2_weight_scale_inv = nn.Parameter(s_w2.unsqueeze(2).clone(), requires_grad=False)
+        runner = nn.Module()
+        runner.routed_experts = routed
+        mlp.experts = runner
+
+        s_sl = slice(rank * local_sh, (rank + 1) * local_sh)
+        gu_q, gu_s = moe_weights.quantize_fp8_linear_kmajor(
+            torch.cat(
+                [
+                    raw[f"{prefix}.mlp.shared_expert.gate_proj.weight"][s_sl],
+                    raw[f"{prefix}.mlp.shared_expert.up_proj.weight"][s_sl],
+                ],
+                dim=0,
+            )
+        )
+        dn_q, dn_s = moe_weights.quantize_fp8_linear_kmajor(
+            raw[f"{prefix}.mlp.shared_expert.down_proj.weight"][:, s_sl]
+        )
+        shared = nn.Module()
+        shared.gate_up_proj = nn.Module()
+        shared.gate_up_proj.quant_method = VllmFp8LinearMethodTPU()
+        shared.gate_up_proj._tpu_weight_flipped = True
+        shared.gate_up_proj.weight = nn.Parameter(gu_q, requires_grad=False)
+        shared.gate_up_proj.weight_scale = nn.Parameter(gu_s, requires_grad=False)
+        shared.down_proj = nn.Module()
+        shared.down_proj.quant_method = VllmFp8LinearMethodTPU()
+        shared.down_proj._tpu_weight_flipped = True
+        shared.down_proj.weight = nn.Parameter(dn_q, requires_grad=False)
+        shared.down_proj.weight_scale = nn.Parameter(dn_s, requires_grad=False)
+        mlp.shared_expert = shared
+
+        sg = nn.Module()
+        sg.quant_method = UnquantizedLinearMethod()
+        sg.weight = nn.Parameter(raw[f"{prefix}.mlp.shared_expert_gate.weight"].clone(), requires_grad=False)
+        mlp.shared_expert_gate = sg
+
+        if not static_dispatch:
+            # Distinct buffer clones simulate torch_tpu storage rebinding (must update both params and buffers).
+            routed.register_buffer("_fmd_w1s", shared.gate_up_proj.weight.data.clone(), persistent=False)
+            routed.register_buffer("_fmd_s1s", shared.gate_up_proj.weight_scale.data.clone(), persistent=False)
+            routed.register_buffer("_fmd_w2s", shared.down_proj.weight.data.clone(), persistent=False)
+            routed.register_buffer("_fmd_s2s", shared.down_proj.weight_scale.data.clone(), persistent=False)
+            routed.register_buffer("_fmd_wg", sg.weight.data.clone(), persistent=False)
+
+        layer0.mlp = mlp
+        root.model.layers = nn.ModuleList([layer0])
+        return root
+
+    def make_sampler(rank, model):
+        sampler = _make_sampler(worker_ext, rank, tp, model)
+        sampler.vllm_config.model_config.hf_text_config = cfg
+        return sampler
+
+    def make_trainer_weights(raw):
+        def _factory(_rank):
+            return TrainerWeights(
+                {k: v.clone() for k, v in raw.items()},
+                [],
+                "cpu",
+                local_transform=qwen3_5_layout.make_tpu_sync_local_layout(cfg),
+                rollout_expert_parallel=True,
+            )
+
+        return _factory
+
+    raw0 = make_raw(seed=11)
+    models = [make_vllm_model(raw0, r) for r in range(tp)]
+    samplers = [make_sampler(r, m) for r, m in enumerate(models)]
+    engines = [_trainer_engine(r, verify_parity="all", receive_into_vllm="off") for r in range(trainer_ranks)]
+    current_raw = {"v": raw0}
+    manager, _ = _make_manager(
+        engines,
+        lambda rank: make_trainer_weights(current_raw["v"])(rank),
+        samplers,
+        [],
+        verify_parity="all",
+        receive_into_vllm="off",
+    )
+
+    # Step 0: auto-discovery enables EP FP8 + fused_moe_decode direct install; exact + norm parity pass!
+    asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=0))
+    assert all(s._tpu_sync_layout is qwen3_5_layout.LAYOUT and not s._tpu_sync_use_vllm_loaders for s in samplers)
+    assert all(s._tpu_sync_plan.moe_layout == moe_weights.MOE_LAYOUT_TPU_EP_QUANT for s in samplers)
+    assert all(list(s._tpu_sync_plan.shared_experts) == [prefix] for s in samplers)
+
+    # Step 1: updated weights flow cleanly to live FP8 shared_expert params, routed experts, and all 5 _fmd_* buffers.
+    raw1 = make_raw(seed=29)
+    current_raw["v"] = raw1
+    asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=1))
+    for r, m in enumerate(models):
+        s_sl = slice(r * local_sh, (r + 1) * local_sh)
+        ref_gu_q, ref_gu_s = moe_weights.quantize_fp8_linear_kmajor(
+            torch.cat(
+                [
+                    raw1[f"{prefix}.mlp.shared_expert.gate_proj.weight"][s_sl],
+                    raw1[f"{prefix}.mlp.shared_expert.up_proj.weight"][s_sl],
+                ],
+                dim=0,
+            )
+        )
+        ref_dn_q, ref_dn_s = moe_weights.quantize_fp8_linear_kmajor(
+            raw1[f"{prefix}.mlp.shared_expert.down_proj.weight"][:, s_sl]
+        )
+        sh = m.model.layers[0].mlp.shared_expert
+        sg = m.model.layers[0].mlp.shared_expert_gate
+        routed = m.model.layers[0].mlp.experts.routed_experts
+        assert torch.equal(sh.gate_up_proj.weight.view(torch.uint8), ref_gu_q.view(torch.uint8))
+        assert torch.equal(sh.gate_up_proj.weight_scale.view(torch.int32), ref_gu_s.view(torch.int32))
+        assert torch.equal(sh.down_proj.weight.view(torch.uint8), ref_dn_q.view(torch.uint8))
+        assert torch.equal(sh.down_proj.weight_scale.view(torch.int32), ref_dn_s.view(torch.int32))
+        assert torch.equal(sg.weight, raw1[f"{prefix}.mlp.shared_expert_gate.weight"])
+        if not static_dispatch:
+            assert torch.equal(routed._fmd_w1s.view(torch.uint8), ref_gu_q.view(torch.uint8))
+            assert torch.equal(routed._fmd_s1s.view(torch.int32), ref_gu_s.view(torch.int32))
+            assert torch.equal(routed._fmd_w2s.view(torch.uint8), ref_dn_q.view(torch.uint8))
+            assert torch.equal(routed._fmd_s2s.view(torch.int32), ref_dn_s.view(torch.int32))
+            assert torch.equal(routed._fmd_wg, raw1[f"{prefix}.mlp.shared_expert_gate.weight"])
+
+    # Corrupting _fmd_s1s (main) or shared_expert.down_proj.weight (static dispatch) fails step-0 exact parity.
+    fake_tpu_sync.registry_state = TpuSyncRendezvousState()
+    fake_tpu_sync.registry = _FakeActorHandle(fake_tpu_sync.registry_state)
+    bad_models = [make_vllm_model(raw0, r) for r in range(tp)]
+    if not static_dispatch:
+        bad_models[1].model.layers[0].mlp.experts.routed_experts._fmd_s1s[0] += 1.0
+        err_pat = r"_fmd_s1s"
+    else:
+        bad_w = bad_models[1].model.layers[0].mlp.shared_expert.down_proj.weight.data
+        bad_w[0, 0] = torch.tensor(-float(bad_w[0, 0].float().item()) - 4.0, dtype=moe_weights.FP8_MOE_DTYPE)
+        err_pat = r"shared_expert\.down_proj\.weight"
+    bad_samplers = [make_sampler(r, m) for r, m in enumerate(bad_models)]
+    bad_engines = [_trainer_engine(r, verify_parity="exact", receive_into_vllm="off") for r in range(trainer_ranks)]
+    bad_manager, _ = _make_manager(
+        bad_engines,
+        make_trainer_weights(raw0),
+        bad_samplers,
+        [],
+        verify_parity="exact",
+        receive_into_vllm="off",
+    )
+    with pytest.raises(parity.TPUSyncParityError, match=err_pat):
+        asyncio.run(tpu_sync_engine.update_tpu_sync_weights(bad_manager, global_steps=0))
