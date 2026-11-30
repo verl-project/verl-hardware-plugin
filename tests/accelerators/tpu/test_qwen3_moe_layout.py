@@ -454,7 +454,11 @@ def test_qwen3_moe_trainer_quantized_ep_zero_copy():
         for layer in LAYERS:
             w13_ref, w2_ref = _vllm_reference(hf, layer, tp_rank, tp_size, padded=False, expert_parallel=True)
             inter = w2_ref.shape[-1]
-            ref = q35._requantized_reference(w13_ref[:, :inter], w13_ref[:, inter:], w2_ref)
+            ref = q35._requantized_reference(
+                w13_ref[:, :inter].to(torch.bfloat16),
+                w13_ref[:, inter:].to(torch.bfloat16),
+                w2_ref.to(torch.bfloat16),
+            )
             for leaf, expected in ref.items():
                 q35._assert_bits_equal(
                     model_sd[f"{layer}.mlp.experts.{leaf}"], expected, f"rank {tp_rank} {layer} {leaf}"
