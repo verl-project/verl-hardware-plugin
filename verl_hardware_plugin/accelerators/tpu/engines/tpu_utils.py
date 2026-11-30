@@ -1656,6 +1656,41 @@ def pack_micro_batches_into_bins(
     return mbs, mb_indices
 
 
+def log_micro_batch_fill(
+    data: TensorDict, num_micro_batches: int, static_len: int, dp_group: Any, tag: str = ""
+) -> Optional[float]:
+    """Logs one line on global rank 0: micro-batches per rank and the real-token fill of the static rows.
+
+    ``fill = real tokens of the whole DP mini-batch / (dp * micro-batches * static_len)``. The global token count comes
+    from the ``global_token_num`` the actor worker all-gathers for every mini-batch; without it (forward-only passes)
+    one CPU all-reduce over ``dp_group`` sums the ranks' tokens. Returns the fill ratio (``None`` without a row length).
+    """
+    if static_len <= 0 or not getattr(data["input_ids"], "is_nested", False):
+        return None
+    dist_on = dp_group is not None and torch.distributed.is_initialized()
+    dp_size = torch.distributed.get_world_size(dp_group) if dist_on else 1
+    local_tokens = int(data["input_ids"].offsets()[-1])
+    global_lengths = tu.get_non_tensor_data(data=data, key="global_token_num", default=None)
+    global_lengths = getattr(global_lengths, "data", global_lengths)
+    if isinstance(global_lengths, list | tuple) and global_lengths:
+        global_tokens = int(sum(int(x) for x in global_lengths))
+    elif dist_on and dp_size > 1:
+        t_tok = torch.tensor([local_tokens], dtype=torch.int64)
+        torch.distributed.all_reduce(t_tok, op=torch.distributed.ReduceOp.SUM, group=dp_group)
+        global_tokens = int(t_tok.item())
+    else:
+        global_tokens = local_tokens
+    rows = dp_size * max(1, int(num_micro_batches))
+    fill = global_tokens / (rows * static_len)
+    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        print(
+            f"[tpu_pack] {tag} micro_batches/rank={num_micro_batches} "
+            f"dp={dp_size} seqs/rank0={len(data)} real_tokens={global_tokens} row_len={static_len} fill={fill:.3f}",
+            flush=True,
+        )
+    return fill
+
+
 def install_tpu_attention(modules: Any, use_splash: bool) -> int:
     """Run TPU attention for every ``inner_attention``: torchtitan's ``SplashAttention`` or ``TPUVarlenAttention``.
 
