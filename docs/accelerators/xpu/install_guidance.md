@@ -67,8 +67,7 @@ An older `VERL_REF` is rejected by a check at the end of the build.
 
 For an existing Python 3.12 environment. The plugin's `xpu` extra pins the Intel build of torch and its runtime
 packages, and `vllm-xpu` pins the vLLM XPU wheel; the pins live in
-[`verl_hardware_plugin/accelerators/xpu/`](../../../verl_hardware_plugin/accelerators/xpu/) (`requirements.txt`,
-`requirements-vllm.txt`). pip cannot read an index from package metadata, so the four index flags are required. Without
+[`requirements.txt`](./requirements.txt) and [`requirements-vllm.txt`](./requirements-vllm.txt) in this folder. pip cannot read an index from package metadata, so the four index flags are required. Without
 them pip stops with "no matching distribution found for torch==2.15.0+xpu" instead of installing a CUDA torch.
 
 Install the system packages listed under Option C first (`libnuma-dev`, `libze-dev`, `g++`/`gcc` and the Python headers).

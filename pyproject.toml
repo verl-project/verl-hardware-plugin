@@ -12,7 +12,8 @@ license = {text = "Apache-2.0"}
 dependencies = [
     "verl>=0.9.0",
 ]
-# Extras are read from one requirements file per backend, so each backend owns its own dependencies.
+# Extras are read from one requirements file per backend, kept next to that backend's install guide in
+# docs/accelerators/<backend>/, so each backend owns its own dependencies.
 dynamic = ["optional-dependencies"]
 
 <<<<<<< HEAD
@@ -34,17 +35,17 @@ inproc-test = [
 hardware = "verl_hardware_plugin"
 
 [tool.setuptools.dynamic.optional-dependencies]
-xpu = {file = ["verl_hardware_plugin/accelerators/xpu/requirements.txt"]}
-enflame = {file = ["verl_hardware_plugin/accelerators/enflame/requirements.txt"]}
-iluvatar = {file = ["verl_hardware_plugin/accelerators/iluvatar/requirements.txt"]}
-metax = {file = ["verl_hardware_plugin/accelerators/metax/requirements.txt"]}
-mlu = {file = ["verl_hardware_plugin/accelerators/mlu/requirements.txt"]}
-musa = {file = ["verl_hardware_plugin/accelerators/musa/requirements.txt"]}
-supa = {file = ["verl_hardware_plugin/accelerators/supa/requirements.txt"]}
-tpu = {file = ["verl_hardware_plugin/accelerators/tpu/requirements.txt"]}
-rocm = {file = ["verl_hardware_plugin/accelerators/rocm/requirements.txt"]}
-neuron = {file = ["verl_hardware_plugin/accelerators/neuron/requirements.txt"]}
-vllm-xpu = {file = ["verl_hardware_plugin/accelerators/xpu/requirements-vllm.txt"]}
+xpu = {file = ["docs/accelerators/xpu/requirements.txt"]}
+enflame = {file = ["docs/accelerators/enflame/requirements.txt"]}
+iluvatar = {file = ["docs/accelerators/iluvatar/requirements.txt"]}
+metax = {file = ["docs/accelerators/metax/requirements.txt"]}
+mlu = {file = ["docs/accelerators/mlu/requirements_mlu.txt"]}
+musa = {file = ["docs/accelerators/musa/requirements.txt"]}
+supa = {file = ["docs/accelerators/supa/requirements.txt"]}
+tpu = {file = ["docs/accelerators/tpu/requirements.txt"]}
+rocm = {file = ["docs/accelerators/rocm/requirements.txt"]}
+neuron = {file = ["docs/accelerators/neuron/requirements.txt"]}
+vllm-xpu = {file = ["docs/accelerators/xpu/requirements-vllm.txt"]}
 dev = {file = ["requirements-dev.txt"]}
 inproc-test = {file = ["requirements-inproc-test.txt"]}
 

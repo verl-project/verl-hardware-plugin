@@ -9,7 +9,7 @@ on:
     paths:
       - pyproject.toml
       - requirements-dev.txt
-      - "verl_hardware_plugin/accelerators/*/requirements*.txt"
+      - "docs/accelerators/*/requirements*.txt"
       - .github/workflows/extras.yml
   workflow_dispatch:
   schedule:

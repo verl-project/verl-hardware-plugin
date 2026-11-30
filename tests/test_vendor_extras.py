@@ -4,8 +4,8 @@
 """Each accelerator backend owns its pip extra: `pip install "verl-hardware-plugin[<backend>]"`.
 
 The extras are declared in pyproject.toml as `[tool.setuptools.dynamic.optional-dependencies]`, one requirements
-file per backend under verl_hardware_plugin/accelerators/<backend>/. These checks run on CPU and need no network
-and no build.
+file per backend under docs/accelerators/<backend>/, next to that backend's install guide. These checks run on CPU
+and need no network and no build.
 """
 
 from pathlib import Path
@@ -20,6 +20,7 @@ except ModuleNotFoundError:  # Python 3.10
 
 ROOT = Path(__file__).resolve().parents[1]
 ACCELERATORS = ROOT / "verl_hardware_plugin" / "accelerators"
+BACKEND_DOCS = ROOT / "docs" / "accelerators"
 PYPROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text())
 EXTRAS = PYPROJECT["tool"]["setuptools"]["dynamic"]["optional-dependencies"]
 
@@ -56,13 +57,21 @@ def test_extra_files_exist_and_parse(extra):
 def test_every_backend_has_an_extra():
     backends = {p.name for p in ACCELERATORS.iterdir() if (p / "__init__.py").is_file()}
     missing = sorted(b for b in backends if b not in EXTRAS)
-    assert not missing, f"backends without a [{'|'.join(missing)}] extra: add a requirements.txt and a pyproject entry"
-    for backend in backends:
-        assert (ACCELERATORS / backend / "requirements.txt").is_file()
+    assert not missing, f"backends without a [{'|'.join(missing)}] extra: add a requirements file and a pyproject entry"
+
+
+@pytest.mark.parametrize("extra", sorted(e for e in EXTRAS if e != "dev"))
+def test_extra_files_live_next_to_the_backend_docs(extra):
+    # `vllm-xpu` is an add-on of the xpu backend: <thing>-<backend>.
+    backend = extra.rsplit("-", 1)[-1]
+    assert (BACKEND_DOCS / backend).is_dir(), f"extra [{extra}]: no docs/accelerators/{backend}/ folder"
+    for rel in EXTRAS[extra]["file"]:
+        expected = f"docs/accelerators/{backend}/"
+        assert rel.startswith(expected), f"extra [{extra}]: {rel} must live in {expected}"
 
 
 def _pins(relative_path):
-    return {Requirement(line).name: Requirement(line) for _, line in _requirement_lines(ACCELERATORS / relative_path)}
+    return {Requirement(line).name: Requirement(line) for _, line in _requirement_lines(BACKEND_DOCS / relative_path)}
 
 
 def test_xpu_pins_are_consistent():

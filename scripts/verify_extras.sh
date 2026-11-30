@@ -26,7 +26,7 @@ echo "$M" | grep -q 'vllm==0.34.0+xpu; extra == "vllm-xpu"' && pass "extra [vllm
 echo "$M" | grep 'extra == "xpu"' | raw
 
 cp -r "$ROOT" "$T/copy"; rm -rf "$T/copy/.git"
-echo '--extra-index-url https://example.invalid/simple' >> "$T/copy/verl_hardware_plugin/accelerators/xpu/requirements.txt"
+echo '--extra-index-url https://example.invalid/simple' >> "$T/copy/docs/accelerators/xpu/requirements.txt"
 if (cd "$T/copy" && python -m pytest -q tests/test_vendor_extras.py >"$T/neg.log" 2>&1); then fail "the safety test rejects a bad requirements file" "it PASSED a bad file: the test is broken"
 else pass "the safety test rejects a bad requirements file (we planted one on purpose)"; fi; tail -3 "$T/neg.log" | raw
 (cd "$ROOT" && python -m pytest -q tests/test_vendor_extras.py >"$T/pos.log" 2>&1) && pass "the safety test accepts the real files" || fail "the safety test accepts the real files" "see -v"; tail -2 "$T/pos.log" | raw
