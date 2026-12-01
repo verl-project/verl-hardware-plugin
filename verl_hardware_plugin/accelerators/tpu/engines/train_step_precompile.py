@@ -48,7 +48,7 @@ _MISSING = object()
 
 # Engine / trainer attributes pinned by the first traced step: restored when the precompile fails or its trace is
 # dropped.
-_ENGINE_PINNED_ATTRS = ("_graph_policy_loss_spec", "_graph_trainer_traced_len", "_kda_pinned_budget")
+_ENGINE_PINNED_ATTRS = ("_graph_policy_loss_config", "_graph_trainer_traced_len", "_kda_pinned_budget")
 _TRAINER_PINNED_ATTRS = ("loss_fn", "_traced_step", "_graph_runner", "active_slot_len")
 # Per-step outputs the synthetic step writes: always restored after it.
 _ENGINE_STEP_OUTPUT_ATTRS = ("_last_micro_batch_metrics",)
@@ -225,7 +225,7 @@ def _skip_reason(engine: Any, loss_function: Optional[Callable], non_tensor: dic
         return "engine_kwargs.tpu.precompile_train_step is off"
     if loss_function is None:
         return "no loss function installed"
-    if getattr(engine, "_graph_policy_loss_spec", None) is not None or getattr(
+    if getattr(engine, "_graph_policy_loss_config", None) is not None or getattr(
         engine, "_graph_trainer_traced_len", None
     ):
         return "graph step already traced"
@@ -236,7 +236,7 @@ def _skip_reason(engine: Any, loss_function: Optional[Callable], non_tensor: dic
         # The first step pins max_num_segments from its document count: a synthetic count would not fit real steps.
         return "needs engine_kwargs.tpu.kda_document_budget with Tokamax KDA"
     try:
-        graph_trainer_mode.GraphPolicyLossSpec.from_loss_function(
+        graph_trainer_mode.GraphPolicyLossConfig.from_loss_function(
             loss_function,
             temperature=float(non_tensor["temperature"]),
             calculate_entropy=bool(non_tensor.get("calculate_entropy", False)),

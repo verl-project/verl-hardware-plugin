@@ -191,18 +191,18 @@ def test_memory_policy_defaults_follow_activation_checkpoint():
 
 def test_policy_loss_spec_reads_and_checks_the_actor_config():
     loss_fn = functools.partial(ppo_loss, config=_actor_config())
-    spec = graph_trainer_mode.GraphPolicyLossSpec.from_loss_function(
+    config = graph_trainer_mode.GraphPolicyLossConfig.from_loss_function(
         loss_fn, temperature=0.7, calculate_entropy=False, has_rollout_is_weights=True
     )
-    assert spec == graph_trainer_mode.GraphPolicyLossSpec(0.2, 0.28, 3.0, 0.7)
+    assert config == graph_trainer_mode.GraphPolicyLossConfig(0.2, 0.28, 3.0, 0.7)
     # clip_ratio_low / high fall back to clip_ratio.
-    spec = graph_trainer_mode.GraphPolicyLossSpec.from_loss_function(
+    config = graph_trainer_mode.GraphPolicyLossConfig.from_loss_function(
         functools.partial(ppo_loss, config=_actor_config(clip_ratio_low=None, clip_ratio_high=None, clip_ratio=0.1)),
         temperature=1.0,
         calculate_entropy=False,
         has_rollout_is_weights=False,
     )
-    assert (spec.clip_ratio_low, spec.clip_ratio_high) == (0.1, 0.1)
+    assert (config.clip_ratio_low, config.clip_ratio_high) == (0.1, 0.1)
 
     unsupported = [
         (dict(use_kl_loss=True), "use_kl_loss"),
@@ -229,21 +229,21 @@ def test_policy_loss_spec_reads_and_checks_the_actor_config():
     ]
     for overrides, match in unsupported:
         with pytest.raises(ValueError, match=match):
-            graph_trainer_mode.GraphPolicyLossSpec.from_loss_function(
+            graph_trainer_mode.GraphPolicyLossConfig.from_loss_function(
                 functools.partial(ppo_loss, config=_actor_config(**overrides)),
                 temperature=1.0,
                 calculate_entropy=False,
                 has_rollout_is_weights=False,
             )
     with pytest.raises(ValueError, match="rollout_is_weights"):
-        graph_trainer_mode.GraphPolicyLossSpec.from_loss_function(
+        graph_trainer_mode.GraphPolicyLossConfig.from_loss_function(
             functools.partial(ppo_loss, config=_actor_config(policy_loss=_ActorConfig(loss_mode="vanilla"))),
             temperature=1.0,
             calculate_entropy=False,
             has_rollout_is_weights=True,
         )
     with pytest.raises(ValueError, match="ppo_loss"):
-        graph_trainer_mode.GraphPolicyLossSpec.from_loss_function(
+        graph_trainer_mode.GraphPolicyLossConfig.from_loss_function(
             lambda **_: None, temperature=1.0, calculate_entropy=False, has_rollout_is_weights=False
         )
 
@@ -253,8 +253,8 @@ def test_graph_policy_loss_matches_verl_vanilla_ppo():
     torch.manual_seed(0)
     num_tokens, hidden, vocab, dp_size, global_tokens = 64, 16, 50, 4, 100.0
     config = _actor_config()
-    spec = graph_trainer_mode.GraphPolicyLossSpec(0.2, 0.28, 3.0, temperature=0.9)
-    loss_fn = graph_trainer_mode.GraphPolicyLoss(spec)
+    loss_config = graph_trainer_mode.GraphPolicyLossConfig(0.2, 0.28, 3.0, temperature=0.9)
+    loss_fn = graph_trainer_mode.GraphPolicyLoss(loss_config)
 
     # Fused LM-head output (FusedLossLinearWrapper): (hidden_states, lm_head_weight_t), no logits.
     hidden_states = torch.randn(num_tokens, hidden, requires_grad=True)
@@ -366,8 +366,8 @@ def test_packed_graph_loss_matches_verl_ppo_loss_on_the_same_log_probs():
     global_tokens = float(micro_batch["response_mask"].sum()) * dp_size
     log_probs = -torch.rand(padded_len)
 
-    spec = graph_trainer_mode.GraphPolicyLossSpec(0.2, 0.28, 3.0, temperature=1.0)
-    loss_fn = graph_trainer_mode.GraphPolicyLoss(spec)
+    loss_config = graph_trainer_mode.GraphPolicyLossConfig(0.2, 0.28, 3.0, temperature=1.0)
+    loss_fn = graph_trainer_mode.GraphPolicyLoss(loss_config)
     with mock.patch.object(loss_fn, "log_probs", return_value=log_probs):
         graph_loss, _ = loss_fn(
             None, (None, old_log_probs, advantages, loss_mask), global_valid_tokens=torch.tensor(global_tokens)
@@ -486,7 +486,7 @@ def _graph_engine(model, padded_len):
     engine._tpu_eager_mode = None
     engine._tpu_options = _options(trainer_mode="graph_trainer", static_micro_batch_len=padded_len)
     engine._tpu_kernels = frozenset()
-    engine._graph_policy_loss_spec = None
+    engine._graph_policy_loss_config = None
     engine._graph_trainer_traced_len = None
     engine.trainer = _FakeGraphTrainer(model)
     engine.get_data_parallel_size = lambda: 1
@@ -818,8 +818,8 @@ def test_build_rl_graph_trainer_runs_the_step_as_one_packed_row():
     }
     with mock.patch.dict("sys.modules", modules), _patch_fused_logprobs():
         trainer = graph_trainer_mode.build_rl_graph_trainer(SimpleNamespace(model=model))
-        spec = graph_trainer_mode.GraphPolicyLossSpec(0.2, 0.28, 3.0, temperature=1.0)
-        trainer.loss_fn = graph_trainer_mode.GraphPolicyLoss(spec)
+        loss_config = graph_trainer_mode.GraphPolicyLossConfig(0.2, 0.28, 3.0, temperature=1.0)
+        trainer.loss_fn = graph_trainer_mode.GraphPolicyLoss(loss_config)
 
         gen = torch.Generator().manual_seed(1)
         tokens = torch.randint(0, 32, (12,), generator=gen)
@@ -866,15 +866,15 @@ def test_graph_policy_loss_bypass_reinforce_is_and_rollout_rs():
             ),
         )
     )
-    spec = graph_trainer_mode.GraphPolicyLossSpec.from_loss_function(
+    loss_config = graph_trainer_mode.GraphPolicyLossConfig.from_loss_function(
         functools.partial(ppo_loss, config=cfg),
         temperature=1.0,
         calculate_entropy=False,
         has_rollout_is_weights=False,
     )
-    assert spec.loss_type == "reinforce"
-    assert spec.rollout_is == "token" and spec.rollout_is_upper == 5.0
-    assert spec.needs_seq_ids
+    assert loss_config.loss_type == "reinforce"
+    assert loss_config.rollout_is == "token" and loss_config.rollout_is_upper == 5.0
+    assert loss_config.needs_seq_ids
 
     # Sequence 0 matches rollout closely (kept); sequence 1 drifts far (rejected by seq_mean_k1/k2).
     log_p = old_lp.clone()
@@ -882,7 +882,7 @@ def test_graph_policy_loss_bypass_reinforce_is_and_rollout_rs():
     log_p[seq_ids == 1] += 1.2
     log_p.requires_grad_(True)
 
-    loss_fn = graph_trainer_mode.GraphPolicyLoss(spec)
+    loss_fn = graph_trainer_mode.GraphPolicyLoss(loss_config)
     global_tokens = torch.tensor(float(mask.sum()))
     with mock.patch.object(loss_fn, "log_probs", return_value=log_p):
         loss, metrics = loss_fn(

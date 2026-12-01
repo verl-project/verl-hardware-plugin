@@ -1205,7 +1205,7 @@ class TorchTitanTPUEngine(BaseEngine):
             graph_trainer_mode.validate_graph_trainer_engine(
                 engine_config, tpu_options, use_simple_fsdp=self._use_simple_fsdp, tpu_kernels=self._tpu_kernels
             )
-        self._graph_policy_loss_spec: Optional[graph_trainer_mode.GraphPolicyLossSpec] = None
+        self._graph_policy_loss_config: Optional[graph_trainer_mode.GraphPolicyLossConfig] = None
         self._graph_trainer_traced_len: Optional[int] = None
         # trainer_mode=graph_trainer with kda: the Tokamax KDA document budget pinned on the first step.
         self._kda_pinned_budget: Optional[int] = None
@@ -2231,9 +2231,9 @@ class TorchTitanTPUEngine(BaseEngine):
             if slot_src_cpu is not None:
                 token_mask_cpu = token_mask_cpu.index_select(0, slot_src_cpu)
 
-        assert self._graph_policy_loss_spec is not None
+        assert self._graph_policy_loss_config is not None
         seq_ids_cpu: Optional[torch.Tensor] = None
-        if self._graph_policy_loss_spec.needs_seq_ids:
+        if self._graph_policy_loss_config.needs_seq_ids:
             seq_ids_cpu = graph_trainer_mode.pack_rl_seq_ids(micro_batch, full_padded_len)
             if slot_src_cpu is not None:
                 seq_ids_cpu = seq_ids_cpu.index_select(0, slot_src_cpu)
@@ -2386,7 +2386,7 @@ class TorchTitanTPUEngine(BaseEngine):
 
         Its constants (clip ratios, temperature) are baked into the traced graph, so a change would be silently ignored.
         """
-        spec = graph_trainer_mode.GraphPolicyLossSpec.from_loss_function(
+        loss_config = graph_trainer_mode.GraphPolicyLossConfig.from_loss_function(
             loss_function,
             temperature=float(unwrap_metadata(micro_batch["temperature"])),
             calculate_entropy=bool(
@@ -2395,23 +2395,24 @@ class TorchTitanTPUEngine(BaseEngine):
             has_rollout_is_weights="rollout_is_weights" in micro_batch.keys(),
         )
         if (
-            self._graph_policy_loss_spec is not None
-            and spec != self._graph_policy_loss_spec
+            self._graph_policy_loss_config is not None
+            and loss_config != self._graph_policy_loss_config
             and train_step_precompile.reset_provisional_trace(
-                self, f"policy loss {self._graph_policy_loss_spec} -> {spec}"
+                self, f"policy loss {self._graph_policy_loss_config} -> {loss_config}"
             )
         ):
-            assert self._graph_policy_loss_spec is None
-        if self._graph_policy_loss_spec is None:
+            assert self._graph_policy_loss_config is None
+        if self._graph_policy_loss_config is None:
             parallel_dims = getattr(self, "parallel_dims", None)
             cp_group = (
                 self.get_context_parallel_group() if (parallel_dims is not None and parallel_dims.cp_enabled) else None
             )
-            self.trainer.loss_fn = graph_trainer_mode.GraphPolicyLoss(spec, self._tpu_kernels, cp_group=cp_group)
-            self._graph_policy_loss_spec = spec
-        elif spec != self._graph_policy_loss_spec:
+            self.trainer.loss_fn = graph_trainer_mode.GraphPolicyLoss(loss_config, self._tpu_kernels, cp_group=cp_group)
+            self._graph_policy_loss_config = loss_config
+        elif loss_config != self._graph_policy_loss_config:
             raise RuntimeError(
-                f"trainer_mode=graph_trainer traced the policy loss with {self._graph_policy_loss_spec}, got {spec}"
+                f"trainer_mode=graph_trainer traced the policy loss with {self._graph_policy_loss_config}, got "
+                f"{loss_config}"
             )
 
     def model_forward_step(
