@@ -184,8 +184,16 @@ class TPUEngineOptions:
         moe_paired_gemm: Legacy Qwen3-30B-A3B alias used only when ``moe_paired_grouped_mm`` is unset.
         mixed_precision_param: TorchTitan mixed-precision parameter dtype, ``bfloat16`` or ``float32``;
             unset preserves its default and FP32 master parameters.
-        fp32_logits: Preserve FP32 LM-head accumulators with BF16 operands; ``False`` requests BF16 logits.
-            Either explicit value disables the automatic fused-linear-loss default so this head is used.
+        fp32_logits: Preserve FP32 LM-head accumulators with BF16 operands (satisfied automatically at
+            ``temperature == 1.0`` when ``use_fused_linear_cross_entropy`` is active, and also enables FP32
+            accumulation in the fused path's entropy helpers; patches the eager LM head otherwise). With
+            ``temperature != 1.0``, the fused kernel rounds ``hidden / temperature`` to BF16 before the matmul,
+            so its log-probs are less precise than the eager FP32 head (~2e-2 max ``|Δlogp|`` at temperature
+            0.7 on TPU v7x vs. ~1e-5 at 1.0); set ``use_fused_linear_cross_entropy=False`` if that matters and
+            the ``[tokens, vocab]`` logits fit. ``False`` requests materialized BF16 logits: it needs an explicit
+            ``use_fused_linear_cross_entropy=False`` on models that require fused log-probs (Qwen3 MoE), is
+            rejected under ``trainer_mode=graph_trainer``, and otherwise turns off the automatic
+            ``use_torch_compile`` fused default (e.g. Qwen3.5) with a warning.
         rollout_expert_parallel: Export MoE experts in vLLM's expert-parallel layout so the rollout receives
             them straight into its expert weights with no HBM staging copy (default: ``False``, see
             ``rollout/moe_weights.py``; supported by Qwen3.5 and Qwen3 MoE). Temporary for large MoEs whose expert

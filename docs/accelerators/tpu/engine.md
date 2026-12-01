@@ -65,8 +65,16 @@ micro-batch of tens of thousands of tokens per chip fit. Its per-token backward 
 (TorchTitan's `linear_softmax_cross_entropy_loss` with `reduction="none"`). Entropy, when a pass reports it without
 differentiating it (old log-probs), is computed one chunk of tokens at a time. If the kernel cannot be used
 (`tensor_parallel_size > 1`, tokamax missing) the engine raises instead of falling back to the logits; set
-`use_fused_linear_cross_entropy=False` to run without it. The engine logs the log-prob path it uses
-(`TPU log-prob path: ...`).
+`use_fused_linear_cross_entropy=False` to run without it. Because the fused kernel already computes FP32
+log-probs inside VMEM, setting `fp32_logits=True` keeps the fused kernel enabled (same kernel as when
+`fp32_logits` is unset, and also enables FP32 logit accumulation on the fused path's entropy helpers). With
+`temperature != 1.0`, the fused kernel rounds `hidden / temperature` to BF16 before the matmul, so its
+log-probs are less precise than the eager FP32 head (~2e-2 max `|Δlogp|` at `temperature=0.7` on TPU v7x
+vs. ~1e-5 at `1.0`); set `use_fused_linear_cross_entropy=False` if that matters and the `[tokens, vocab]`
+logits fit. `fp32_logits=False` requests materialized BF16 logits: it requires an explicit
+`use_fused_linear_cross_entropy=False` on models that require fused log-probs (Qwen3 MoE), is rejected under
+`trainer_mode=graph_trainer`, and otherwise disables the automatic `use_torch_compile` fused default (e.g.
+Qwen3.5) with a warning. The engine logs the log-prob path it uses (`TPU log-prob path: ...`).
 
 ## Performance Options
 

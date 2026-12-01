@@ -101,6 +101,11 @@ def validate_graph_trainer_engine(
             "it needs engine_kwargs.tpu.use_fused_linear_cross_entropy=True (the non-fused log-prob path "
             "materializes [tokens, vocab] logits and exhausts TPU HBM)"
         )
+    if options.fp32_logits is False:
+        errors.append(
+            "engine_kwargs.tpu.fp32_logits=False requests BF16 logits, but graph_trainer requires the fused "
+            "FP32 log-prob kernel (leave fp32_logits unset or True)"
+        )
     for name in ("pipeline_parallel_size", "tensor_parallel_size"):
         size = int(getattr(engine_config, name, 1) or 1)
         if size > 1:

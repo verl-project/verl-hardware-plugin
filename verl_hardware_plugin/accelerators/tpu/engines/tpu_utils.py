@@ -127,6 +127,13 @@ class _TPUFp32LogitsLinear(torch.autograd.Function):
         return grad_x.to(ctx.x_dtype), grad_weight.to(ctx.w_dtype)
 
 
+def fp32_logits_matmul_tpu(x: torch.Tensor, weight_t: torch.Tensor) -> torch.Tensor:
+    """Compute ``x @ weight_t`` with BF16 operands and FP32 accumulation (for differentiated entropy on fused path)."""
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        local_weight_t = weight_t.to_local() if isinstance(weight_t, DTensor) else weight_t
+        return _TPUFp32LogitsLinear.apply(x, local_weight_t.t())
+
+
 def _tpu_fp32_logits_forward(self: nn.Module, x: torch.Tensor) -> torch.Tensor:
     if getattr(self, "bias", None) is not None:
         raise ValueError("fp32_logits supports a bias-free LM head only")
@@ -534,26 +541,49 @@ def resolve_tpu_torchtitan_options(engine_config: Any) -> tuple[bool, bool, Opti
 def resolve_tpu_use_fused_linear_cross_entropy(engine_config: Any, *, required: bool = False) -> bool:
     """Use fused FP32 log-probs with compile or models that require them, unless explicitly disabled.
 
-    An explicit ``fp32_logits`` choice selects the ordinary LM head and disables the automatic fused default.
-    Both fused log-probs and the FP32 LM head require ``tensor_parallel_size == 1``. Opting out on models that
-    require fused log-probs materializes ``[tokens, vocab]`` logits and may exhaust memory.
+    ``fp32_logits`` expresses the desired LM-head logit precision rather than disabling the fused kernel:
+    - ``fp32_logits=True`` keeps the fused FP32 log-prob kernel enabled when active (same kernel as when
+      ``fp32_logits`` is unset: matches eager ``_TPUFp32LogitsLinear`` within ~1e-5 max ``|Δlogp|`` at
+      ``temperature == 1.0``, but rounds ``hidden / temperature`` to BF16 before the matmul at
+      ``temperature != 1.0`` for ~2e-2 max ``|Δlogp|`` at 0.7), uses FP32 accumulation in the fused path's
+      entropy helpers, and patches the eager LM head via ``apply_fp32_logits_tpu`` when fused log-probs are off.
+    - ``fp32_logits=False`` requests materialized BF16 logits, which is incompatible with the fused FP32
+      kernel: it raises when fused log-probs are explicitly enabled or required by the model, and opts out
+      of the automatic ``use_torch_compile`` fused default (with a warning) otherwise.
+
+    Both fused log-probs and the eager FP32 LM head require ``tensor_parallel_size == 1``. Opting out on
+    models with large token budgets materializes ``[tokens, vocab]`` logits and may exhaust memory.
     """
     options = get_tpu_engine_options(engine_config)
     user_choice = options.use_fused_linear_cross_entropy
     fp32_logits = options.fp32_logits
     tp_size = int(getattr(engine_config, "tensor_parallel_size", 1) or 1)
-    if fp32_logits is not None:
+    compiled = bool(getattr(engine_config, "use_torch_compile", False))
+
+    if fp32_logits is True and tp_size > 1:
+        raise ValueError(
+            "torchtitan.fp32_logits=True supports tensor_parallel_size=1 only; "
+            "neither fused FP32 log-probs nor the local FP32 LM-head projection preserves "
+            "tensor-parallel output sharding. Set fp32_logits=False or tensor_parallel_size=1."
+        )
+
+    if fp32_logits is False:
         if user_choice is True:
             raise ValueError(
-                f"torchtitan.fp32_logits={fp32_logits} explicitly selects the LM-head precision, but "
-                "engine_kwargs.tpu.use_fused_linear_cross_entropy=True bypasses that head. "
-                "Set use_fused_linear_cross_entropy=False, or unset fp32_logits to use the fused kernel's precision."
+                "torchtitan.fp32_logits=False requests BF16 logits, but "
+                "engine_kwargs.tpu.use_fused_linear_cross_entropy=True always computes FP32 log-probs. "
+                "Set use_fused_linear_cross_entropy=False, or unset fp32_logits."
             )
-        if fp32_logits and tp_size > 1:
+        if user_choice is None and required:
             raise ValueError(
-                "torchtitan.fp32_logits=True supports tensor_parallel_size=1 only; "
-                "its local FP32 LM-head projection cannot preserve tensor-parallel output sharding. "
-                "Set fp32_logits=False or tensor_parallel_size=1."
+                "torchtitan.fp32_logits=False requests materialized BF16 logits, which conflicts with the "
+                "fused FP32 log-prob kernel required by this model. Set use_fused_linear_cross_entropy=False "
+                "explicitly to opt out (materializes [tokens, vocab] logits), or unset fp32_logits."
+            )
+        if user_choice is None and compiled and tp_size == 1:
+            logger.warning(
+                "torchtitan.fp32_logits=False disables the automatic use_torch_compile fused log-prob kernel: "
+                "[tokens, vocab] BF16 logits are materialized and large token budgets may run out of memory"
             )
         user_choice = False
 
@@ -574,7 +604,7 @@ def resolve_tpu_use_fused_linear_cross_entropy(engine_config: Any, *, required: 
             )
         return False
 
-    return bool(required or user_choice or getattr(engine_config, "use_torch_compile", False))
+    return bool(required or user_choice or compiled)
 
 
 _DEFAULT_SPLASH_MAX_BLOCK_SIZE = 512  # torchtitan's splash_block_size_for default
@@ -1719,13 +1749,19 @@ def fused_entropy_chunk_size(num_tokens: int, max_chunk: int = FUSED_ENTROPY_MAX
 
 @torch.no_grad()
 def chunked_entropy_from_hidden_tpu(
-    hidden_states: torch.Tensor, weight_t: torch.Tensor, temperature: float, chunk_size: Optional[int] = None
+    hidden_states: torch.Tensor,
+    weight_t: torch.Tensor,
+    temperature: float,
+    chunk_size: Optional[int] = None,
+    *,
+    fp32_logits: bool = False,
 ) -> torch.Tensor:
     """Per-token entropy of ``softmax(hidden_states @ weight_t / temperature)``, in token chunks, without gradient.
 
     For passes that report the entropy but do not differentiate it (old log-probs): the logits of one chunk of
-    tokens at a time are materialized (bf16 matmul as the unfused LM head, fp32 entropy as on GPU) instead of the
-    whole ``[T, V]`` logits.
+    tokens at a time are materialized instead of the whole ``[T, V]`` logits. When ``fp32_logits=True``, each
+    chunk's dot product uses BF16 operands with FP32 accumulation (matching ``_TPUFp32LogitsLinear``); otherwise
+    the matmul stays BF16 and entropy is computed in FP32 as on GPU.
     """
     from verl.utils.torch_functional import entropy_from_logits
 
@@ -1733,9 +1769,14 @@ def chunked_entropy_from_hidden_tpu(
     num_tokens = int(hidden.shape[0])
     chunk = chunk_size or fused_entropy_chunk_size(num_tokens)
     out = []
-    for start in range(0, num_tokens, chunk):
-        logits = (hidden[start : start + chunk] @ weight_t) / temperature
-        out.append(entropy_from_logits(logits.float()))
+    if fp32_logits:
+        for start in range(0, num_tokens, chunk):
+            logits = fp32_logits_matmul_tpu(hidden[start : start + chunk], weight_t) / temperature
+            out.append(entropy_from_logits(logits))
+    else:
+        for start in range(0, num_tokens, chunk):
+            logits = (hidden[start : start + chunk] @ weight_t) / temperature
+            out.append(entropy_from_logits(logits.float()))
     return torch.cat(out)
 
 

@@ -1150,6 +1150,53 @@ def test_fused_log_prob_is_required_for_moe():
     assert resolve_tpu_use_fused_linear_cross_entropy(cfg(tp=2, compile_=True)) is False
 
 
+def test_fp32_logits_interaction_with_fused_linear_cross_entropy(caplog):
+    """fp32_logits expresses logit precision without silently disabling the fused FP32 log-prob kernel."""
+    import logging
+
+    from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (
+        resolve_tpu_use_fused_linear_cross_entropy as resolve,
+    )
+
+    def cfg(tp=1, compile_=False, **tpu):
+        return SimpleNamespace(
+            tensor_parallel_size=tp, use_torch_compile=compile_, engine_kwargs={"tpu": tpu} if tpu else {}
+        )
+
+    # fp32_logits=True preserves fused FP32 log-probs when active (no-op on kernel selection).
+    assert resolve(cfg(fp32_logits=True), required=True) is True
+    assert resolve(cfg(compile_=True, fp32_logits=True)) is True
+    assert resolve(cfg(use_fused_linear_cross_entropy=True, fp32_logits=True)) is True
+    assert resolve(cfg(use_fused_linear_cross_entropy=True, fp32_logits=True), required=True) is True
+
+    # fp32_logits=True leaves fused off when inactive (eager LM head is patched by apply_fp32_logits_tpu).
+    assert resolve(cfg(fp32_logits=True)) is False
+    assert resolve(cfg(use_fused_linear_cross_entropy=False, fp32_logits=True)) is False
+    assert resolve(cfg(use_fused_linear_cross_entropy=False, fp32_logits=True), required=True) is False
+
+    # fp32_logits=True still rejects tensor_parallel_size > 1 regardless of fused setting.
+    for extra in ({}, {"use_fused_linear_cross_entropy": True}, {"use_fused_linear_cross_entropy": False}):
+        with pytest.raises(ValueError, match="tensor_parallel_size=1 only"):
+            resolve(cfg(tp=2, fp32_logits=True, **extra))
+
+    # fp32_logits=False requests materialized BF16 logits:
+    # - fails fast with explicit use_fused_linear_cross_entropy=True or required=True (MoE).
+    with pytest.raises(ValueError, match="use_fused_linear_cross_entropy=True"):
+        resolve(cfg(use_fused_linear_cross_entropy=True, fp32_logits=False))
+    with pytest.raises(ValueError, match="required by this model"):
+        resolve(cfg(fp32_logits=False), required=True)
+    # - explicit opt-out on required=True still works; non-required compile=True warns before opting out.
+    assert resolve(cfg(use_fused_linear_cross_entropy=False, fp32_logits=False), required=True) is False
+    with caplog.at_level(logging.WARNING, logger="verl_hardware_plugin.accelerators.tpu.engines.tpu_utils"):
+        assert resolve(cfg(compile_=True, fp32_logits=False)) is False
+    assert any(
+        "fp32_logits=False disables the automatic use_torch_compile fused log-prob kernel" in r.message
+        for r in caplog.records
+    )
+    assert resolve(cfg(fp32_logits=False)) is False
+    assert resolve(cfg(tp=2, fp32_logits=False)) is False
+
+
 def test_chunked_entropy_from_hidden_matches_full_logits():
     import verl.utils.torch_functional as verl_F
     from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (
@@ -1168,21 +1215,52 @@ def test_chunked_entropy_from_hidden_matches_full_logits():
     assert fused_entropy_chunk_size(4100) == 4100  # no 256-aligned divisor <= 4096: one chunk
 
 
+def test_fused_path_entropy_honors_fp32_logits():
+    """Both chunked no-grad entropy and differentiated entropy matmul honor fp32_logits=True."""
+    import verl.utils.torch_functional as verl_F
+    from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (
+        chunked_entropy_from_hidden_tpu,
+        fp32_logits_matmul_tpu,
+    )
+
+    torch.manual_seed(0)
+    # Large hidden values amplify BF16 matmul rounding vs FP32 accumulation of BF16 operands.
+    hidden = (torch.randn(1, 32, 64) * 3.0).bfloat16()
+    weight_t = (torch.randn(64, 50) * 1.5).bfloat16()
+    expected_fp32 = verl_F.entropy_from_logits((hidden.squeeze(0).float() @ weight_t.float()) / 0.7)
+    got_fp32 = chunked_entropy_from_hidden_tpu(hidden, weight_t, 0.7, chunk_size=8, fp32_logits=True)
+    torch.testing.assert_close(got_fp32, expected_fp32, rtol=1e-5, atol=1e-5)
+
+    # Differentiated entropy matmul returns FP32 logits and propagates BF16-dtype gradients cleanly.
+    x = hidden.clone().requires_grad_(True)
+    wt = weight_t.clone().requires_grad_(True)
+    logits = fp32_logits_matmul_tpu(x, wt)
+    assert logits.dtype == torch.float32
+    torch.testing.assert_close(logits, hidden.float() @ weight_t.float(), rtol=1e-5, atol=1e-5)
+    verl_F.entropy_from_logits(logits / 0.7).sum().backward()
+    assert x.grad is not None and x.grad.shape == x.shape and x.grad.dtype == x.dtype
+    assert wt.grad is not None and wt.grad.shape == wt.shape and wt.grad.dtype == wt.dtype
+
+
+@pytest.mark.parametrize("fp32_logits", [False, True])
 @pytest.mark.parametrize("grad_enabled", [True, False])
 @pytest.mark.parametrize("calculate_entropy", [False, True])
-def test_prepare_model_outputs_takes_log_probs_from_the_fused_kernel_on_every_pass(calculate_entropy, grad_enabled):
+def test_prepare_model_outputs_takes_log_probs_from_the_fused_kernel_on_every_pass(
+    calculate_entropy, grad_enabled, fp32_logits
+):
     """With the fused LM head, log-probs come from the fused kernel also when entropy is requested.
 
     The reference, old-log-prob (entropy) and update passes then compute log-probs the same way, so an on-policy
-    PPO ratio is exactly 1. Entropy is taken from the logits in fp32, as on GPU.
+    PPO ratio is exactly 1. Entropy honors ``fp32_logits`` on both the chunked no-grad and differentiated paths.
     """
     import verl.utils.torch_functional as verl_F
     from verl_hardware_plugin.accelerators.tpu.engines import torchtitan_tpu
+    from verl_hardware_plugin.accelerators.tpu.options import TPUEngineOptions
 
     seq_lens, hidden_dim, vocab = [3, 5], 4, 6
     total = sum(seq_lens)
-    hidden = torch.randn(1, total, hidden_dim)
-    weight_t = torch.randn(hidden_dim, vocab)
+    hidden = torch.randn(1, total, hidden_dim).bfloat16()
+    weight_t = torch.randn(hidden_dim, vocab).bfloat16()
     labels = torch.randint(0, vocab, (1, total))
     fused_values = torch.full((total,), -0.25)
 
@@ -1190,6 +1268,7 @@ def test_prepare_model_outputs_takes_log_probs_from_the_fused_kernel_on_every_pa
     engine.parallel_dims = SimpleNamespace(tp_enabled=False, cp_enabled=False)
     engine.engine_config = SimpleNamespace(entropy_checkpointing=False, entropy_from_logits_with_chunking=False)
     engine.compute_entropy_from_logits = verl_F.entropy_from_logits
+    engine._tpu_options = TPUEngineOptions(fp32_logits=fp32_logits)
 
     micro_batch = TensorDict(
         {
@@ -1206,6 +1285,9 @@ def test_prepare_model_outputs_takes_log_probs_from_the_fused_kernel_on_every_pa
         mock.patch.object(
             torchtitan_tpu, "chunked_entropy_from_hidden_tpu", wraps=torchtitan_tpu.chunked_entropy_from_hidden_tpu
         ) as chunked_entropy,
+        mock.patch.object(
+            torchtitan_tpu, "fp32_logits_matmul_tpu", wraps=torchtitan_tpu.fp32_logits_matmul_tpu
+        ) as fp32_matmul,
         torch.set_grad_enabled(grad_enabled),
     ):
         output = engine.prepare_model_outputs((hidden, weight_t), {"labels": labels}, micro_batch)
@@ -1213,9 +1295,15 @@ def test_prepare_model_outputs_takes_log_probs_from_the_fused_kernel_on_every_pa
     fused.assert_called_once()
     # Without gradient (old log-probs) the entropy is computed in token chunks, never from the full logits.
     assert chunked_entropy.called == (calculate_entropy and not grad_enabled)
+    if calculate_entropy and not grad_enabled:
+        assert chunked_entropy.call_args.kwargs.get("fp32_logits") is fp32_logits
+    assert fp32_matmul.called == (calculate_entropy and grad_enabled and fp32_logits)
     torch.testing.assert_close(output["log_probs"].values(), fused_values)
     if calculate_entropy:
-        expected_entropy = verl_F.entropy_from_logits((hidden.squeeze(0) @ weight_t).float())
+        if fp32_logits:
+            expected_entropy = verl_F.entropy_from_logits(hidden.squeeze(0).float() @ weight_t.float())
+        else:
+            expected_entropy = verl_F.entropy_from_logits((hidden.squeeze(0) @ weight_t).float())
         torch.testing.assert_close(output["entropy"].values(), expected_entropy)
     else:
         assert "entropy" not in output

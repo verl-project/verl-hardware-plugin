@@ -101,6 +101,7 @@ from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (
     create_noop_dataloader_config,
     derive_torchtitan_name_and_flavor,
     enable_fsdp_gradient_division,
+    fp32_logits_matmul_tpu,
     get_text_config,
     get_torchtitan_model_module_name,
     get_tpu_seq_bucket_size,
@@ -3302,6 +3303,7 @@ class TorchTitanTPUEngineWithLMHead(TorchTitanTPUEngine):
         fused_log_probs = None
         if isinstance(logits, tuple):
             hidden_states, lm_head_weight_t = logits
+            fp32_logits = bool(getattr(getattr(self, "_tpu_options", None), "fp32_logits", False))
             if "gdn_contig_src" in output_args:
                 # gdn_row_slot_len: back from one sequence per row to the packed token order.
                 hidden_states = hidden_states.index_select(-2, output_args["gdn_contig_src"])
@@ -3324,7 +3326,9 @@ class TorchTitanTPUEngineWithLMHead(TorchTitanTPUEngine):
                 post_gather_src = output_args.get(gdn_slot_schedule.POST_GATHER_CONTIG_SRC_KEY)
                 if calculate_entropy and not torch.is_grad_enabled():
                     # Entropy without gradient (old log-probs): one chunk of logits at a time, never all of them.
-                    entropy_rmpad = chunked_entropy_from_hidden_tpu(hidden_rmpad, lm_head_weight_t, temperature)
+                    entropy_rmpad = chunked_entropy_from_hidden_tpu(
+                        hidden_rmpad, lm_head_weight_t, temperature, fp32_logits=fp32_logits
+                    )
                     gathered_entropy = self._maybe_gather_context_parallel(entropy_rmpad, output_args)
                     if post_gather_src is not None:
                         gathered_entropy = gathered_entropy.index_select(0, post_gather_src)
@@ -3345,7 +3349,10 @@ class TorchTitanTPUEngineWithLMHead(TorchTitanTPUEngine):
             # A differentiated entropy (entropy loss) needs the logits. The log-probs still come from the fused kernel,
             # so the reference, old-log-prob and update passes all compute them the same way (an on-policy PPO ratio
             # is exactly 1).
-            logits = hidden_states @ lm_head_weight_t
+            if fp32_logits:
+                logits = fp32_logits_matmul_tpu(hidden_states, lm_head_weight_t)
+            else:
+                logits = hidden_states @ lm_head_weight_t
 
         if use_remove_padding:
             if labels.dim() > 1:
