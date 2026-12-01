@@ -24,7 +24,12 @@ Groups, lanes and span names:
   ``VERL_TPU_TIMELINE_RANKS`` to a comma-separated list of ranks or to ``all``.
 * ``rollout_replica_<i>`` / ``requests``: one ``request`` per ``generate`` call, with the time parked at the closed
   submission gate (``admit``), the time to the first token (``first``), the prompt / generated tokens (``in`` /
-  ``out``), the finish reason (``stop``) and the weight version that generated it (``wv``).
+  ``out``), the prompt tokens served from the prefix cache (``cached``), the finish reason (``stop``), the weight
+  version that generated it (``wv``) and the caller's request id (``rid``). Agent loops reuse one ``rid`` for every
+  turn of a trajectory (uni-agent passes its gateway session id), so ``profilers.agent_trajectories`` can rebuild
+  each trajectory's turns, and the tool / environment time between them, from these spans.
+* ``agent`` / ``<rid>`` (optional, printed by the agent framework, e.g. uni-agent with ``DEBUG_INFERENCE_LOGS=1``):
+  ``trajectory``, its phases (``sandbox``, ``setup``, ``agent``, ``reward``), ``turn``, ``model`` and ``tool`` spans.
 * ``rollout_replica_<i>`` / ``server``: ``drain`` (submission gate closed for a weight sync, engine still running the
   admitted requests), ``paused`` (engine paused until the gate reopens), ``resume_engine`` and the ``rpc.*`` calls of
   the weight sync, plus a ``weights`` instant whenever a new weight version is installed.

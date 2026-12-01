@@ -134,6 +134,12 @@ class vLLMServerTimelineMixin:
             token_ids = getattr(output, "token_ids", None)
             admit = (t_admit if t_admit is not None else t_end) - t_submit
             first = (t_first if t_first is not None else t_end) - t_submit
+            extra: dict[str, Any] = {"in": n_in, "rid": request_id}
+            # Prompt tokens served from the prefix cache (vLLM ``RequestOutput.num_cached_tokens``, which verl copies
+            # into ``extra_fields``): with ``in`` this gives the per-request and aggregate prefix-cache hit rate.
+            cached = (getattr(output, "extra_fields", None) or {}).get("num_cached_tokens")
+            if cached is not None:
+                extra["cached"] = int(cached)
             timeline.emit(
                 "request",
                 t_submit,
@@ -145,7 +151,7 @@ class vLLMServerTimelineMixin:
                 out=len(token_ids) if token_ids is not None else 0,
                 stop=stop,
                 wv=getattr(self, "global_steps", None),
-                **{"in": n_in},
+                **extra,
             )
 
     async def abort_all_requests(
