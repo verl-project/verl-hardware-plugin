@@ -258,6 +258,25 @@ def test_real_forward_backward_batch_path(use_dynamic_bsz, micro_batch_size_per_
     assert all(p.grad is None for p in model.parameters())
 
 
+def test_precompile_accepts_single_tier_static_micro_batch_lens():
+    """Single-tier ``static_micro_batch_lens`` works identically to ``static_micro_batch_len`` for precompile."""
+    engine, model = _real_engine(use_dynamic_bsz=True, micro_batch_size_per_gpu=None, padded_len=48)
+    tpu = {
+        "trainer_mode": "graph_trainer",
+        "static_micro_batch_lens": [48],
+        "seq_bucket_size": 16,
+        "precompile_train_step": True,
+    }
+    engine._tpu_options = gt._options(**tpu)
+    engine.engine_config.engine_kwargs = {"tpu": tpu}
+    with gt._patch_fused_logprobs():
+        result = precompile_engine_train_step(engine, _loss_fn(), non_tensor=_non_tensor())
+    assert result["status"] == "ok", result
+    assert len(engine.trainer.calls) == 1 and engine.trainer.calls[0][0] == (48,)
+    assert engine._graph_trainer_traced_len == 48
+    assert all(p.grad is None for p in model.parameters())
+
+
 def _worker(engine, *, is_rollout=False, entropy_coeff=0.0):
     actor_cfg = SimpleNamespace(
         calculate_entropy=False,

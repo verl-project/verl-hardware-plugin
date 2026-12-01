@@ -263,8 +263,13 @@ def precompile_engine_train_step(engine: Any, loss_function: Optional[Callable],
     num_seqs = (
         1 if non_tensor.get("use_dynamic_bsz", True) else max(1, int(non_tensor.get("micro_batch_size_per_gpu") or 1))
     )
+    static_lens = getattr(options, "static_micro_batch_lens", None)
+    single_static_len = int(
+        getattr(options, "static_micro_batch_len", None)
+        or (static_lens[0] if static_lens and len(static_lens) == 1 else 0)
+    )
     lengths = synthetic_sequence_lengths(
-        static_len=int(options.static_micro_batch_len or 0),
+        static_len=single_static_len,
         num_seqs=num_seqs,
         row_slot_len=int(getattr(engine, "_gdn_row_slot_len", 0) or 0),
         bin_slot_len=int(getattr(engine, "_bin_slot_len", 0) or 0),
