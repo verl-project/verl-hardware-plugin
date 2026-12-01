@@ -162,3 +162,29 @@ def test_import_finishing_between_lookup_and_hook_install_is_still_patched(monke
     assert patch_mod._applied is True
     assert getattr(late, patch_mod._DISPATCH_FUNCTION)("xpu") == "CUDA_KERNELS"
     assert [f for f in racy if isinstance(f, patch_mod._PatchAfterImport)] == hooks_before  # the unused hook is removed
+
+
+def test_import_that_runs_through_the_new_hook_before_the_second_lookup(monkeypatch, tmp_path):
+    monkeypatch.setattr(patch_mod, "_xpu_available", lambda: True)
+    src = tmp_path / "racing_lce_kernel.py"
+    src.write_text(
+        "def _get_backend_kernels(t):\n    if t == 'cuda':\n        return 'CUDA_KERNELS'\n    raise ValueError(t)\n"
+    )
+    spec = importlib.util.spec_from_file_location(patch_mod._DISPATCH_MODULE, src)
+    monkeypatch.setattr(importlib.machinery.PathFinder, "find_spec", staticmethod(lambda *a, **k: spec))
+    imported = {}
+
+    class _RacyMetaPath(list):
+        def insert(self, index, item):  # the import runs through the hook that is being installed
+            super().insert(index, item)
+            found = item.find_spec(patch_mod._DISPATCH_MODULE, None)
+            module = importlib.util.module_from_spec(found)
+            found.loader.exec_module(module)  # the hook removes itself and patches the module
+            imported["module"] = module
+            monkeypatch.setitem(sys.modules, patch_mod._DISPATCH_MODULE, module)
+
+    racy = _RacyMetaPath(sys.meta_path)
+    monkeypatch.setattr(patch_mod, "sys", types.SimpleNamespace(modules=sys.modules, meta_path=racy))
+    patch_mod.apply()  # must not raise although the hook is already gone
+    assert patch_mod._applied is True
+    assert imported["module"]._get_backend_kernels("xpu") == "CUDA_KERNELS"

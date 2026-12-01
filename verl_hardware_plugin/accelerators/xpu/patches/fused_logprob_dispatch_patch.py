@@ -114,7 +114,10 @@ def apply() -> None:
         if mod is None:
             _applied = True
             return
-        sys.meta_path.remove(hook)
+        try:  # the hook may already have run and removed itself if the import went through it
+            sys.meta_path.remove(hook)
+        except ValueError:
+            pass
     _wait_for_import(_DISPATCH_MODULE)
     if not hasattr(mod, _DISPATCH_FUNCTION):
         logger.warning(
