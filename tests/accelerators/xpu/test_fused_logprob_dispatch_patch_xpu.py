@@ -119,3 +119,46 @@ def test_import_hook_installed_and_patches_after_exec(monkeypatch, tmp_path):
     found.loader.exec_module(module)  # the real import
     assert hook not in sys.meta_path
     assert module._get_backend_kernels("xpu") == "CUDA_KERNELS"
+
+
+def test_failed_import_keeps_the_hook_so_a_retry_is_patched(monkeypatch, tmp_path):
+    monkeypatch.setattr(patch_mod, "_xpu_available", lambda: True)
+    patch_mod.apply()
+    hook = sys.meta_path[0]
+    bad = tmp_path / "bad_lce_kernel.py"
+    bad.write_text("raise RuntimeError('first import fails')\n")
+    spec = importlib.util.spec_from_file_location(patch_mod._DISPATCH_MODULE, bad)
+    monkeypatch.setattr(importlib.machinery.PathFinder, "find_spec", staticmethod(lambda *a, **k: spec))
+    found = hook.find_spec(patch_mod._DISPATCH_MODULE, None)
+    with pytest.raises(RuntimeError):
+        found.loader.exec_module(importlib.util.module_from_spec(found))
+    assert hook in sys.meta_path  # still installed for the retry
+
+    good = tmp_path / "good_lce_kernel.py"
+    good.write_text(
+        "def _get_backend_kernels(t):\n    if t == 'cuda':\n        return 'CUDA_KERNELS'\n    raise ValueError(t)\n"
+    )
+    spec = importlib.util.spec_from_file_location(patch_mod._DISPATCH_MODULE, good)
+    found = hook.find_spec(patch_mod._DISPATCH_MODULE, None)
+    module = importlib.util.module_from_spec(found)
+    found.loader.exec_module(module)
+    assert hook not in sys.meta_path
+    assert module._get_backend_kernels("xpu") == "CUDA_KERNELS"
+
+
+def test_import_finishing_between_lookup_and_hook_install_is_still_patched(monkeypatch):
+    monkeypatch.setattr(patch_mod, "_xpu_available", lambda: True)
+    late = _fake_dispatch_module()
+
+    class _RacyMetaPath(list):
+        def insert(self, index, item):  # the import "finishes" right as the hook is being installed
+            super().insert(index, item)
+            monkeypatch.setitem(sys.modules, patch_mod._DISPATCH_MODULE, late)
+
+    racy = _RacyMetaPath(sys.meta_path)
+    hooks_before = [f for f in racy if isinstance(f, patch_mod._PatchAfterImport)]  # the platform may own one already
+    monkeypatch.setattr(patch_mod, "sys", types.SimpleNamespace(modules=sys.modules, meta_path=racy))
+    patch_mod.apply()
+    assert patch_mod._applied is True
+    assert getattr(late, patch_mod._DISPATCH_FUNCTION)("xpu") == "CUDA_KERNELS"
+    assert [f for f in racy if isinstance(f, patch_mod._PatchAfterImport)] == hooks_before  # the unused hook is removed

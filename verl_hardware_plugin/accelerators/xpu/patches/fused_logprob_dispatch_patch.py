@@ -83,10 +83,11 @@ class _PatchAfterImport(importlib.abc.MetaPathFinder):
         original_exec = loader.exec_module
 
         def exec_module(module):
-            # Stay installed until the module really runs, so a spec-only lookup does not disable the patch.
+            # Stay installed until the module has really run: a spec-only lookup must not consume the hook,
+            # and if the import raises, a retried import must still be patched.
+            original_exec(module)
             if finder in sys.meta_path:
                 sys.meta_path.remove(finder)
-            original_exec(module)
             try:
                 _patch_dispatcher(module)
             except Exception:
@@ -106,9 +107,14 @@ def apply() -> None:
         return
     mod = sys.modules.get(_DISPATCH_MODULE)
     if mod is None:
-        sys.meta_path.insert(0, _PatchAfterImport())
-        _applied = True
-        return
+        hook = _PatchAfterImport()
+        sys.meta_path.insert(0, hook)
+        # An import that finished between the lookup above and the insert never saw the hook: look again.
+        mod = sys.modules.get(_DISPATCH_MODULE)
+        if mod is None:
+            _applied = True
+            return
+        sys.meta_path.remove(hook)
     _wait_for_import(_DISPATCH_MODULE)
     if not hasattr(mod, _DISPATCH_FUNCTION):
         logger.warning(
