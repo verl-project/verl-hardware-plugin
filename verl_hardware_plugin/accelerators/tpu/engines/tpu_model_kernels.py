@@ -315,6 +315,12 @@ def configure_qwen3_5_expert_parallel(
     # ``use_expert_parallel`` accepts it, so older torchtitan versions ignore them.
     _ep_params = inspect.signature(use_expert_parallel).parameters
     for _env, _kw, _cast in (
+        # Ring-of-Experts options (google-pytorch/torchtitan#243): window routing, routing tables in the
+        # ``moe.roe_routing`` save region, gather-reduce block size, and the fused W1/W3 gather.
+        ("VERL_TPU_EP_ROE_WINDOW_ROUTING", "roe_window_routing", lambda v: v == "1"),
+        ("VERL_TPU_EP_ROE_SAVE_ROUTING_METADATA", "roe_save_routing_metadata", lambda v: v == "1"),
+        ("VERL_TPU_EP_ROE_REDUCE_BLOCK_SIZE", "roe_reduce_block_size", int),
+        ("VERL_TPU_EP_ROE_FUSED_W13_GATHER", "roe_fused_w13_gather", lambda v: v == "1"),
         ("VERL_TPU_EP_CHUNK_DW_FP32", "accumulate_chunk_weight_grads_fp32", lambda v: v == "1"),
         ("VERL_TPU_EP_MAX_INFLIGHT_CHUNKS", "max_inflight_chunks", int),
         ("VERL_TPU_EP_OVERFLOW_MODE", "ep_overflow_mode", str),
