@@ -387,7 +387,7 @@ def _engine_worker(rank: int, world: int, init_file: str) -> None:
             engine._simple_fsdp_loss_scale = 1.0 / world
             engine._embed_head_accum = accumulate
 
-            def forward_step(micro_batch, loss_function, forward_only):
+            def forward_step(micro_batch, loss_function, forward_only, loss_scalars=None):
                 seen.append(type(model.lm_head._simple_fsdp_parametrization_list[0]).__name__)
                 tokens, labels = batches[int(micro_batch["index"])]
                 logits = model(tokens)
