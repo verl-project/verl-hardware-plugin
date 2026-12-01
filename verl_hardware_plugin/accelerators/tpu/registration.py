@@ -24,6 +24,11 @@ try:
 except Exception as exc:
     logger.debug("TPU tpu-sync checkpoint engine registration failed: %s", exc)
 
+try:
+    from verl_hardware_plugin.accelerators.tpu import hetero  # noqa: F401
+except Exception as exc:
+    logger.debug("TPU hetero sampler registration failed: %s", exc)
+
 
 def register_rollout() -> None:
     """Keep upstream vLLM and SGLang loaders on non-TPU devices without importing them eagerly."""
