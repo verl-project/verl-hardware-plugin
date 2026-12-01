@@ -285,8 +285,8 @@ def _forward_step_reads(rec, monkeypatch, mode):
         finally:
             counter.active = False
 
-    def prepare_and_mark(model_output, micro_batch):
-        loss_model_output, loss_data = prepare(model_output, micro_batch)
+    def prepare_and_mark(model_output, micro_batch, loss_scalars=None):
+        loss_model_output, loss_data = prepare(model_output, micro_batch, loss_scalars)
         counter.mark(*(loss_data[k] for k in ("response_mask", "old_log_probs", "advantages") if k in loss_data))
         return loss_model_output, loss_data
 
