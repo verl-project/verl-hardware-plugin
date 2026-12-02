@@ -34,15 +34,17 @@ Implementations of the linear cross entropy with token entropy kernel.
 # ruff: noqa: E501
 # mypy: ignore-errors
 
+import importlib.metadata
 import itertools
 import os
+import re
 import typing
 from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
 
-from verl.utils.device import get_device_capability, get_device_name, get_torch_device, is_cuda_available
+from verl.utils.device import get_torch_device
 
 
 def _is_on_accelerator(t: torch.Tensor) -> bool:
@@ -61,7 +63,6 @@ try:
     import triton.language as tl
 
     HAVE_TRITON = True
-    SUPPORT_CUDA_TMA = is_cuda_available and get_device_capability()[0] >= 9 and hasattr(tl, "make_tensor_descriptor")
 
     from triton.backends.mlu import driver
 
@@ -69,13 +70,42 @@ try:
     TOTAL_CORE_NUM = _devprob.get("cluster_num") * _devprob.get("core_num_per_cluster")
 except ImportError:
     HAVE_TRITON = False
-    SUPPORT_CUDA_TMA = False
     # Keep the module importable without the MLU triton backend (community triton,
     # non-MLU environments): the autotune config selectors below read these at
     # module level, so they must exist even on the degraded path.
     _devprob = {}
     TOTAL_CORE_NUM = 0
 
+
+_REGRESSION_TRITON_MIN = (3, 4, 0, 2, 2, 0)
+
+
+def _triton_version_tuple() -> tuple[int, ...] | None:
+    try:
+        raw = importlib.metadata.version("triton")
+    except importlib.metadata.PackageNotFoundError:
+        raw = triton.__version__
+    base, _, suffix = raw.partition("+")
+    if not re.search(r"mlu(\d+(?:\.\d+)*)", suffix):
+        # No mlu suffix: either community triton (never MLU-tuned; the big
+        # tiles were tuned on triton-mlu only) or stripped metadata on a
+        # triton-mlu build where the real suffix is unknown. Conservative.
+        return None
+    numbers = []
+    for part in base.split(".")[:3]:
+        match = re.match(r"(\d+)", part)
+        numbers.append(int(match.group(1)) if match else 0)
+    numbers += [0] * (3 - len(numbers))
+    match = re.search(r"mlu(\d+(?:\.\d+)*)", suffix)
+    mlu = [int(item) for item in match.group(1).split(".")]
+    mlu += [0] * (3 - len(mlu))
+    return tuple(numbers + mlu)
+
+
+_TRITON_VERSION_TUPLE = _triton_version_tuple()
+_TRITON_LOW_VERSION_COMPAT = (
+    HAVE_TRITON and _TRITON_VERSION_TUPLE is not None and _TRITON_VERSION_TUPLE < _REGRESSION_TRITON_MIN
+)
 
 if not HAVE_TRITON:
     from contextlib import contextmanager
@@ -96,31 +126,6 @@ if not HAVE_TRITON:
     triton.jit = null_decorator
     triton.autotune = null_decorator
     tl = MagicMock()
-
-elif SUPPORT_CUDA_TMA:
-    # TMA descriptors require a global memory allocation
-    def alloc_fn(size: int, alignment: int, stream: typing.Optional[int]):
-        return torch.empty(size, device=get_device_name(), dtype=torch.int8)
-
-    # https://github.com/triton-lang/triton/commit/43625fc968b693ab51884ca95adbcf3e43483fd0
-    # Triton 3.5.0 stores allocators in ContextVar; values do not propagate to new
-    # threads by default. Some execution paths in verl use thread pools (e.g.,
-    # concurrent.futures), so we set a ContextVar *default* to avoid falling
-    # back to NullAllocator in worker threads.
-    try:
-        import contextvars
-
-        import triton.runtime._allocation as _triton_allocation
-
-        if isinstance(getattr(_triton_allocation, "_allocator", None), contextvars.ContextVar):
-            _triton_allocation._allocator = contextvars.ContextVar(
-                _triton_allocation._allocator.name,
-                default=alloc_fn,
-            )
-    except (ImportError, AttributeError):
-        pass
-
-    triton.set_allocator(alloc_fn)
 
 
 @dataclass
@@ -204,22 +209,57 @@ def set_backward_method(backward_method: BackwardEnum):
     _config._backward = backward_method
 
 
+def _tile_config(
+    block_m: int,
+    block_n: int,
+    block_k: int,
+    *,
+    num_stages: int,
+    num_warps: int,
+    group_size_m: typing.Optional[int] = None,
+) -> "triton.Config":
+    """Shorthand for the repeated BLOCK_SIZE_* ``triton.Config`` pattern.
+
+    ``num_stages``/``num_warps`` are required (no defaults): they are the two
+    levers that decide NRAM occupancy on MLU, so every call site states them
+    explicitly to keep the tuning auditable.
+    """
+    kwargs = {"BLOCK_SIZE_M": block_m, "BLOCK_SIZE_N": block_n, "BLOCK_SIZE_K": block_k}
+    if group_size_m is not None:
+        kwargs["GROUP_SIZE_M"] = group_size_m
+    return triton.Config(kwargs, num_stages=num_stages, num_warps=num_warps)
+
+
+def _entropy_forward_configs():
+    """NRAM-aware autotune list for the forward mainloop."""
+    if not _devprob:
+        # No MLU triton backend (community triton / CPU import): keep upstream.
+        return [
+            _tile_config(128, 1024, 256, num_stages=3, num_warps=4),
+            _tile_config(256, 256, 128, num_stages=3, num_warps=1),
+        ]
+    if _TRITON_LOW_VERSION_COMPAT:
+        return [
+            _tile_config(128, 1024, 256, num_stages=3, num_warps=4),
+            _tile_config(256, 128, 128, num_stages=3, num_warps=1),
+            _tile_config(64, 256, 256, num_stages=3, num_warps=1),
+            _tile_config(256, 256, 128, num_stages=3, num_warps=1),
+            _tile_config(64, 256, 128, num_stages=3, num_warps=1),
+        ]
+    return [
+        _tile_config(128, 128, 512, num_stages=3, num_warps=4),
+        _tile_config(64, 256, 256, num_stages=3, num_warps=1),
+        _tile_config(256, 256, 128, num_stages=3, num_warps=1),
+        _tile_config(256, 256, 256, num_stages=3, num_warps=1),
+        _tile_config(64, 256, 128, num_stages=3, num_warps=1),
+    ]
+
+
 @triton.autotune(
-    configs=[
-        triton.Config(
-            {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 1024, "BLOCK_SIZE_K": 256},
-            num_stages=3,
-            num_warps=4,
-        ),
-        triton.Config(
-            {"BLOCK_SIZE_M": 256, "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 128},
-            num_stages=3,
-            num_warps=1,
-        ),
-    ],
-    key=["num_tokens", "hidden_size", "vocab_size"],
+    configs=_entropy_forward_configs(),
+    key=["hidden_size", "vocab_size"],
 )
-@triton.jit
+@triton.jit(do_not_specialize=["num_tokens"])
 def efficient_entropy_kernel_general_mainloop(
     rank,
     hidden_ptr,
@@ -261,21 +301,6 @@ def efficient_entropy_kernel_general_mainloop(
     tile_start = core_num_tiles * pid
     cnt = tl.maximum(tl.minimum(core_num_tiles, total_tiles - tile_start), 0)
 
-    if USE_TMA:
-        hidden_desc = tl.make_tensor_descriptor(
-            hidden_ptr,
-            shape=[num_tokens, hidden_size],
-            strides=[stride_hidden_m, 1],
-            block_shape=[BLOCK_SIZE_M, BLOCK_SIZE_K],
-        )
-
-        weight_desc = tl.make_tensor_descriptor(
-            weight_ptr,
-            shape=[vocab_size, hidden_size],
-            strides=[stride_weight_n, 1],
-            block_shape=[BLOCK_SIZE_N, BLOCK_SIZE_K],
-        )
-
     for i in tl.range(cnt):
         tile_idx = tile_start + i
         pid_m = tile_idx % num_pid_m
@@ -286,8 +311,7 @@ def efficient_entropy_kernel_general_mainloop(
         offs_am = start_offs_am + tl.arange(0, BLOCK_SIZE_M)
         offs_k = tl.arange(0, BLOCK_SIZE_K)
 
-        if not USE_TMA:
-            hidden_ptrs = hidden_ptr + (offs_am[:, None] * stride_hidden_m + offs_k[None, :] * stride_hidden_k)
+        hidden_ptrs = hidden_ptr + (offs_am[:, None] * stride_hidden_m + offs_k[None, :] * stride_hidden_k)
 
         labels = tl.load(labels_ptr + offs_am, mask=offs_am < num_tokens)
 
@@ -300,29 +324,23 @@ def efficient_entropy_kernel_general_mainloop(
             offs_bn = start_offs_bn + tl.arange(0, BLOCK_SIZE_N)
 
             logits = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-            if not USE_TMA:
-                weight_ptrs = weight_ptr + (offs_bn[:, None] * stride_weight_n + offs_k[None, :] * stride_weight_k)
+            weight_ptrs = weight_ptr + (offs_bn[:, None] * stride_weight_n + offs_k[None, :] * stride_weight_k)
 
             for k in range(0, tl.cdiv(hidden_size, BLOCK_SIZE_K)):
                 hidden_ptrs_ = hidden_ptrs + k * BLOCK_SIZE_K * stride_hidden_k
                 weight_ptrs_ = weight_ptrs + k * BLOCK_SIZE_K * stride_weight_k
-                if USE_TMA:
-                    start_offs_k = k * BLOCK_SIZE_K
-                    _hidden = hidden_desc.load([start_offs_am, start_offs_k])
-                    _weight = weight_desc.load([start_offs_bn, start_offs_k])
-                else:
-                    _hidden = tl.load(
-                        hidden_ptrs_,
-                        mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_am[:, None] < num_tokens),
-                        other=0.0,
-                    )
+                _hidden = tl.load(
+                    hidden_ptrs_,
+                    mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_am[:, None] < num_tokens),
+                    other=0.0,
+                )
 
-                    _weight = tl.load(
-                        weight_ptrs_,
-                        mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K)
-                        & (offs_bn[:, None] < (min((pid_n + 1) * vocab_per_split, vocab_size))),
-                        other=0.0,
-                    )
+                _weight = tl.load(
+                    weight_ptrs_,
+                    mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K)
+                    & (offs_bn[:, None] < (min((pid_n + 1) * vocab_per_split, vocab_size))),
+                    other=0.0,
+                )
 
                 logits = tl.dot(_hidden, _weight.trans(), logits)
 
@@ -376,7 +394,7 @@ def epilogue_block_sizes(num_splits):
     return 32, 512
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_tokens"])
 def efficient_entropy_triton_kernel_epilogue(
     max_ptr,
     stride_max_m: tl.int64,
@@ -465,7 +483,7 @@ def epilogue_tp_block_sizes(num_splits):
     return 32, 512
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_tokens"])
 def efficient_entropy_triton_kernel_epilogue_tp(
     num_tokens,
     num_splits,
@@ -569,7 +587,7 @@ def epilogue_tp_update_config():
 
 
 @triton.autotune(configs=epilogue_tp_update_config(), key=[])
-@triton.jit
+@triton.jit(do_not_specialize=["num_tokens"])
 def efficient_entropy_triton_epilogue_tp_update(
     num_tokens,
     logprobs_ptr,
@@ -728,7 +746,7 @@ def efficient_entropy_forward(
             _logprobs.stride(0),
             logprobs,
             1.0 / temperature,
-            USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
+            USE_TMA=False,
         )
     else:
         raise AssertionError("Triton is required for efficient entropy kernel")
@@ -829,27 +847,28 @@ def efficient_entropy_forward(
     return (logprobs, entropy, maximum, accumulate, entropy_b)
 
 
+def _entropy_backward_mainloop_mn_configs():
+    """NRAM-aware autotune list for the fused (d_logits+d_hidden+d_weight) backward."""
+    if not _devprob:
+        # No MLU triton backend (community triton / CPU import): keep upstream.
+        return [
+            _tile_config(128, 128, 256, num_stages=2, num_warps=4, group_size_m=16),
+            _tile_config(128, 64, 512, num_stages=3, num_warps=4, group_size_m=16),
+            _tile_config(128, 128, 256, num_stages=1, num_warps=1, group_size_m=16),
+        ]
+    return [
+        _tile_config(128, 64, 256, num_stages=1, num_warps=1, group_size_m=16),
+        _tile_config(128, 128, 256, num_stages=2, num_warps=4, group_size_m=16),
+        _tile_config(128, 128, 256, num_stages=1, num_warps=1, group_size_m=16),
+    ]
+
+
 @triton.autotune(
-    configs=[
-        triton.Config(
-            {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 256, "GROUP_SIZE_M": 16},
-            num_stages=2,
-            num_warps=4,
-        ),
-        triton.Config(
-            {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 512, "GROUP_SIZE_M": 16},
-            num_stages=3,
-            num_warps=4,
-        ),
-        triton.Config(
-            {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 256, "GROUP_SIZE_M": 16},
-            num_stages=1,
-            num_warps=1,
-        ),
-    ],
-    key=["num_tokens", "hidden_size", "vocab_size"],
+    configs=_entropy_backward_mainloop_mn_configs(),
+    key=["hidden_size", "vocab_size"],
+    reset_to_zero=["d_hidden_ptr", "d_weight_ptr"],
 )
-@triton.jit
+@triton.jit(do_not_specialize=["num_tokens"])
 def efficient_entropy_backward_kernel_general_mainloop_MN(
     num_tokens: int,
     hidden_size: int,
@@ -907,21 +926,6 @@ def efficient_entropy_backward_kernel_general_mainloop_MN(
     tile_start = core_num_tiles * pid
     cnt = tl.maximum(tl.minimum(core_num_tiles, total_tiles - tile_start), 0)
 
-    if USE_TMA:
-        hidden_desc = tl.make_tensor_descriptor(
-            hidden_ptr,
-            shape=[num_tokens, hidden_size],
-            strides=[stride_hidden_m, 1],
-            block_shape=[BLOCK_SIZE_M, BLOCK_SIZE_K],
-        )
-
-        weight_desc = tl.make_tensor_descriptor(
-            weight_ptr,
-            shape=[vocab_size, hidden_size],
-            strides=[stride_weight_n, 1],
-            block_shape=[BLOCK_SIZE_N, BLOCK_SIZE_K],
-        )
-
     for i in tl.range(cnt):
         tile_idx = tile_start + i
         group_id = tile_idx // num_pid_in_group
@@ -956,35 +960,28 @@ def efficient_entropy_backward_kernel_general_mainloop_MN(
         entropy_b = tl.load(entropy_b_ptr + offs_am * stride_entropy_b, mask=offs_am < num_tokens, other=0.0)
         labels = tl.load(labels_ptr + offs_am * stride_labels, mask=offs_am < num_tokens, other=0)
 
-        if not USE_TMA:
-            hidden_ptrs = hidden_ptr + (offs_am[:, None] * stride_hidden_m + offs_k[None, :] * stride_hidden_k)
-            weight_ptrs0 = weight_ptr + (offs_n0[:, None] * stride_weight_n + offs_k[None, :] * stride_weight_k)
-            weight_ptrs1 = weight_ptr + (offs_n1[:, None] * stride_weight_n + offs_k[None, :] * stride_weight_k)
+        hidden_ptrs = hidden_ptr + (offs_am[:, None] * stride_hidden_m + offs_k[None, :] * stride_hidden_k)
+        weight_ptrs0 = weight_ptr + (offs_n0[:, None] * stride_weight_n + offs_k[None, :] * stride_weight_k)
+        weight_ptrs1 = weight_ptr + (offs_n1[:, None] * stride_weight_n + offs_k[None, :] * stride_weight_k)
 
         logits0 = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
         logits1 = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
         for k in range(0, tl.cdiv(hidden_size, BLOCK_SIZE_K)):
-            if USE_TMA:
-                start_offs_k = k * BLOCK_SIZE_K
-                _hidden = hidden_desc.load([start_offs_am, start_offs_k])
-                _weight0 = weight_desc.load([offs_n0[0], start_offs_k])
-                _weight1 = weight_desc.load([offs_n1[0], start_offs_k])
-            else:
-                _hidden = tl.load(
-                    hidden_ptrs + k * BLOCK_SIZE_K * stride_hidden_k,
-                    mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_am[:, None] < num_tokens),
-                    other=0.0,
-                )
-                _weight0 = tl.load(
-                    weight_ptrs0 + k * BLOCK_SIZE_K * stride_weight_k,
-                    mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_n0[:, None] < vocab_size),
-                    other=0.0,
-                )
-                _weight1 = tl.load(
-                    weight_ptrs1 + k * BLOCK_SIZE_K * stride_weight_k,
-                    mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_n1[:, None] < vocab_size),
-                    other=0.0,
-                )
+            _hidden = tl.load(
+                hidden_ptrs + k * BLOCK_SIZE_K * stride_hidden_k,
+                mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_am[:, None] < num_tokens),
+                other=0.0,
+            )
+            _weight0 = tl.load(
+                weight_ptrs0 + k * BLOCK_SIZE_K * stride_weight_k,
+                mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_n0[:, None] < vocab_size),
+                other=0.0,
+            )
+            _weight1 = tl.load(
+                weight_ptrs1 + k * BLOCK_SIZE_K * stride_weight_k,
+                mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_n1[:, None] < vocab_size),
+                other=0.0,
+            )
             logits0 = tl.dot(_hidden, _weight0.T, logits0)
             logits1 = tl.dot(_hidden, _weight1.T, logits1)
 
@@ -1004,21 +1001,16 @@ def efficient_entropy_backward_kernel_general_mainloop_MN(
         d_logits0 *= rcp_temperature
         d_logits1 *= rcp_temperature
 
-        if not USE_TMA:
-            d_hidden_ptrs = d_hidden_ptr + offs_am[:, None] * stride_d_hidden_m + offs_k[None, :] * stride_d_hidden_k
-            d_weight_ptrs0 = d_weight_ptr + offs_n0[:, None] * stride_d_weight_n + offs_k[None, :] * stride_d_weight_k
-            d_weight_ptrs1 = d_weight_ptr + offs_n1[:, None] * stride_d_weight_n + offs_k[None, :] * stride_d_weight_k
+        d_hidden_ptrs = d_hidden_ptr + offs_am[:, None] * stride_d_hidden_m + offs_k[None, :] * stride_d_hidden_k
+        d_weight_ptrs0 = d_weight_ptr + offs_n0[:, None] * stride_d_weight_n + offs_k[None, :] * stride_d_weight_k
+        d_weight_ptrs1 = d_weight_ptr + offs_n1[:, None] * stride_d_weight_n + offs_k[None, :] * stride_d_weight_k
 
         for k in range(0, tl.cdiv(hidden_size, BLOCK_SIZE_K)):
-            start_offs_k = k * BLOCK_SIZE_K
-            if USE_TMA:
-                _hidden = hidden_desc.load([start_offs_am, start_offs_k])
-            else:
-                _hidden = tl.load(
-                    hidden_ptrs + k * BLOCK_SIZE_K * stride_hidden_k,
-                    mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_am[:, None] < num_tokens),
-                    other=0.0,
-                )
+            _hidden = tl.load(
+                hidden_ptrs + k * BLOCK_SIZE_K * stride_hidden_k,
+                mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_am[:, None] < num_tokens),
+                other=0.0,
+            )
             _d_weight0 = tl.dot(d_logits0.trans(), _hidden.to(tl.float32))
             tl.atomic_add(
                 d_weight_ptrs0 + k * BLOCK_SIZE_K * stride_d_weight_k,
@@ -1032,20 +1024,16 @@ def efficient_entropy_backward_kernel_general_mainloop_MN(
                 mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_n1[:, None] < vocab_size),
             )
 
-            if USE_TMA:
-                _weight0 = weight_desc.load([offs_n0[0], start_offs_k])
-                _weight1 = weight_desc.load([offs_n1[0], start_offs_k])
-            else:
-                _weight0 = tl.load(
-                    weight_ptrs0 + k * BLOCK_SIZE_K * stride_weight_k,
-                    mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_n0[:, None] < vocab_size),
-                    other=0.0,
-                )
-                _weight1 = tl.load(
-                    weight_ptrs1 + k * BLOCK_SIZE_K * stride_weight_k,
-                    mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_n1[:, None] < vocab_size),
-                    other=0.0,
-                )
+            _weight0 = tl.load(
+                weight_ptrs0 + k * BLOCK_SIZE_K * stride_weight_k,
+                mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_n0[:, None] < vocab_size),
+                other=0.0,
+            )
+            _weight1 = tl.load(
+                weight_ptrs1 + k * BLOCK_SIZE_K * stride_weight_k,
+                mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_n1[:, None] < vocab_size),
+                other=0.0,
+            )
             _d_hidden0 = tl.dot(d_logits0, _weight0.to(tl.float32))
             _d_hidden1 = tl.dot(d_logits1, _weight1.to(tl.float32))
             tl.atomic_add(
@@ -1056,57 +1044,19 @@ def efficient_entropy_backward_kernel_general_mainloop_MN(
 
 
 def _entropy_backward_d_hidden_configs():
-    """Per-part autotune list, tuned with tuning/sweep_backward_kernels.py.
-
-    Parts differ in on-chip memory: 512 KB-NRAM parts vs 1 MB-NRAM parts
-    (e.g. MLU692/M9). The two winner sets are mutually incompatible — a config
-    tuned on one part can exhaust NRAM/SRAM on the other, so pick by
-    ``max_nram_size`` instead of merging the lists.
-    """
-    if _devprob.get("max_nram_size", 0) >= 1024 * 1024:
-        # 1 MB-NRAM parts: 1.00x on every shape in results_local.jsonl
-        return [
-            # large tokens / hidden: overall fastest
-            triton.Config(
-                {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 512, "GROUP_SIZE_M": 8},
-                num_stages=1,
-                num_warps=1,
-            ),
-            # hidden_size=8192-class shapes
-            triton.Config(
-                {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 256, "GROUP_SIZE_M": 8},
-                num_stages=3,
-                num_warps=1,
-            ),
-            # small / odd shapes (e.g. correctness-guard sizes)
-            triton.Config(
-                {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 256, "GROUP_SIZE_M": 8},
-                num_stages=3,
-                num_warps=4,
-            ),
-        ]
-    # 512 KB-NRAM parts: 1.00x on every shape in results.jsonl / results_refine.jsonl
     return [
-        # best on every training shape scanned
-        triton.Config(
-            {"BLOCK_SIZE_M": 256, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 512, "GROUP_SIZE_M": 8},
-            num_stages=2,
-            num_warps=4,
-        ),
-        # small / odd shapes (e.g. correctness-guard sizes)
-        triton.Config(
-            {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 256, "GROUP_SIZE_M": 8},
-            num_stages=3,
-            num_warps=4,
-        ),
+        _tile_config(128, 64, 512, num_stages=1, num_warps=1, group_size_m=8),
+        _tile_config(128, 64, 256, num_stages=3, num_warps=1, group_size_m=8),
+        _tile_config(128, 128, 256, num_stages=3, num_warps=4, group_size_m=8),
+        _tile_config(256, 64, 512, num_stages=2, num_warps=4, group_size_m=8),
     ]
 
 
 @triton.autotune(
     configs=_entropy_backward_d_hidden_configs(),
-    key=["num_tokens", "hidden_size", "vocab_size"],
+    key=["hidden_size", "vocab_size"],
 )
-@triton.jit
+@triton.jit(do_not_specialize=["num_tokens"])
 def efficient_entropy_backward_kernel_d_hidden(
     num_tokens: int,
     hidden_size: int,
@@ -1256,48 +1206,18 @@ def efficient_entropy_backward_kernel_d_hidden(
 
 
 def _entropy_backward_d_weight_configs():
-    """Per-part autotune list, tuned with tuning/sweep_backward_kernels.py.
-
-    Same NRAM-based part split as ``_entropy_backward_d_hidden_configs``; the
-    two winner sets are mutually incompatible (NRAM/SRAM overflow across parts).
-    """
-    if _devprob.get("max_nram_size", 0) >= 1024 * 1024:
-        # 1 MB-NRAM parts, tuned on MLU692/M9 (results_local.jsonl). Pruned:
-        # the dropped (256,64,512,s2,w4) twin only beat (256,64,512,s3,w4) by
-        # ~2% on the small correctness-guard shape (noise-level elsewhere).
-        return [
-            # best on hidden_size>=4096 shapes
-            triton.Config(
-                {"BLOCK_SIZE_M": 256, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 512, "GROUP_SIZE_M": 8},
-                num_stages=3,
-                num_warps=4,
-            ),
-            # best on hidden_size=2048-class shapes
-            triton.Config(
-                {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 256, "GROUP_SIZE_M": 8},
-                num_stages=3,
-                num_warps=1,
-            ),
-        ]
-    # 512 KB-NRAM parts, tuned on m9dk (results.jsonl / results_refine.jsonl).
-    # Pruned to a single config: the dropped (256,64,512,s3,w4) was only ~1%
-    # ahead on training shapes (noise-level) and ~2% ahead on the small
-    # correctness-guard shape.
     return [
-        # best or within ~1% on every training shape scanned
-        triton.Config(
-            {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 512, "GROUP_SIZE_M": 8},
-            num_stages=3,
-            num_warps=4,
-        ),
+        _tile_config(128, 128, 512, num_stages=3, num_warps=4, group_size_m=8),
+        _tile_config(256, 64, 512, num_stages=3, num_warps=4, group_size_m=8),
+        _tile_config(128, 64, 256, num_stages=3, num_warps=1, group_size_m=8),
     ]
 
 
 @triton.autotune(
     configs=_entropy_backward_d_weight_configs(),
-    key=["num_tokens", "hidden_size", "vocab_size"],
+    key=["hidden_size", "vocab_size"],
 )
-@triton.jit
+@triton.jit(do_not_specialize=["num_tokens"])
 def efficient_entropy_backward_kernel_d_weight(
     num_tokens: int,
     hidden_size: int,
@@ -1458,22 +1378,30 @@ def efficient_entropy_backward_kernel_d_weight(
         )
 
 
+def _entropy_backward_d_logits_configs():
+    """NRAM-aware autotune list shared by both d_logits kernels:
+    ``efficient_entropy_backward_kernel_general_d_logits``
+    (``BackwardEnum._Total_Separate``) and
+    ``efficient_entropy_backward_kernel_general_d_logits_split_N``
+    (``BackwardEnum._Split_Dlogits_N``) — same tile space, one list.
+    """
+    if not _devprob:
+        return [
+            _tile_config(256, 128, 512, num_stages=3, num_warps=8, group_size_m=16),
+            _tile_config(256, 64, 256, num_stages=3, num_warps=1, group_size_m=16),
+        ]
+    return [
+        _tile_config(128, 64, 256, num_stages=3, num_warps=1, group_size_m=16),
+        _tile_config(128, 64, 128, num_stages=3, num_warps=1, group_size_m=16),
+        _tile_config(256, 64, 256, num_stages=3, num_warps=1, group_size_m=16),
+    ]
+
+
 @triton.autotune(
-    configs=[
-        triton.Config(
-            {"BLOCK_SIZE_M": 256, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 512, "GROUP_SIZE_M": 16},
-            num_stages=3,
-            num_warps=8,
-        ),
-        triton.Config(
-            {"BLOCK_SIZE_M": 256, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 256, "GROUP_SIZE_M": 16},
-            num_stages=3,
-            num_warps=1,
-        ),
-    ],
-    key=["num_tokens", "hidden_size", "vocab_size"],
+    configs=_entropy_backward_d_logits_configs(),
+    key=["hidden_size", "vocab_size"],
 )
-@triton.jit
+@triton.jit(do_not_specialize=["num_tokens"])
 def efficient_entropy_backward_kernel_general_d_logits(
     num_tokens: int,
     hidden_size: int,
@@ -1520,22 +1448,6 @@ def efficient_entropy_backward_kernel_general_d_logits(
     tile_start = core_num_tiles * pid
     cnt = tl.maximum(tl.minimum(core_num_tiles, total_tiles - tile_start), 0)
 
-    if USE_TMA:
-        # TMA descriptors describe the whole tensors and are tile-independent,
-        # so create them once outside the per-tile loop.
-        hidden_desc = tl.make_tensor_descriptor(
-            hidden_ptr,
-            shape=[num_tokens, hidden_size],
-            strides=[stride_hidden_m, 1],
-            block_shape=[BLOCK_SIZE_M, BLOCK_SIZE_K],
-        )
-        weight_desc = tl.make_tensor_descriptor(
-            weight_ptr,
-            shape=[vocab_size, hidden_size],
-            strides=[stride_weight_n, 1],
-            block_shape=[BLOCK_SIZE_N, BLOCK_SIZE_K],
-        )
-
     for i in tl.range(cnt):
         tile_idx = tile_start + i
         # L2-cache swizzling decode (same grouping as the GEMM mainloop)
@@ -1576,36 +1488,29 @@ def efficient_entropy_backward_kernel_general_d_logits(
         logits0 = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
         logits1 = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
-        if not USE_TMA:
-            hidden_ptrs = hidden_ptr + (offs_am[:, None] * stride_hidden_m + offs_k[None, :] * stride_hidden_k)
-            weight_ptrs0 = weight_ptr + (offs_bn0[:, None] * stride_weight_n + offs_k[None, :] * stride_weight_k)
-            weight_ptrs1 = weight_ptr + (offs_bn1[:, None] * stride_weight_n + offs_k[None, :] * stride_weight_k)
+        hidden_ptrs = hidden_ptr + (offs_am[:, None] * stride_hidden_m + offs_k[None, :] * stride_hidden_k)
+        weight_ptrs0 = weight_ptr + (offs_bn0[:, None] * stride_weight_n + offs_k[None, :] * stride_weight_k)
+        weight_ptrs1 = weight_ptr + (offs_bn1[:, None] * stride_weight_n + offs_k[None, :] * stride_weight_k)
 
         for k in range(0, tl.cdiv(hidden_size, BLOCK_SIZE_K)):
-            start_offs_k = k * BLOCK_SIZE_K
-            if USE_TMA:
-                _hidden = hidden_desc.load([start_offs_am, start_offs_k])
-                _weight0 = weight_desc.load([start_offs_bn, start_offs_k])
-                _weight1 = weight_desc.load([start_offs_bn + BLOCK_SIZE_N, start_offs_k])
-            else:
-                hidden_ptrs_ = BLOCK_SIZE_K * stride_hidden_k * k + hidden_ptrs
-                weight_ptrs0_ = BLOCK_SIZE_K * stride_weight_k * k + weight_ptrs0
-                weight_ptrs1_ = BLOCK_SIZE_K * stride_weight_k * k + weight_ptrs1
-                _hidden = tl.load(
-                    hidden_ptrs_,
-                    mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_am[:, None] < num_tokens),
-                    other=0.0,
-                )
-                _weight0 = tl.load(
-                    weight_ptrs0_,
-                    mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_bn0[:, None] < vocab_size),
-                    other=0.0,
-                )
-                _weight1 = tl.load(
-                    weight_ptrs1_,
-                    mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_bn1[:, None] < vocab_size),
-                    other=0.0,
-                )
+            hidden_ptrs_ = BLOCK_SIZE_K * stride_hidden_k * k + hidden_ptrs
+            weight_ptrs0_ = BLOCK_SIZE_K * stride_weight_k * k + weight_ptrs0
+            weight_ptrs1_ = BLOCK_SIZE_K * stride_weight_k * k + weight_ptrs1
+            _hidden = tl.load(
+                hidden_ptrs_,
+                mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_am[:, None] < num_tokens),
+                other=0.0,
+            )
+            _weight0 = tl.load(
+                weight_ptrs0_,
+                mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_bn0[:, None] < vocab_size),
+                other=0.0,
+            )
+            _weight1 = tl.load(
+                weight_ptrs1_,
+                mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_bn1[:, None] < vocab_size),
+                other=0.0,
+            )
             logits0 = tl.dot(_hidden, _weight0.T, logits0)
             logits1 = tl.dot(_hidden, _weight1.T, logits1)
 
@@ -1641,21 +1546,10 @@ def efficient_entropy_backward_kernel_general_d_logits(
 
 
 @triton.autotune(
-    configs=[
-        triton.Config(
-            {"BLOCK_SIZE_M": 256, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 512, "GROUP_SIZE_M": 16},
-            num_stages=3,
-            num_warps=8,
-        ),
-        triton.Config(
-            {"BLOCK_SIZE_M": 256, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 256, "GROUP_SIZE_M": 16},
-            num_stages=3,
-            num_warps=1,
-        ),
-    ],
-    key=["num_tokens", "hidden_size", "vocab_size"],
+    configs=_entropy_backward_d_logits_configs(),
+    key=["hidden_size", "vocab_size"],
 )
-@triton.jit
+@triton.jit(do_not_specialize=["num_tokens"])
 def efficient_entropy_backward_kernel_general_d_logits_split_N(
     split_idx: int,
     num_tokens: int,
@@ -1704,22 +1598,6 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     tile_start = core_num_tiles * pid
     cnt = tl.maximum(tl.minimum(core_num_tiles, total_tiles - tile_start), 0)
 
-    if USE_TMA:
-        # TMA descriptors describe the whole tensors and are tile-independent,
-        # so create them once outside the per-tile loop.
-        hidden_desc = tl.make_tensor_descriptor(
-            hidden_ptr,
-            shape=[num_tokens, hidden_size],
-            strides=[stride_hidden_m, 1],
-            block_shape=[BLOCK_SIZE_M, BLOCK_SIZE_K],
-        )
-        weight_desc = tl.make_tensor_descriptor(
-            weight_ptr,
-            shape=[vocab_size, hidden_size],
-            strides=[stride_weight_n, 1],
-            block_shape=[BLOCK_SIZE_N, BLOCK_SIZE_K],
-        )
-
     for i in tl.range(cnt):
         tile_idx = tile_start + i
         # L2-cache swizzling decode (same grouping as the GEMM mainloop)
@@ -1756,37 +1634,30 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
         logits0 = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
         logits1 = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
-        if not USE_TMA:
-            hidden_ptrs = hidden_ptr + (offs_am[:, None] * stride_hidden_m + offs_k[None, :] * stride_hidden_k)
-            weight_ptrs0 = weight_ptr + (offs_bn0[:, None] * stride_weight_n + offs_k[None, :] * stride_weight_k)
-            weight_ptrs1 = weight_ptr + (offs_bn1[:, None] * stride_weight_n + offs_k[None, :] * stride_weight_k)
-            vocab_right_bound = min((split_idx + 1) * vocab_per_split, vocab_size)
+        hidden_ptrs = hidden_ptr + (offs_am[:, None] * stride_hidden_m + offs_k[None, :] * stride_hidden_k)
+        weight_ptrs0 = weight_ptr + (offs_bn0[:, None] * stride_weight_n + offs_k[None, :] * stride_weight_k)
+        weight_ptrs1 = weight_ptr + (offs_bn1[:, None] * stride_weight_n + offs_k[None, :] * stride_weight_k)
+        vocab_right_bound = min((split_idx + 1) * vocab_per_split, vocab_size)
 
         for k in range(0, tl.cdiv(hidden_size, BLOCK_SIZE_K)):
-            if USE_TMA:
-                start_offs_k = k * BLOCK_SIZE_K
-                _hidden = hidden_desc.load([start_offs_am, start_offs_k])
-                _weight0 = weight_desc.load([start_offs_bn, start_offs_k])
-                _weight1 = weight_desc.load([start_offs_bn + BLOCK_SIZE_N, start_offs_k])
-            else:
-                hidden_ptrs_ = k * BLOCK_SIZE_K * stride_hidden_k + hidden_ptrs
-                weight_ptrs0_ = k * BLOCK_SIZE_K * stride_weight_k + weight_ptrs0
-                weight_ptrs1_ = k * BLOCK_SIZE_K * stride_weight_k + weight_ptrs1
-                _hidden = tl.load(
-                    hidden_ptrs_,
-                    mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_am[:, None] < num_tokens),
-                    other=0.0,
-                )
-                _weight0 = tl.load(
-                    weight_ptrs0_,
-                    mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_bn0[:, None] < vocab_right_bound),
-                    other=0.0,
-                )
-                _weight1 = tl.load(
-                    weight_ptrs1_,
-                    mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_bn1[:, None] < vocab_right_bound),
-                    other=0.0,
-                )
+            hidden_ptrs_ = k * BLOCK_SIZE_K * stride_hidden_k + hidden_ptrs
+            weight_ptrs0_ = k * BLOCK_SIZE_K * stride_weight_k + weight_ptrs0
+            weight_ptrs1_ = k * BLOCK_SIZE_K * stride_weight_k + weight_ptrs1
+            _hidden = tl.load(
+                hidden_ptrs_,
+                mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_am[:, None] < num_tokens),
+                other=0.0,
+            )
+            _weight0 = tl.load(
+                weight_ptrs0_,
+                mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_bn0[:, None] < vocab_right_bound),
+                other=0.0,
+            )
+            _weight1 = tl.load(
+                weight_ptrs1_,
+                mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_bn1[:, None] < vocab_right_bound),
+                other=0.0,
+            )
             logits0 = tl.dot(_hidden, _weight0.T, logits0)
             logits1 = tl.dot(_hidden, _weight1.T, logits1)
 
@@ -1923,7 +1794,7 @@ def efficient_entropy_backward(
             d_weight.stride(0),
             d_weight.stride(1),
             1.0 / temperature,
-            USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
+            USE_TMA=False,
         )
 
     elif _config._backward == BackwardEnum._Total_Separate:
@@ -1961,7 +1832,7 @@ def efficient_entropy_backward(
                 _d_logits.stride(0),
                 _d_logits.stride(1),
                 1.0 / temperature,
-                USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
+                USE_TMA=False,
             )
 
             torch.matmul(_d_logits, weight, out=d_hidden)
@@ -2009,7 +1880,7 @@ def efficient_entropy_backward(
                 _d_logits.stride(0),
                 _d_logits.stride(1),
                 1.0 / temperature,
-                USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
+                USE_TMA=False,
             )
 
             if split_idx == (num_splits - 1):
