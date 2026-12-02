@@ -26,12 +26,12 @@ import torch
 # Unscaled floating-point parameter dtypes that ``copy_into`` may write directly; quantized dtypes (FP8, int8, FP4)
 # carry separate scale tensors and would be silently corrupted by an unscaled ``copy_``.
 UNQUANTIZED_PARAM_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-_UNQUANTIZED_LINEAR_METHODS = (
+UNQUANTIZED_LINEAR_METHODS = (
     "UnquantizedLinearMethod",
     "VllmUnquantizedLinearMethod",
     "UnquantizedEmbeddingMethod",
 )
-_QUANTIZED_WEIGHT_ATTRS = ("weight_scale", "weight_scale_inv", "weight_packed", "qweight")
+QUANTIZED_WEIGHT_ATTRS = ("weight_scale", "weight_scale_inv", "weight_packed", "qweight")
 
 # ``(sharding_spec, local_shape)`` of a tensor on one TP rank, e.g. ``(["tp", ""], [rows // tp, cols])``.
 ShardingRule = tuple[list[str], list[int]]
@@ -159,26 +159,43 @@ def loader_error(
     return ""
 
 
-def non_moe_quantized_reason(vllm_model: Any, moe_modules: Sequence[tuple[str, Any]] = ()) -> str:
+def non_moe_quantized_reason(
+    vllm_model: Any,
+    moe_modules: Sequence[tuple[str, Any]] = (),
+    allowed_quantized_modules: Sequence[tuple[str, Any]] = (),
+) -> str:
     """Why ``vllm_model``'s non-expert layers cannot be written by ``copy_into`` (quantized), or ``""``.
 
     ``copy_into`` copies unscaled bf16 slices straight into ``model_sd[key]``: on a quantized linear or embedding
     parameter (e.g. ``VllmFp8LinearMethodTPU``'s ``float8_e4m3fn`` ``weight`` paired with ``weight_scale``) PyTorch's
-    ``copy_`` silently casts the unscaled values and leaves the old scale in place.
+    ``copy_`` silently casts the unscaled values and leaves the old scale in place. Callers that install specific
+    quantized modules themselves (e.g. Qwen3.5's FP8 ``shared_expert`` linears) pass them in
+    ``allowed_quantized_modules`` after validating them.
     """
     modules = list(vllm_model.named_modules()) if hasattr(vllm_model, "named_modules") else []
     moe_objs = [m for _, m in moe_modules] or [
         m for _, m in modules if hasattr(m, "w13_weight") and hasattr(m, "quant_method")
     ]
-    moe_ids = {id(m) for m in moe_objs}
-    moe_param_ids = {id(p) for m in moe_objs if isinstance(m, torch.nn.Module) for p in m.parameters()}
+    skip_objs = [*moe_objs, *(m for _, m in allowed_quantized_modules)]
+    skip_ids = {id(m) for m in skip_objs}
+    skip_param_ids = {id(p) for m in skip_objs if isinstance(m, torch.nn.Module) for p in m.parameters()}
+    allowed_param_keys: set[str] = set()
+    for mod_name, m in allowed_quantized_modules:
+        if mod_name:
+            for leaf in ("weight", *QUANTIZED_WEIGHT_ATTRS):
+                allowed_param_keys.add(f"{mod_name}.{leaf}")
+        if not isinstance(m, torch.nn.Module):
+            for attr in ("weight", *QUANTIZED_WEIGHT_ATTRS):
+                t = getattr(m, attr, None)
+                if isinstance(t, torch.Tensor):
+                    skip_param_ids.add(id(t))
     for name, m in modules:
-        if id(m) in moe_ids:
+        if id(m) in skip_ids:
             continue
         qm = getattr(m, "quant_method", None)
-        if qm is not None and hasattr(m, "weight") and type(qm).__name__ not in _UNQUANTIZED_LINEAR_METHODS:
+        if qm is not None and hasattr(m, "weight") and type(qm).__name__ not in UNQUANTIZED_LINEAR_METHODS:
             return f"vLLM's non-expert {name or type(m).__name__} uses quantized method {type(qm).__name__}"
-        for attr in _QUANTIZED_WEIGHT_ATTRS:
+        for attr in QUANTIZED_WEIGHT_ATTRS:
             if isinstance(getattr(m, attr, None), torch.Tensor):
                 return f"vLLM's non-expert {name or type(m).__name__} has {attr}"
     named_params = (
@@ -189,7 +206,7 @@ def non_moe_quantized_reason(vllm_model: Any, moe_modules: Sequence[tuple[str, A
         else ()
     )
     for key, param in named_params:
-        if id(param) in moe_param_ids or ".experts." in f".{key}.":
+        if id(param) in skip_param_ids or key in allowed_param_keys or ".experts." in f".{key}.":
             continue
         local = param.to_local() if hasattr(param, "to_local") else param
         if isinstance(local, torch.Tensor) and local.dtype not in UNQUANTIZED_PARAM_DTYPES:

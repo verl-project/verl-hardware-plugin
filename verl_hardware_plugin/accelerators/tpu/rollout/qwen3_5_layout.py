@@ -64,15 +64,20 @@ from verl_hardware_plugin.accelerators.tpu.rollout.moe_weights import (
     MOE_LAYOUT_TPU_EP_QUANT,
     MOE_QUANTIZED_LAYOUTS,
     ExpertWireQuant,
+    Fp8SharedExpertPlan,
     MoeRequant,
     ParityCheckFn,
+    allowed_fp8_shared_expert_modules,
+    discover_fp8_shared_experts,
     ep_quant_loader_error,
     ep_zero_copy_targets,
     format_ep_expert_weight,
     plan_ep_moe_layers,
+    plan_fp8_shared_experts,
     plan_moe_layers,
     write_ep_scales,
     write_experts,
+    write_fp8_shared_expert,
 )
 
 # HF model types of the Qwen3.5 text models this module installs.
@@ -201,6 +206,9 @@ class DirectInstallPlan:
     expert_keys: dict[tuple[str, str], str] = field(default_factory=dict)
     # The rollout's quantized expert format for ``moe_weights.MOE_QUANTIZED_LAYOUTS`` (resolved once by the plan).
     moe_requant: Optional[MoeRequant] = None
+    # Per-block validated FP8 ``shared_expert`` (+ optional ``fused_moe_decode`` ``_fmd_*`` buffers) plans, keyed by
+    # trainer block prefix (e.g. ``model.layers.0``).
+    shared_experts: dict[str, Fp8SharedExpertPlan] = field(default_factory=dict)
 
 
 def make_tpu_sync_local_layout(
@@ -389,13 +397,29 @@ def plan_direct_install(
         return None, f"worker rank {worker_rank} is not its TP rank {tp_rank}"
 
     moe_modules = [(n, m) for n, m in modules if hasattr(m, "w13_weight") and hasattr(m, "quant_method")]
-    quant_why = non_moe_quantized_reason(vllm_model, moe_modules if expert_blocks else ())
+    shared_plans: list[Fp8SharedExpertPlan] = []
+    if expert_blocks and moe_modules:
+        discovered, shared_why = discover_fp8_shared_experts(vllm_model, moe_modules)
+        if discovered is None:
+            return None, shared_why
+        shared_plans = discovered
+    if shared_plans and not allow_quantized_moe:
+        return None, (
+            "vLLM's FP8 shared_expert: the direct install of quantized experts is off "
+            "(engine_kwargs.tpu-sync.direct_install_quantized_moe=False)"
+        )
+    quant_why = non_moe_quantized_reason(
+        vllm_model,
+        moe_modules if expert_blocks else (),
+        allowed_quantized_modules=allowed_fp8_shared_expert_modules(shared_plans),
+    )
     if quant_why:
         return None, quant_why
 
     moe_layout = None
     expert_parallel = False
     moe_requant = None
+    planned_shared_experts: dict[str, Fp8SharedExpertPlan] = {}
     if expert_blocks:
         non_3d = sorted(
             name for name, shape in global_shapes.items() if name.endswith(expert_suffixes) and len(shape) != 3
@@ -418,6 +442,7 @@ def plan_direct_install(
                 None,
                 f"vLLM has {len(moe_modules)} fused-MoE layers, the trainer sent {len(expert_blocks)} MoE blocks",
             )
+        validated_fmd_moe_ids = {id(p.moe_module) for p in shared_plans if p.fused_moe_decode_armed}
 
         if wire_ep:
             ep_plan, why = plan_ep_moe_layers(
@@ -430,6 +455,7 @@ def plan_direct_install(
                 tp_rank,
                 allow_quantized=allow_quantized_moe,
                 global_dtypes=global_dtypes,
+                validated_fmd_moe_ids=validated_fmd_moe_ids,
             )
             if ep_plan is None:
                 return None, why
@@ -450,6 +476,7 @@ def plan_direct_install(
                 tp_rank,
                 allow_quantized=allow_quantized_moe,
                 use_ep_at_tp1=True,
+                validated_fmd_moe_ids=validated_fmd_moe_ids,
             )
             if moe_plan is None:
                 return None, why
@@ -467,10 +494,32 @@ def plan_direct_install(
                             f"(moe_intermediate_size={dims.moe_intermediate_size})"
                         )
             moe_layout, expert_parallel, moe_requant = moe_plan
+
+        if shared_plans:
+            planned_shared, shared_why = plan_fp8_shared_experts(
+                shared_plans,
+                expert_blocks,
+                moe_modules,
+                global_shapes,
+                tp_size,
+                global_dtypes=global_dtypes,
+                vllm_model=vllm_model,
+            )
+            if planned_shared is None:
+                return None, shared_why
+            planned_shared_experts = planned_shared
     elif dims.moe_intermediate_size and dims.moe_intermediate_size % tp_size:
         return None, f"moe_intermediate_size {dims.moe_intermediate_size} does not split over TP={tp_size}"
     return (
-        DirectInstallPlan(dims, tp_rank, tp_size, moe_layout, expert_parallel=expert_parallel, moe_requant=moe_requant),
+        DirectInstallPlan(
+            dims,
+            tp_rank,
+            tp_size,
+            moe_layout,
+            expert_parallel=expert_parallel,
+            moe_requant=moe_requant,
+            shared_experts=planned_shared_experts,
+        ),
         "",
     )
 
@@ -621,6 +670,29 @@ def install(
             check=check,
         )
         consumed.update(pieces)
+    for block, sp in plan.shared_experts.items():
+        gate_k = f"{block}.mlp.shared_expert.gate_proj.weight"
+        up_k = f"{block}.mlp.shared_expert.up_proj.weight"
+        down_k = f"{block}.mlp.shared_expert.down_proj.weight"
+        shared_pieces = [gate_k, up_k, down_k]
+        gate_w_k = f"{block}.mlp.shared_expert_gate.weight" if sp.gate_weight_key is not None else None
+        if gate_w_k is not None:
+            shared_pieces.append(gate_w_k)
+        missing = [p for p in shared_pieces if p not in staging]
+        if missing:
+            raise RuntimeError(f"{_ERROR_PREFIX}: {block} lacks {missing}")
+        write_fp8_shared_expert(
+            sp,
+            model_sd,
+            find_model_key,
+            block,
+            staging[gate_k],
+            staging[up_k],
+            staging[down_k],
+            gate_weight=staging[gate_w_k] if gate_w_k is not None else None,
+            check=check,
+        )
+        consumed.update(shared_pieces)
     # Requantized experts are written whole (fresh zero padding), so no padding is checked for them.
     plan.padding_checked = plan.moe_layout not in (MOE_QUANTIZED_LAYOUTS | {MOE_LAYOUT_TPU_EP_QUANT})
     return consumed

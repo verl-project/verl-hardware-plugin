@@ -19,13 +19,16 @@ import dataclasses
 import importlib
 import inspect
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from typing import Any, Callable, NamedTuple, Optional
 
 import torch
 
 from verl_hardware_plugin.accelerators.tpu.device_api import tpu_synchronize
 from verl_hardware_plugin.accelerators.tpu.rollout.direct_install import (
+    QUANTIZED_WEIGHT_ATTRS,
+    UNQUANTIZED_LINEAR_METHODS,
     UNQUANTIZED_PARAM_DTYPES,
     non_moe_quantized_reason,
 )
@@ -56,6 +59,28 @@ ParityCheckFn = Callable[[str, torch.Tensor, torch.Tensor], None]
 
 _ERROR_PREFIX = "tpu-sync direct install"
 _WEIGHT_LEAVES = ("w13_weight", "w2_weight")
+FUSED_MOE_DECODE_OP_ATTR = "_fused_moe_decode_op"
+FUSED_MOE_DECODE_STATIC_DISPATCH_ATTR = "_fused_moe_decode_qm_static_dispatch"
+FUSED_MOE_DECODE_SHARED_BUFFERS = (
+    "_fmd_w1s",
+    "_fmd_s1s",
+    "_fmd_w2s",
+    "_fmd_s2s",
+    "_fmd_wg",
+)
+_FP8_LINEAR_METHOD = "VllmFp8LinearMethodTPU"
+_WEIGHT_FLIPPED_ATTR = "_tpu_weight_flipped"
+_KEEP_VLLM_LAYOUT_ATTR = "_tpu_keep_vllm_weight_layout"
+_FLOAT8_DTYPES: frozenset[torch.dtype] = frozenset(
+    dt
+    for dt in (
+        getattr(torch, "float8_e4m3fn", None),
+        getattr(torch, "float8_e5m2", None),
+        getattr(torch, "float8_e4m3fnuz", None),
+        getattr(torch, "float8_e5m2fnuz", None),
+    )
+    if isinstance(dt, torch.dtype)
+)
 
 
 def moe_attr(module: Any, name: str, default: Any) -> Any:
@@ -407,6 +432,7 @@ def plan_moe_layers(
     *,
     allow_quantized: bool = True,
     use_ep_at_tp1: bool = False,
+    validated_fmd_moe_ids: AbstractSet[int] = frozenset(),
 ) -> tuple[Optional[MoeLayerPlan], str]:
     """``(MoeLayerPlan, "")`` if the vLLM MoE layers ``moe_modules`` (``(name, module)``) can be written directly,
     else ``(None, reason)``.
@@ -430,7 +456,9 @@ def plan_moe_layers(
                 f"vLLM MoE method {method}: the direct install of quantized experts is off "
                 "(engine_kwargs.tpu-sync.direct_install_quantized_moe=False)"
             )
-        if getattr(qm, "_fused_moe_decode_op", None) is not None or getattr(qm, "_moe_tp_decode_op", None) is not None:
+        if getattr(qm, "_moe_tp_decode_op", None) is not None or (
+            getattr(qm, FUSED_MOE_DECODE_OP_ATTR, None) is not None and id(m) not in validated_fmd_moe_ids
+        ):
             return None, f"vLLM's {name} armed a fused shared+routed decode kernel (stages shared-expert buffers)"
         ep_mode, why = moe_parallel_mode(m, num_experts, moe_intermediate_size, tp_size, tp_rank)
         if ep_mode is None:
@@ -628,7 +656,7 @@ def _is_tpu_tensor(t: torch.Tensor) -> bool:
     return t.device.type == "tpu"
 
 
-def _natural_block_order(blocks: set[str] | list[str]) -> list[str]:
+def natural_block_order(blocks: set[str] | list[str]) -> list[str]:
     return sorted(blocks, key=lambda b: [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", b)])
 
 
@@ -703,13 +731,23 @@ def _probe_moe_quant(
         return None, None
     if None in layouts or len(layouts) != 1 or not (layouts <= MOE_QUANTIZED_LAYOUTS):
         return None, f"vLLM MoE layers use unsupported or mixed methods {sorted(set(methods))}"
-    dense_why = non_moe_quantized_reason(vllm_model, moe_modules)
+    shared_plans, shared_why = discover_fp8_shared_experts(vllm_model, moe_modules)
+    if shared_plans is None:
+        return None, shared_why
+    dense_why = non_moe_quantized_reason(
+        vllm_model,
+        moe_modules,
+        allowed_quantized_modules=allowed_fp8_shared_expert_modules(shared_plans),
+    )
     if dense_why:
         return None, dense_why
+    validated_fmd_ids = {id(p.moe_module) for p in shared_plans if p.fused_moe_decode_armed}
     activations: set[str] = set()
     for mod_name, m in moe_modules:
         qm = m.quant_method
-        if getattr(qm, "_fused_moe_decode_op", None) is not None or getattr(qm, "_moe_tp_decode_op", None) is not None:
+        if getattr(qm, "_moe_tp_decode_op", None) is not None or (
+            getattr(qm, FUSED_MOE_DECODE_OP_ATTR, None) is not None and id(m) not in validated_fmd_ids
+        ):
             return None, f"vLLM's {mod_name} armed a fused shared+routed decode kernel"
         if not bool(moe_attr(m, "use_ep", False)):
             return None, f"vLLM's {mod_name} does not use expert parallelism (use_ep=False)"
@@ -978,11 +1016,12 @@ def plan_ep_moe_layers(
     *,
     allow_quantized: bool = True,
     global_dtypes: Optional[Mapping[str, str]] = None,
+    validated_fmd_moe_ids: AbstractSet[int] = frozenset(),
 ) -> tuple[Optional[MoeLayerPlan], str]:
     """Rollout side: validates the zero-copy expert-parallel wire layout against ``moe_modules`` up front."""
     if not moe_modules:
         return None, "vLLM MoE layouts not found"
-    ordered_blocks = _natural_block_order(expert_blocks)
+    ordered_blocks = natural_block_order(expert_blocks)
     if len(moe_modules) != len(ordered_blocks):
         return (
             None,
@@ -1002,7 +1041,9 @@ def plan_ep_moe_layers(
         qm = m.quant_method
         method = type(qm).__name__
         layout = MOE_LAYOUTS.get(method)
-        if getattr(qm, "_fused_moe_decode_op", None) is not None or getattr(qm, "_moe_tp_decode_op", None) is not None:
+        if getattr(qm, "_moe_tp_decode_op", None) is not None or (
+            getattr(qm, FUSED_MOE_DECODE_OP_ATTR, None) is not None and id(m) not in validated_fmd_moe_ids
+        ):
             return None, f"vLLM's {mod_name} armed a fused shared+routed decode kernel (stages shared-expert buffers)"
         if not bool(moe_attr(m, "use_ep", False)):
             return None, "the trainer sent the expert-parallel layout but vLLM does not use expert parallelism"
@@ -1172,3 +1213,572 @@ def write_ep_scales(
         write_wire_scale(model_sd[key], staging[name], key, check=check)
         consumed.add(name)
     return consumed
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# FP8 shared_expert + vllm-torchtpu fused_moe_decode direct install.
+# ---------------------------------------------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class Fp8SharedExpertPlan:
+    """Validated per-layer FP8 ``shared_expert`` (and optional ``fused_moe_decode`` buffers) layout."""
+
+    moe_name: str
+    moe_module: Any
+    mlp_prefix: str  # ``<block>.mlp`` on vLLM, or ``""`` when ``experts`` is top-level
+    gate_up_module_name: str
+    gate_up_module: Any
+    down_module_name: str
+    down_module: Any
+    gate_up_weight_key: str
+    gate_up_scale_key: str
+    down_weight_key: str
+    down_scale_key: str
+    hidden_size: int
+    local_shared_inter: int
+    fused_moe_decode_armed: bool
+    has_fmd_buffers: bool
+    gate_weight_key: Optional[str] = None
+
+
+def _mlp_prefix_from_moe_module(mod_name: str) -> Optional[str]:
+    """``<block>.mlp`` for ``<block>.mlp.experts[.routed_experts...]`` (or ``""`` for top-level ``experts``)."""
+    if mod_name == "experts" or mod_name.startswith("experts."):
+        return ""
+    m = re.match(r"^(.*)\.experts(?:\..+)?$", mod_name)
+    return m.group(1) if m is not None else None
+
+
+def _join_prefix(prefix: str, leaf: str) -> str:
+    return f"{prefix}.{leaf}" if prefix else leaf
+
+
+_LAYER_IDX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
+
+
+def _is_linear_quantized(mod: Any) -> bool:
+    if mod is None:
+        return False
+    lqm = getattr(mod, "quant_method", None)
+    if lqm is not None and hasattr(mod, "weight") and type(lqm).__name__ not in UNQUANTIZED_LINEAR_METHODS:
+        return True
+    if any(isinstance(getattr(mod, attr, None), torch.Tensor) for attr in QUANTIZED_WEIGHT_ATTRS):
+        return True
+    w = getattr(mod, "weight", None)
+    return isinstance(w, torch.Tensor) and _local(w).dtype not in UNQUANTIZED_PARAM_DTYPES
+
+
+def allowed_fp8_shared_expert_modules(plans: Sequence[Fp8SharedExpertPlan]) -> list[tuple[str, Any]]:
+    """``(name, module)`` pairs of validated FP8 ``shared_expert`` projections for ``non_moe_quantized_reason``."""
+    allowed: list[tuple[str, Any]] = []
+    for p in plans:
+        allowed.append((p.gate_up_module_name, p.gate_up_module))
+        allowed.append((p.down_module_name, p.down_module))
+    return allowed
+
+
+def discover_fp8_shared_experts(
+    vllm_model: Any,
+    moe_modules: list[tuple[str, Any]],
+) -> tuple[Optional[list[Fp8SharedExpertPlan]], str]:
+    """Discovers and validates per-layer FP8 ``shared_expert`` linears and ``fused_moe_decode`` buffers.
+
+    Returns ``(plans, "")`` when every MoE layer is either unarmed with an unquantized shared expert (omitted from
+    ``plans``) or has a validated per-channel K-major ``VllmFp8LinearMethodTPU`` ``shared_expert`` (and, when
+    ``_fused_moe_decode_op`` is armed, either all five contiguous ``_fmd_*`` buffers matching the live parameters or
+    static-dispatch mode ``_fused_moe_decode_qm_static_dispatch=True`` with no ``_fmd_*`` buffers). Returns
+    ``(None, reason)`` if any layer arms an unsupported decode kernel or has invalid/partial FP8 shared-expert state.
+    """
+    modules_by_name = dict(vllm_model.named_modules()) if hasattr(vllm_model, "named_modules") else {}
+    model_sd = vllm_model.state_dict() if hasattr(vllm_model, "state_dict") else {}
+    plans: list[Fp8SharedExpertPlan] = []
+    for mod_name, moe_mod in moe_modules:
+        qm = getattr(moe_mod, "quant_method", None)
+        if getattr(qm, "_moe_tp_decode_op", None) is not None:
+            return None, f"vLLM's {mod_name} armed a fused shared+routed decode kernel (stages shared-expert buffers)"
+        fmd_armed = getattr(qm, FUSED_MOE_DECODE_OP_ATTR, None) is not None
+        static_dispatch = bool(getattr(qm, FUSED_MOE_DECODE_STATIC_DISPATCH_ATTR, False))
+        present_fmd_bufs = {
+            buf_name: getattr(moe_mod, buf_name, None)
+            for buf_name in FUSED_MOE_DECODE_SHARED_BUFFERS
+            if isinstance(getattr(moe_mod, buf_name, None), torch.Tensor)
+        }
+        if not fmd_armed and present_fmd_bufs:
+            return None, (
+                f"vLLM's {mod_name} has fused shared+routed decode buffers {sorted(present_fmd_bufs)} "
+                f"without {FUSED_MOE_DECODE_OP_ATTR}"
+            )
+        mlp_prefix = _mlp_prefix_from_moe_module(mod_name)
+        if mlp_prefix is None:
+            if fmd_armed:
+                return None, (
+                    f"vLLM's {mod_name} armed a fused shared+routed decode kernel (cannot locate sibling shared_expert)"
+                )
+            continue
+
+        gate_up_name = _join_prefix(mlp_prefix, "shared_expert.gate_up_proj")
+        down_name = _join_prefix(mlp_prefix, "shared_expert.down_proj")
+        gate_up_mod = modules_by_name.get(gate_up_name)
+        down_mod = modules_by_name.get(down_name)
+        gu_quant = _is_linear_quantized(gate_up_mod)
+        dn_quant = _is_linear_quantized(down_mod)
+        if not fmd_armed and not gu_quant and not dn_quant:
+            continue
+        if gate_up_mod is None or down_mod is None:
+            if fmd_armed:
+                return None, (
+                    f"vLLM's {mod_name} armed a fused shared+routed decode kernel without {gate_up_name} / {down_name}"
+                )
+            return None, f"vLLM's {mlp_prefix or 'root'} has partially quantized shared_expert (missing projection)"
+        if not (gu_quant and dn_quant):
+            if fmd_armed:
+                return None, (
+                    f"vLLM's {mod_name} armed a fused shared+routed decode kernel but "
+                    f"{gate_up_name} / {down_name} are not both FP8 quantized"
+                )
+            return None, f"vLLM's {_join_prefix(mlp_prefix, 'shared_expert')} mixes quantized and unquantized linears"
+
+        proj_tensors: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        for lin_name, lin_mod in ((gate_up_name, gate_up_mod), (down_name, down_mod)):
+            lqm = getattr(lin_mod, "quant_method", None)
+            if type(lqm).__name__ != _FP8_LINEAR_METHOD:
+                return None, (
+                    f"vLLM's {lin_name} uses unsupported shared_expert quant method "
+                    f"{type(lqm).__name__} (expected {_FP8_LINEAR_METHOD})"
+                )
+            if getattr(lin_mod, "bias", None) is not None:
+                return None, f"vLLM's {lin_name} has bias (not supported for FP8 shared_expert direct install)"
+            if not bool(getattr(lin_mod, _WEIGHT_FLIPPED_ATTR, False)):
+                return None, f"vLLM's {lin_name} is not in K-major layout ({_WEIGHT_FLIPPED_ATTR}=False)"
+            if bool(getattr(lin_mod, _KEEP_VLLM_LAYOUT_ATTR, False)):
+                return None, f"vLLM's {lin_name} sets {_KEEP_VLLM_LAYOUT_ATTR}=True (not supported)"
+            for attr in QUANTIZED_WEIGHT_ATTRS:
+                if attr != "weight_scale" and isinstance(getattr(lin_mod, attr, None), torch.Tensor):
+                    return None, f"vLLM's {lin_name} has unsupported {attr} (expected 1-D per-channel weight_scale)"
+            w_raw = model_sd.get(f"{lin_name}.weight")
+            s_raw = model_sd.get(f"{lin_name}.weight_scale")
+            if not isinstance(w_raw, torch.Tensor) or not isinstance(s_raw, torch.Tensor):
+                return None, f"vLLM's {lin_name} lacks weight or weight_scale in state_dict()"
+            w_t, s_t = _local(w_raw), _local(s_raw)
+            if not w_t.is_contiguous() or not s_t.is_contiguous():
+                return None, f"vLLM's {lin_name} weight or weight_scale is not contiguous"
+            if w_t.dtype != FP8_MOE_DTYPE or w_t.ndim != 2:
+                return None, (
+                    f"vLLM's {lin_name}.weight is {tuple(w_t.shape)} {w_t.dtype}, expected 2-D {FP8_MOE_DTYPE}"
+                )
+            if s_t.dtype != torch.float32 or s_t.ndim != 1 or tuple(s_t.shape) != (int(w_t.shape[1]),):
+                return None, (
+                    f"vLLM's {lin_name}.weight_scale is {tuple(s_t.shape)} {s_t.dtype}, "
+                    f"expected {(int(w_t.shape[1]),)} torch.float32"
+                )
+            proj_tensors[lin_name] = (w_t, s_t)
+
+        gu_w, gu_s = proj_tensors[gate_up_name]
+        dn_w, dn_s = proj_tensors[down_name]
+        h_gu, two_is = int(gu_w.shape[0]), int(gu_w.shape[1])
+        is_dn, h_dn = int(dn_w.shape[0]), int(dn_w.shape[1])
+        if h_gu < 1 or is_dn < 1 or h_gu != h_dn or two_is != 2 * is_dn:
+            return None, (
+                f"vLLM's {gate_up_name} {tuple(gu_w.shape)} and {down_name} {tuple(dn_w.shape)} "
+                "have incompatible FP8 shared_expert dimensions"
+            )
+        w13_raw = getattr(moe_mod, "w13_weight", None)
+        if isinstance(w13_raw, torch.Tensor):
+            w13_l = _local(w13_raw)
+            if w13_l.ndim == 3:
+                moe_hidden = int(
+                    w13_l.shape[2] if MOE_LAYOUTS.get(type(qm).__name__) == MOE_LAYOUT_VLLM else w13_l.shape[1]
+                )
+                if h_gu != moe_hidden:
+                    return None, (f"vLLM's {gate_up_name} hidden {h_gu} != {mod_name}.w13_weight hidden {moe_hidden}")
+
+        gate_weight_key: Optional[str] = None
+        has_fmd_buffers = False
+        if fmd_armed:
+            gate_name = _join_prefix(mlp_prefix, "shared_expert_gate")
+            gate_mod = modules_by_name.get(gate_name)
+            if gate_mod is None:
+                return None, (f"vLLM's {mod_name} armed a fused shared+routed decode kernel without {gate_name}")
+            gqm = getattr(gate_mod, "quant_method", None)
+            if gqm is not None and type(gqm).__name__ not in UNQUANTIZED_LINEAR_METHODS:
+                return None, f"vLLM's {gate_name} uses quantized method {type(gqm).__name__} (must be unquantized)"
+            for attr in QUANTIZED_WEIGHT_ATTRS:
+                if isinstance(getattr(gate_mod, attr, None), torch.Tensor):
+                    return None, f"vLLM's {gate_name} has {attr} (must be unquantized)"
+            if getattr(gate_mod, "bias", None) is not None:
+                return None, f"vLLM's {gate_name} has bias (not supported by fused_moe_decode)"
+            if bool(getattr(gate_mod, _WEIGHT_FLIPPED_ATTR, False)):
+                return None, f"vLLM's {gate_name} is transposed ({_WEIGHT_FLIPPED_ATTR}=True, expected [1, H])"
+            gate_weight_key = f"{gate_name}.weight"
+            gw_raw = model_sd.get(gate_weight_key)
+            if not isinstance(gw_raw, torch.Tensor):
+                return None, (
+                    f"vLLM's {mod_name} armed a fused shared+routed decode kernel without "
+                    f"{gate_weight_key} in state_dict()"
+                )
+            gw = _local(gw_raw)
+            if not gw.is_contiguous() or gw.dtype not in UNQUANTIZED_PARAM_DTYPES or tuple(gw.shape) != (1, h_gu):
+                return None, (
+                    f"vLLM's {gate_weight_key} is {tuple(gw.shape)} {gw.dtype} "
+                    f"(contiguous={gw.is_contiguous()}), expected {(1, h_gu)} unquantized contiguous"
+                )
+            if static_dispatch and not present_fmd_bufs:
+                has_fmd_buffers = False
+            else:
+                expected_fmd = {
+                    "_fmd_w1s": (tuple(gu_w.shape), gu_w.dtype),
+                    "_fmd_s1s": (tuple(gu_s.shape), gu_s.dtype),
+                    "_fmd_w2s": (tuple(dn_w.shape), dn_w.dtype),
+                    "_fmd_s2s": (tuple(dn_s.shape), dn_s.dtype),
+                    "_fmd_wg": (tuple(gw.shape), gw.dtype),
+                }
+                missing_bufs = [b for b in FUSED_MOE_DECODE_SHARED_BUFFERS if b not in present_fmd_bufs]
+                if missing_bufs:
+                    return None, (
+                        f"vLLM's {mod_name} armed a fused shared+routed decode kernel but lacks buffers {missing_bufs}"
+                    )
+                for buf_name, (exp_shape, exp_dtype) in expected_fmd.items():
+                    buf = _local(present_fmd_bufs[buf_name])
+                    if not buf.is_contiguous() or tuple(buf.shape) != exp_shape or buf.dtype != exp_dtype:
+                        return None, (
+                            f"vLLM's {mod_name}.{buf_name} is {tuple(buf.shape)} {buf.dtype} "
+                            f"(contiguous={buf.is_contiguous()}), expected {exp_shape} {exp_dtype} contiguous"
+                        )
+                has_fmd_buffers = True
+
+        plans.append(
+            Fp8SharedExpertPlan(
+                moe_name=mod_name,
+                moe_module=moe_mod,
+                mlp_prefix=mlp_prefix,
+                gate_up_module_name=gate_up_name,
+                gate_up_module=gate_up_mod,
+                down_module_name=down_name,
+                down_module=down_mod,
+                gate_up_weight_key=f"{gate_up_name}.weight",
+                gate_up_scale_key=f"{gate_up_name}.weight_scale",
+                down_weight_key=f"{down_name}.weight",
+                down_scale_key=f"{down_name}.weight_scale",
+                hidden_size=h_gu,
+                local_shared_inter=is_dn,
+                fused_moe_decode_armed=fmd_armed,
+                has_fmd_buffers=has_fmd_buffers,
+                gate_weight_key=gate_weight_key,
+            )
+        )
+    return plans, ""
+
+
+def plan_fp8_shared_experts(
+    shared_plans: Sequence[Fp8SharedExpertPlan],
+    expert_blocks: set[str] | list[str],
+    moe_modules: Sequence[tuple[str, Any]],
+    global_shapes: Mapping[str, Sequence[int]],
+    tp_size: int,
+    *,
+    global_dtypes: Optional[Mapping[str, str]] = None,
+    vllm_model: Any = None,
+) -> tuple[Optional[dict[str, Fp8SharedExpertPlan]], str]:
+    """Pairs discovered FP8 ``shared_expert`` plans with trainer blocks and validates layer alignment, TP divisibility,
+    wire dtypes, and per-rank local shard shapes against live vLLM ``shared_expert`` / ``_fmd_*`` tensors up front.
+    """
+    if not shared_plans:
+        return {}, ""
+    if tp_size < 1:
+        return None, f"invalid TP size {tp_size} for FP8 shared_expert direct install"
+    ordered_blocks = natural_block_order(expert_blocks)
+    if len(moe_modules) != len(ordered_blocks):
+        return (
+            None,
+            f"vLLM has {len(moe_modules)} fused-MoE layers, the trainer sent {len(ordered_blocks)} MoE blocks",
+        )
+    block_by_moe_id = {id(m): block for block, (_, m) in zip(ordered_blocks, moe_modules, strict=True)}
+    model_sd = vllm_model.state_dict() if vllm_model is not None and hasattr(vllm_model, "state_dict") else None
+    planned: dict[str, Fp8SharedExpertPlan] = {}
+
+    for sp in shared_plans:
+        block = block_by_moe_id.get(id(sp.moe_module))
+        if block is None:
+            return None, f"vLLM's {sp.moe_name} is not in moe_modules"
+
+        block_idx = _LAYER_IDX_RE.search(block)
+        vllm_idx = _LAYER_IDX_RE.search(sp.mlp_prefix)
+        moe_idx = _LAYER_IDX_RE.search(sp.moe_name)
+        if sp.fused_moe_decode_armed:
+            if block_idx is None or vllm_idx is None or moe_idx is None:
+                return None, (
+                    f"cannot verify layer alignment for fused_moe_decode between vLLM's {sp.moe_name} "
+                    f"and trainer block {block} (missing layers.<N>)"
+                )
+            if moe_idx.group(1) != vllm_idx.group(1):
+                return None, (
+                    f"vLLM's {sp.moe_name} (layer {moe_idx.group(1)}) does not align with "
+                    f"shared_expert prefix {sp.mlp_prefix} (layer {vllm_idx.group(1)})"
+                )
+        if block_idx is not None and vllm_idx is not None and block_idx.group(1) != vllm_idx.group(1):
+            return None, f"vLLM's {sp.moe_name} (layer {vllm_idx.group(1)}) does not align with trainer block {block}"
+
+        for lin_name, lin_mod in ((sp.gate_up_module_name, sp.gate_up_module), (sp.down_module_name, sp.down_module)):
+            mod_tp = getattr(lin_mod, "tp_size", None)
+            if mod_tp is not None and int(mod_tp) != tp_size:
+                return None, f"vLLM's {lin_name} tp_size {mod_tp} != {tp_size}"
+
+        shard_specs: list[tuple[str, Optional[int], tuple[int, int]]] = [
+            (".mlp.shared_expert.gate_proj.weight", 0, (sp.local_shared_inter, sp.hidden_size)),
+            (".mlp.shared_expert.up_proj.weight", 0, (sp.local_shared_inter, sp.hidden_size)),
+            (".mlp.shared_expert.down_proj.weight", 1, (sp.hidden_size, sp.local_shared_inter)),
+        ]
+        if sp.gate_weight_key is not None:
+            shard_specs.append((".mlp.shared_expert_gate.weight", None, (1, sp.hidden_size)))
+
+        local_shapes: dict[str, tuple[int, int]] = {}
+        for sfx, tp_dim, exp_local in shard_specs:
+            t_name = block + sfx
+            got_shape = global_shapes.get(t_name)
+            if got_shape is None:
+                return None, f"{block} lacks {sfx} required by FP8 shared_expert direct install"
+            got = [int(d) for d in got_shape]
+            if len(got) != 2:
+                return None, f"{t_name} is {got}, expected 2-D tensor for FP8 shared_expert direct install"
+            if global_dtypes is not None and t_name in global_dtypes:
+                w_dt = resolve_wire_dtype(global_dtypes[t_name])
+                if w_dt is None or w_dt not in UNQUANTIZED_PARAM_DTYPES:
+                    return None, (
+                        f"{t_name} has wire dtype {global_dtypes[t_name]!r}, expected unquantized float "
+                        "for FP8 shared_expert direct install"
+                    )
+            if tp_dim is not None:
+                if got[tp_dim] % tp_size != 0:
+                    return None, f"{t_name} {got} dim {tp_dim} does not split evenly over TP={tp_size}"
+                local = list(got)
+                local[tp_dim] = got[tp_dim] // tp_size
+                local_tuple = (local[0], local[1])
+            else:
+                local_tuple = (got[0], got[1])
+            if local_tuple != exp_local:
+                exp_global = list(exp_local)
+                if tp_dim is not None:
+                    exp_global[tp_dim] *= tp_size
+                return None, (
+                    f"{t_name} {got} shards to local {local_tuple} at TP={tp_size}, "
+                    f"but vLLM's FP8 shared_expert gives local {exp_local} (global {exp_global})"
+                )
+            local_shapes[sfx] = local_tuple
+
+        local_gate = local_shapes[".mlp.shared_expert.gate_proj.weight"]
+        local_up = local_shapes[".mlp.shared_expert.up_proj.weight"]
+        local_down = local_shapes[".mlp.shared_expert.down_proj.weight"]
+        expected_live_shapes: list[tuple[str, Optional[str], tuple[int, ...]]] = [
+            (sp.gate_up_weight_key, "_fmd_w1s", (local_gate[1], local_gate[0] + local_up[0])),
+            (sp.gate_up_scale_key, "_fmd_s1s", (local_gate[0] + local_up[0],)),
+            (sp.down_weight_key, "_fmd_w2s", (local_down[1], local_down[0])),
+            (sp.down_scale_key, "_fmd_s2s", (local_down[0],)),
+        ]
+        if sp.gate_weight_key is not None:
+            expected_live_shapes.append((sp.gate_weight_key, "_fmd_wg", local_shapes[".mlp.shared_expert_gate.weight"]))
+        for param_key, fmd_attr, exp_shape in expected_live_shapes:
+            if model_sd is not None:
+                live_p = model_sd.get(param_key)
+                if not isinstance(live_p, torch.Tensor) or tuple(_local(live_p).shape) != exp_shape:
+                    got_live = tuple(_local(live_p).shape) if isinstance(live_p, torch.Tensor) else None
+                    return None, (
+                        f"vLLM's {param_key} has shape {got_live}, "
+                        f"expected {exp_shape} from local shards at TP={tp_size}"
+                    )
+            if sp.has_fmd_buffers and fmd_attr is not None:
+                live_buf = getattr(sp.moe_module, fmd_attr, None)
+                if not isinstance(live_buf, torch.Tensor) or tuple(_local(live_buf).shape) != exp_shape:
+                    got_buf = tuple(_local(live_buf).shape) if isinstance(live_buf, torch.Tensor) else None
+                    return None, (
+                        f"vLLM's {sp.moe_name}.{fmd_attr} has shape {got_buf}, "
+                        f"expected {exp_shape} from local shards at TP={tp_size}"
+                    )
+
+        planned[block] = sp
+
+    return planned, ""
+
+
+def _fresh_tpu_buffer(t: torch.Tensor) -> torch.Tensor:
+    """Matches ``vllm_torchtpu.utils.fresh_buffer`` so ``copy_`` onto TPU never aliases a view of another shape."""
+    out = torch.clone(t, memory_format=torch.contiguous_format)
+    if out.device.type == "tpu":
+        if out.dtype in _FLOAT8_DTYPES:
+            out = out.to(torch.bfloat16).to(out.dtype)
+        else:
+            out = out + 0
+    return out
+
+
+def quantize_fp8_linear_kmajor(
+    weight: torch.Tensor,
+    quant_dtype: torch.dtype = FP8_MOE_DTYPE,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-output-channel FP8 quantization of a 2-D ``[n_out, n_in]`` linear weight into vllm-torchtpu's runtime
+    K-major layout: ``(w_kn [n_in, n_out] in quant_dtype, scale [n_out] in float32)``.
+
+    Matches ``VllmFp8LinearMethodTPU.process_weights_after_loading`` (``quantize_tensor(..., axis=-1,
+    block_size=None)`` + 1-D scale + ``transpose(0, 1)`` + ``fresh_buffer``) bit for bit.
+    """
+    if weight.ndim != 2:
+        raise ValueError(f"{_ERROR_PREFIX}: FP8 linear quantization expects a 2-D weight, got {tuple(weight.shape)}")
+    q, scale = quantize_expert_stack(weight, ExpertWireQuant(quant_dtype, None))
+    w_kn = _fresh_tpu_buffer(q.transpose(0, 1))
+    s_1d = _fresh_tpu_buffer(scale.reshape(-1))
+    return w_kn, s_1d
+
+
+def _copy_tensor_and_fmd_buffer(
+    target: torch.Tensor,
+    fmd_buf: Optional[torch.Tensor],
+    src: torch.Tensor,
+    name: str,
+    fmd_name: str,
+    check: Optional[ParityCheckFn] = None,
+) -> list[torch.Tensor]:
+    target_l = _local(target)
+    if not target_l.is_contiguous() or tuple(target_l.shape) != tuple(src.shape) or target_l.dtype != src.dtype:
+        raise RuntimeError(
+            f"{_ERROR_PREFIX}: vLLM's {name} is {tuple(target_l.shape)} {target_l.dtype} "
+            f"(contiguous={target_l.is_contiguous()}), quantized/received source gives {tuple(src.shape)} {src.dtype}"
+        )
+    fmd_l = _local(fmd_buf) if fmd_buf is not None else None
+    if fmd_l is not None and (
+        not fmd_l.is_contiguous() or tuple(fmd_l.shape) != tuple(src.shape) or fmd_l.dtype != src.dtype
+    ):
+        raise RuntimeError(
+            f"{_ERROR_PREFIX}: vLLM's {fmd_name} is {tuple(fmd_l.shape)} {fmd_l.dtype} "
+            f"(contiguous={fmd_l.is_contiguous()}), expected {tuple(src.shape)} {src.dtype}"
+        )
+    if check is not None:
+        check(name, target_l, src)
+        if fmd_l is not None and fmd_l is not target_l:
+            check(fmd_name, fmd_l, src)
+    target_l.copy_(src)
+    written = [target_l]
+    if fmd_l is not None and fmd_l is not target_l:
+        fmd_l.copy_(src)
+        written.append(fmd_l)
+    return written
+
+
+def write_fp8_shared_expert(
+    plan: Fp8SharedExpertPlan,
+    model_sd: dict[str, torch.Tensor],
+    find_model_key: Callable[[str], Optional[str]],
+    block_prefix: str,
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    down: torch.Tensor,
+    gate_weight: Optional[torch.Tensor] = None,
+    check: Optional[ParityCheckFn] = None,
+) -> None:
+    """Requantizes rank-local BF16 ``shared_expert`` weights into vLLM's K-major FP8 parameters and any armed
+    ``fused_moe_decode`` ``_fmd_*`` buffers, and (when ``plan.gate_weight_key`` is set) installs ``shared_expert_gate``.
+    """
+
+    def resolve_key(planned_key: str, fallback_suffix: str) -> str:
+        if planned_key in model_sd:
+            return planned_key
+        resolved = find_model_key(f"{block_prefix}{fallback_suffix}")
+        if resolved is not None and resolved in model_sd:
+            return resolved
+        raise RuntimeError(f"{_ERROR_PREFIX}: vLLM has no parameter {planned_key} ({block_prefix}{fallback_suffix})")
+
+    def fmd_buffer(buf_name: str) -> Optional[torch.Tensor]:
+        if not plan.has_fmd_buffers:
+            return None
+        buf = getattr(plan.moe_module, buf_name, None)
+        if not isinstance(buf, torch.Tensor):
+            raise RuntimeError(f"{_ERROR_PREFIX}: vLLM's {plan.moe_name} lost fused_moe_decode buffer {buf_name}")
+        return buf
+
+    exp_gu_piece = (plan.local_shared_inter, plan.hidden_size)
+    exp_down = (plan.hidden_size, plan.local_shared_inter)
+    if tuple(gate.shape) != exp_gu_piece or tuple(up.shape) != exp_gu_piece:
+        raise RuntimeError(
+            f"{_ERROR_PREFIX}: {block_prefix}.mlp.shared_expert gate/up are {tuple(gate.shape)} / {tuple(up.shape)} "
+            f"on this rank, expected {exp_gu_piece}"
+        )
+    if tuple(down.shape) != exp_down:
+        raise RuntimeError(
+            f"{_ERROR_PREFIX}: {block_prefix}.mlp.shared_expert.down_proj is {tuple(down.shape)} "
+            f"on this rank, expected {exp_down}"
+        )
+
+    gu_w_key = resolve_key(plan.gate_up_weight_key, ".mlp.shared_expert.gate_up_proj.weight")
+    gu_s_key = resolve_key(plan.gate_up_scale_key, ".mlp.shared_expert.gate_up_proj.weight_scale")
+    dn_w_key = resolve_key(plan.down_weight_key, ".mlp.shared_expert.down_proj.weight")
+    dn_s_key = resolve_key(plan.down_scale_key, ".mlp.shared_expert.down_proj.weight_scale")
+
+    written: list[torch.Tensor] = []
+    gu_q, gu_s = quantize_fp8_linear_kmajor(torch.cat([gate, up], dim=0))
+    written.extend(
+        _copy_tensor_and_fmd_buffer(
+            model_sd[gu_w_key],
+            fmd_buffer("_fmd_w1s"),
+            gu_q,
+            f"{gu_w_key}[requantized]",
+            f"{plan.moe_name}._fmd_w1s[requantized]",
+            check=check,
+        )
+    )
+    written.extend(
+        _copy_tensor_and_fmd_buffer(
+            model_sd[gu_s_key],
+            fmd_buffer("_fmd_s1s"),
+            gu_s,
+            f"{gu_s_key}[requantized]",
+            f"{plan.moe_name}._fmd_s1s[requantized]",
+            check=check,
+        )
+    )
+    del gu_q, gu_s
+
+    dn_q, dn_s = quantize_fp8_linear_kmajor(down)
+    written.extend(
+        _copy_tensor_and_fmd_buffer(
+            model_sd[dn_w_key],
+            fmd_buffer("_fmd_w2s"),
+            dn_q,
+            f"{dn_w_key}[requantized]",
+            f"{plan.moe_name}._fmd_w2s[requantized]",
+            check=check,
+        )
+    )
+    written.extend(
+        _copy_tensor_and_fmd_buffer(
+            model_sd[dn_s_key],
+            fmd_buffer("_fmd_s2s"),
+            dn_s,
+            f"{dn_s_key}[requantized]",
+            f"{plan.moe_name}._fmd_s2s[requantized]",
+            check=check,
+        )
+    )
+    del dn_q, dn_s
+
+    if plan.gate_weight_key is not None:
+        if gate_weight is None:
+            raise RuntimeError(f"{_ERROR_PREFIX}: {block_prefix} lacks .mlp.shared_expert_gate.weight")
+        if tuple(gate_weight.shape) != (1, plan.hidden_size):
+            raise RuntimeError(
+                f"{_ERROR_PREFIX}: {block_prefix}.mlp.shared_expert_gate.weight is {tuple(gate_weight.shape)}, "
+                f"expected {(1, plan.hidden_size)}"
+            )
+        gw_key = resolve_key(plan.gate_weight_key, ".mlp.shared_expert_gate.weight")
+        gw_target = _local(model_sd[gw_key])
+        gw_src = _fresh_tpu_buffer(gate_weight.to(gw_target.dtype))
+        written.extend(
+            _copy_tensor_and_fmd_buffer(
+                model_sd[gw_key],
+                fmd_buffer("_fmd_wg"),
+                gw_src,
+                gw_key,
+                f"{plan.moe_name}._fmd_wg",
+                check=check,
+            )
+        )
+
+    tpu_synchronize(written)
