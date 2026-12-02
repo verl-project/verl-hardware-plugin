@@ -126,7 +126,9 @@ class _InstallShim:
     def _install_with_vllm_loaders(self) -> None:
         from verl_hardware_plugin.accelerators.tpu.rollout import tpu_sync_worker_extension as ext
 
-        return ext.vLLMTPUSyncWorkerExtension._install_with_vllm_loaders(self)
+        # typed Any: mypy can see this class, built by the module's __getattr__, as an unresolved "Any?"
+        ext_cls: Any = ext.vLLMTPUSyncWorkerExtension
+        return ext_cls._install_with_vllm_loaders(self)
 
 
 class InProcInstaller:
@@ -212,7 +214,8 @@ class InProcInstaller:
             if verify and direct:
                 ext.ExactParityCheck = _RecordingParity  # type: ignore[misc,assignment]
                 _RecordingParity.pre = pre
-            result = ext.vLLMTPUSyncWorkerExtension.install_tpu_sync_weights(shim, exact_parity=verify and direct)
+            ext_cls: Any = ext.vLLMTPUSyncWorkerExtension  # typed Any, as in _InstallShim
+            result = ext_cls.install_tpu_sync_weights(shim, exact_parity=verify and direct)
             rec = _RecordingParity.current if (verify and direct) else None
         finally:
             ext.ExactParityCheck = orig  # type: ignore[misc]

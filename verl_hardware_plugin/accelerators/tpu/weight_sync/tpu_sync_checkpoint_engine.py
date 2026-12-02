@@ -58,7 +58,11 @@ from verl_hardware_plugin.accelerators.tpu.weight_sync.tpu_sync_rendezvous impor
     create_tpu_sync_rendezvous,
     get_tpu_sync_rendezvous,
 )
-from verl_hardware_plugin.accelerators.tpu.weight_sync.vllm_layout import VllmParam, build_vllm_layout_export
+from verl_hardware_plugin.accelerators.tpu.weight_sync.vllm_layout import (
+    VllmLayoutError,
+    VllmParam,
+    build_vllm_layout_export,
+)
 from verl_hardware_plugin.accelerators.tpu.weight_sync.weight_sync_backends import (
     TPU_SYNC_BACKEND,
     apply_checkpoint_engine_manager_hooks,
@@ -69,12 +73,22 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 # How long the driver waits for every trainer and rollout worker to register with the controller.
 TPU_SYNC_REGISTRATION_TIMEOUT_S = 60.0
+# How long the driver waits for one rollout replica to answer a weight-sync RPC (init, abort, install, set_global_steps,
+# resume) before it drops the replica for the rest of the run. Without a bound, one rollout host that stops answering
+# (a hung or dead vLLM engine) keeps every replica paused and the trainer waiting for samples forever.
+TPU_SYNC_REPLICA_RPC_TIMEOUT_S = float(os.getenv("VERL_TPU_SYNC_REPLICA_RPC_TIMEOUT_S", "300"))
+# How long the driver waits for a weight transfer whose plan is already cached (every sync after the first; about a
+# minute for Qwen3.5-397B to 128 replicas) before failing the step. A rollout host that is gone entirely (not just its
+# vLLM engine) can leave the transfer waiting forever; failing loudly beats a silent hang. The first transfer of a run
+# also plans the reshard (tens of minutes at scale, partly blocking the driver), so it is not bounded.
+TPU_SYNC_TRANSFER_TIMEOUT_S = float(os.getenv("VERL_TPU_SYNC_TRANSFER_TIMEOUT_S", "1800"))
 # tpu-sync reads and writes device buffers in place, so the tensors it is given must live on this device.
 TPU_SYNC_DEVICE = "tpu"
 # Set in the metrics a trainer rank returns from send_weights when it staged its weights in host memory itself
 # (set_stage_d2h) and unbound them, so the transfer must not read them from the device (skip_d2h).
 STAGED_D2H_METRIC = "tpu-sync/trainer_staged_d2h"
 TRAINER_D2H_METRIC = "timing_s/tpu-sync/trainer_d2h"
+RECEIVE_INTO_VLLM_METRIC = "tpu-sync/trainer_receive_into_vllm"
 
 
 def create_torch_weight_synchronizer(
@@ -82,9 +96,14 @@ def create_torch_weight_synchronizer(
     local_port: int = 0,
     parallelism: int = TPU_SYNC_DEFAULT_PARALLELISM,
     listener_port: int = 0,
-    bind_ip: str = "127.0.0.1",
+    bind_ip: Optional[str] = None,
 ) -> Any:
-    """Creates a tpu_sync ``WeightSynchronizer`` over ``device_tensors``."""
+    """Creates a tpu_sync ``WeightSynchronizer`` over ``device_tensors``.
+
+    Leave ``bind_ip`` unset: tpu-sync then serves on every data NIC of the host (the NICs with jumbo frames, e.g.
+    the extra high-bandwidth NICs of a TPU VM) and reports them in ``get_local_endpoints()``. Passing an IP pins
+    the transfer to that one NIC, typically the host's default NIC, which is slower.
+    """
     from tpu_sync.api.torch.weight_synchronizer import WeightSynchronizer
 
     return WeightSynchronizer(
@@ -96,6 +115,37 @@ def create_torch_weight_synchronizer(
         unsafe_skip_buffer_lock=True,
         auto_h2d=False,
     )
+
+
+_UNROUTABLE_HOSTS = ("", "0.0.0.0", "::", "127.0.0.1", "::1", "localhost")
+
+
+def data_plane_address(ws: Any, fallback_ip: str, index: int) -> str:
+    """The ``host:port`` that peers should send this process's weights to (the address registered as its shard).
+
+    tpu-sync reports one endpoint per data NIC it listens on (``WeightSynchronizer.get_local_endpoints()``). Each
+    process registers a single endpoint, so the processes of one host take the NICs in turn by ``index`` (e.g. its
+    rank): with two data NICs, half of the host's processes receive and send on each. Without a usable endpoint
+    (an older tpu-sync, or a host with no data NIC) this is ``fallback_ip:local_port``.
+    """
+    endpoints: list[str] = []
+    get_local_endpoints = getattr(ws, "get_local_endpoints", None)
+    if callable(get_local_endpoints):
+        try:
+            reported = get_local_endpoints() or []
+        except Exception as e:
+            logger.warning(f"tpu-sync: get_local_endpoints() failed, registering {fallback_ip}: {e}")
+            reported = []
+        for endpoint in reported:
+            address = str(endpoint.get("endpoint", "")) if hasattr(endpoint, "get") else ""
+            host, _, port = address.rpartition(":")
+            if host.strip("[]") in _UNROUTABLE_HOSTS or not port.isdigit():
+                continue
+            if address not in endpoints:
+                endpoints.append(address)
+    if not endpoints:
+        return f"{fallback_ip}:{ws.local_port}"
+    return endpoints[index % len(endpoints)]
 
 
 def _d2h_returns_future() -> bool:
@@ -228,6 +278,8 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
     Engine kwargs (``actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.tpu-sync``):
 
     * ``parallelism`` (default 8): parallel transfer streams per worker.
+    * ``group_size`` (default 16, read by the driver): consecutive tensors the controller plans and schedules as
+      one stage of the transfer.
     * ``verify_parity`` (default ``off``): ``norm`` posts weight norms after every sync so the driver can check
       that the rollout received the trainer's weights; ``exact`` has the rollout workers compare the step-0 sync
       bit for bit with the checkpoint vLLM loaded (trainer ranks do nothing for it); ``all`` runs both. A failed
@@ -256,9 +308,14 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
         # between syncs; opt out with engine_kwargs.tpu-sync.release_buffers_after_sync=False.
         self.release_buffers_after_sync = options.release_buffers_after_sync
         # Export in vLLM's layout so the rollout receives straight into its parameters (weight_sync/vllm_layout.py).
+        # One of ReceiveIntoVllmMode.MODES ("auto", "on", "off"); _effective_receive_into_vllm caches the resolved
+        # choice after the first sync so an "auto" fallback does not retry on every step.
         self.receive_into_vllm = options.receive_into_vllm
+        self._effective_receive_into_vllm: Optional[bool] = False if self.receive_into_vllm == "off" else None
         self._vllm_params: Optional[dict[str, VllmParam]] = None
         self._vllm_tp_size: Optional[int] = None
+        self._cached_vllm_params: Optional[dict[str, Any]] = None
+        self._vllm_params_fetched: bool = False
         if torch.distributed.is_initialized():
             self.rank = torch.distributed.get_rank()
         else:
@@ -296,6 +353,14 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
         if self._registry is None:
             self._registry = get_tpu_sync_rendezvous()
         return self._registry
+
+    async def _get_published_vllm_params(self) -> Optional[dict[str, Any]]:
+        """Fetches and caches the rollout's ``describe_vllm_params`` payload from the rendezvous once."""
+        if not self._vllm_params_fetched:
+            if hasattr(self.registry, "get_vllm_params"):
+                self._cached_vllm_params = await self.registry.get_vllm_params.remote()
+            self._vllm_params_fetched = True
+        return self._cached_vllm_params
 
     def prepare(self) -> dict:
         return {}
@@ -350,6 +415,9 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
 
         # Materialize weights in a single pass and filter tied embeddings
         if isinstance(weights, TrainerWeights):
+            if weights.needs_moe_quant_probe:
+                published_vllm = await self._get_published_vllm_params()
+                weights.configure_moe_wire(published_vllm)
             exported = list(weights.local_shards())
             shard_info = {name: shard for name, _, shard in exported if shard is not None}
             named_weights = [(name, tensor) for name, tensor, _ in exported]
@@ -366,8 +434,10 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
         valid_weights = validate_and_sanitize_tensors(sorted_weights, device=torch.device(TPU_SYNC_DEVICE))
         self._shard_info = {name: shard_info[name] for name, _ in valid_weights if name in shard_info}
         self._shard_dims = {}
-        if self.receive_into_vllm:
-            valid_weights = await self._export_in_vllm_layout(valid_weights)
+        if self._effective_receive_into_vllm is not False:
+            exported_vllm = await self._maybe_export_in_vllm_layout(valid_weights)
+            if exported_vllm is not None:
+                valid_weights = exported_vllm
 
         tpu_synchronize(strict=True)
         t_gathered = time.time()
@@ -437,34 +507,62 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
                     "d2h", t_d2h_start, t_d2h, group=timeline.TRAINER_WORKERS, lane=timeline_lane, step=step_key
                 )
 
+        if self._effective_receive_into_vllm:
+            metrics[RECEIVE_INTO_VLLM_METRIC] = 1.0
         if self.verify_parity:
             post_trainer_stats(self.registry, step_key, self.rank, self.is_master, valid_weights, self._shard_info)
-        if metrics:
+        if STAGED_D2H_METRIC in metrics:
             # The transfer reads the host staging buffers from here on: give the device buffers back now, so
             # training can go on while it runs.
             self._trainer_tpu_sync_ws.unbind_weights()
             self._bound_tensors = None
         return metrics
 
-    async def _export_in_vllm_layout(
+    async def _maybe_export_in_vllm_layout(
         self, valid_weights: list[tuple[str, torch.Tensor]]
-    ) -> list[tuple[str, torch.Tensor]]:
-        """Re-packs ``valid_weights`` (HF names) into vLLM's parameter layout (``receive_into_vllm``).
+    ) -> Optional[list[tuple[str, torch.Tensor]]]:
+        """Re-packs ``valid_weights`` (HF names) into vLLM's parameter layout when ``receive_into_vllm`` is active.
 
         The rollout's parameter description is read from the rendezvous once (the driver publishes it before the
-        first sync). Updates ``_shard_info`` / ``_shard_dims`` to the exported tensors.
+        first sync). In ``auto`` mode, missing metadata (e.g. SGLang or standalone trainer tests) or an unsupported
+        layout (``VllmLayoutError``) disables ``receive_into_vllm`` and falls back to rollout staging buffers; in
+        ``on`` mode (``receive_into_vllm=True``), either raises.
         """
+        auto = self.receive_into_vllm == "auto"
         if self._vllm_params is None:
-            published = await self.registry.get_vllm_params.remote()
-            if not published:
+            published = await self._get_published_vllm_params()
+            if not published or published.get("dense_receive_disabled") or "params" not in published:
+                if auto:
+                    self._effective_receive_into_vllm = False
+                    return None
                 raise RuntimeError(
                     f"Trainer Rank {self.rank}: receive_into_vllm is on but the rollout's vLLM parameter description "
                     "is not in the rendezvous (the driver publishes it with describe_vllm_params before the first sync)"
                 )
+            unsupported = published.get("unsupported_reason", "")
+            if unsupported:
+                if auto:
+                    logger.info(
+                        f"Trainer Rank {self.rank}: receive_into_vllm=auto falling back to rollout staging buffers "
+                        f"({unsupported})"
+                    )
+                    self._effective_receive_into_vllm = False
+                    return None
+                raise VllmLayoutError(unsupported)
             self._vllm_tp_size = int(published["tp_size"])
             self._vllm_params = {name: VllmParam.from_dict(d) for name, d in published["params"].items()}
         assert self._vllm_tp_size is not None
-        export = build_vllm_layout_export(valid_weights, self._shard_info, self._vllm_params, self._vllm_tp_size)
+        try:
+            export = build_vllm_layout_export(valid_weights, self._shard_info, self._vllm_params, self._vllm_tp_size)
+        except VllmLayoutError as err:
+            if auto:
+                logger.info(
+                    f"Trainer Rank {self.rank}: receive_into_vllm=auto falling back to rollout staging buffers ({err})"
+                )
+                self._effective_receive_into_vllm = False
+                return None
+            raise
+        self._effective_receive_into_vllm = True
         self._shard_info = {name: (n, i) for name, (n, i, _) in export.shards.items()}
         self._shard_dims = {name: dim for name, (_, _, dim) in export.shards.items()}
         logger.info(
@@ -478,13 +576,13 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
         self._close_synchronizer()
 
         logger.info(f"Trainer Rank {self.rank}: binding {len(valid_weights)} tensors to WeightSynchronizer")
-        bind_ip = ray.util.get_node_ip_address().strip("[]")
+        # The node IP only serves the control RPCs; the weights go over the data NICs tpu-sync finds itself.
+        node_ip = ray.util.get_node_ip_address().strip("[]")
         self._trainer_tpu_sync_ws = create_torch_weight_synchronizer(
             [[t] for _, t in valid_weights],
             local_port=0,
             listener_port=0,
             parallelism=self.parallelism,
-            bind_ip=bind_ip,
         )
 
         def full_shape(name: str, p: torch.Tensor) -> list[int]:
@@ -497,11 +595,19 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
         # TODO(tpu): Move global_shapes registration to a one-time setup step during initialization
         # (e.g., in prepare or build_process_group/model_init) instead of per weight-sync step,
         # since tensor shapes are static across training iterations and only need to be communicated once.
+        global_shapes = {name: full_shape(name, p) for name, p in valid_weights}
+        global_dtypes = {name: str(p.dtype) for name, p in valid_weights if p.dtype != torch.bfloat16}
         try:
-            global_shapes = {name: full_shape(name, p) for name, p in valid_weights}
             await self.registry.set_global_shapes.remote(global_shapes)
         except Exception as e:
             logger.warning(f"Could not record global shapes in the tpu-sync rendezvous: {e}")
+        if global_dtypes:
+            await self.registry.set_global_dtypes.remote(global_dtypes)
+        elif hasattr(self.registry, "set_global_dtypes"):
+            try:
+                await self.registry.set_global_dtypes.remote({})
+            except Exception as e:
+                logger.warning(f"Could not clear global dtypes in the tpu-sync rendezvous: {e}")
 
         # Build variable metadata protos for each dynamic tensor. Every variable carries its full shape:
         # - a local FSDP shard is block `shard_index` of `num_shards` blocks along its shard dim (dim 0; dim 1 for
@@ -561,10 +667,11 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
         try:
             ctrl_client = tpu_sync_api.controller_client(self._controller_addr)
             unit_id = tpu_sync_api.unit_id("trainer", str(self.rank))
+            data_address = data_plane_address(self._trainer_tpu_sync_ws, node_ip, self.rank)
             ctrl_client.register_work_unit(
                 unit_id,
-                [f"{bind_ip}:{self._trainer_tpu_sync_ws.local_port}"],
-                f"{bind_ip}:{self._trainer_tpu_sync_ws.listener_port}",
+                [data_address],
+                f"{node_ip}:{self._trainer_tpu_sync_ws.listener_port}",
                 mesh_shape=[max_shards, 1],
                 variables=variable_protos,
                 mesh_axes=["fsdp", "tp"],
@@ -578,7 +685,7 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
         logger.info(
             f"Trainer Rank {self.rank} bound {len(valid_weights)} dynamic tensors and registered "
             f"directly with the tpu-sync controller ({self._controller_addr}): "
-            f"data_port={self._trainer_tpu_sync_ws.local_port}, "
+            f"data_address={data_address}, "
             f"listener_port={self._trainer_tpu_sync_ws.listener_port}"
         )
 
@@ -808,20 +915,59 @@ async def update_tpu_sync_weights(manager: Any, global_steps: Optional[int] = No
             await asyncio.to_thread(ray.get, refs)
         manager._tpu_sync_stage_d2h = stage_d2h
 
-    # 0. With receive_into_vllm, the trainer exports in vLLM's layout, so it needs the rollout's parameter
-    #    description (shapes, dtypes, which weights vllm-torchtpu transposed) before its first export. Every rank
-    #    of every replica holds the same shapes, so one worker's description serves all.
-    if options.receive_into_vllm and not getattr(manager, "_tpu_sync_vllm_params_published", False):
-        described = await manager.replicas[0].server_handle.collective_rpc.remote(method="describe_vllm_params")
-        description = next((d for d in (described or []) if isinstance(d, dict) and "params" in d), None)
+    # 0. Query the rollout's parameter description once before the first trainer export:
+    #    - With receive_into_vllm ("auto" or "on"), the trainer exports dense weights in vLLM's layout when supported.
+    #    - Even when receive_into_vllm is "off", ``moe_quant`` / ``moe_quant_ineligible_reason`` let ``TrainerWeights``
+    #      auto-discover (or fail fast on) trainer-side MoE quantization without activating dense receive_into_vllm.
+    if manager.replicas and not getattr(manager, "_tpu_sync_vllm_params_checked", False):
+        try:
+            described = await manager.replicas[0].server_handle.collective_rpc.remote(method="describe_vllm_params")
+        except Exception:
+            if options.receive_into_vllm != "off":
+                raise
+            described = None
+        worker_descs = [d for d in (described or []) if isinstance(d, dict) and "params" in d]
+        description = dict(worker_descs[0]) if worker_descs else None
+        manager._tpu_sync_vllm_params_checked = True
         if description is None:
-            raise RuntimeError("receive_into_vllm: the rollout workers returned no vLLM parameter description")
-        await manager._tpu_sync_rendezvous.set_vllm_params.remote(description)
-        manager._tpu_sync_vllm_params_published = True
-        logger.info(
-            f"tpu-sync: published {len(description['params'])} vLLM parameters (TP={description['tp_size']}) for "
-            "the trainer's export in vLLM's layout"
-        )
+            if options.receive_into_vllm == "on":
+                raise RuntimeError("receive_into_vllm: the rollout workers returned no vLLM parameter description")
+            if options.receive_into_vllm == "auto":
+                logger.info(
+                    "tpu-sync: receive_into_vllm=auto falling back to rollout staging buffers "
+                    "(rollout returned no vLLM parameter description)"
+                )
+        else:
+            if len(worker_descs) > 1:
+                moe_quants = [d.get("moe_quant") for d in worker_descs]
+                if any(mq is None for mq in moe_quants) or any(mq != moe_quants[0] for mq in moe_quants[1:]):
+                    description.pop("moe_quant", None)
+                    reason = next(
+                        (
+                            d["moe_quant_ineligible_reason"]
+                            for d in worker_descs
+                            if d.get("moe_quant_ineligible_reason")
+                        ),
+                        None,
+                    )
+                    if reason is not None or any(mq is not None for mq in moe_quants):
+                        description["moe_quant_ineligible_reason"] = (
+                            reason or "rollout TP ranks disagreed on MoE quantization metadata"
+                        )
+            if not getattr(options, "direct_install_quantized_moe", True):
+                description.pop("moe_quant", None)
+                description["moe_quant_ineligible_reason"] = "engine_kwargs.tpu-sync.direct_install_quantized_moe=False"
+            num_params = len(description["params"])
+            if options.receive_into_vllm == "off":
+                description.pop("params", None)
+                description["dense_receive_disabled"] = True
+            await manager._tpu_sync_rendezvous.set_vllm_params.remote(description)
+            manager._tpu_sync_vllm_params_published = True
+            if options.receive_into_vllm != "off":
+                logger.info(
+                    f"tpu-sync: published {num_params} vLLM parameters (TP={description['tp_size']}) for "
+                    "the trainer's export in vLLM's layout"
+                )
 
     # 1. Every trainer rank binds its tensors to its synchronizer, registers them with the controller and records
     #    the global shapes (and, with stage_d2h, copies them to host memory and unbinds them). ray.get blocks until
@@ -832,6 +978,13 @@ async def update_tpu_sync_weights(manager: Any, global_steps: Optional[int] = No
     t_init_trainer = time.perf_counter() - t_init_trainer_start
 
     trainer_metrics = [r for r in (trainer_results or []) if isinstance(r, dict)]
+    vllm_layout_ranks = sum(1 for r in trainer_metrics if r.get(RECEIVE_INTO_VLLM_METRIC))
+    if vllm_layout_ranks and vllm_layout_ranks != manager.actor_wg.world_size:
+        raise RuntimeError(
+            f"Only {vllm_layout_ranks} of {manager.actor_wg.world_size} trainer ranks exported in vLLM's layout; "
+            "all ranks must export the same layout"
+        )
+    receive_into_vllm = vllm_layout_ranks > 0 if trainer_metrics else (options.receive_into_vllm == "on")
     staged_ranks = sum(1 for r in trainer_metrics if r.get(STAGED_D2H_METRIC))
     if staged_ranks and staged_ranks != manager.actor_wg.world_size:
         raise RuntimeError(
@@ -849,6 +1002,7 @@ async def update_tpu_sync_weights(manager: Any, global_steps: Optional[int] = No
         src_units,
         dst_units,
         staged=staged,
+        receive_into_vllm=receive_into_vllm,
         t_sync_wall=t_sync_wall,
         t_total_start=t_total_start,
         t_init_trainer=t_init_trainer,
@@ -880,7 +1034,13 @@ async def _quiesce_rollout(manager: Any, global_steps: Optional[int]) -> float:
     t0 = time.perf_counter()
     if global_steps and global_steps > 0:
         try:
-            await manager.abort_replicas()
+            await _run_on_live_replicas(
+                manager,
+                "abort_all_requests",
+                manager.abort_replicas,
+                lambda replica, _: replica.abort_all_requests(),
+                global_steps,
+            )
         except Exception as e:
             logger.warning(f"Failed to abort replicas at step {global_steps}: {e}")
     return time.perf_counter() - t0
@@ -895,6 +1055,7 @@ async def _finish_tpu_sync(
     dst_units: list,
     *,
     staged: bool,
+    receive_into_vllm: bool,
     t_sync_wall: float,
     t_total_start: float,
     t_init_trainer: float,
@@ -920,20 +1081,31 @@ async def _finish_tpu_sync(
     t_init_sampler_start = time.perf_counter()
     # vLLM's workers are not Ray processes, so the driver hands them what the trainer published in step 1.
     global_shapes = await manager._tpu_sync_rendezvous.get_global_shapes.remote()
-    await asyncio.gather(
-        *[
-            replica.server_handle.collective_rpc.remote(
-                method="init_tpu_sync_on_worker",
-                kwargs={
-                    "controller_address": manager._tpu_sync_address,
-                    "global_shapes": global_shapes,
-                    "parallelism": parallelism,
-                    "job_name": _sampler_job_name(replica, replica_idx),
-                    "receive_into_vllm": options.receive_into_vllm,
-                },
-            )
-            for replica_idx, replica in enumerate(manager.replicas)
-        ]
+    global_dtypes = (
+        await manager._tpu_sync_rendezvous.get_global_dtypes.remote()
+        if hasattr(manager._tpu_sync_rendezvous, "get_global_dtypes")
+        else {}
+    )
+    # Optional kwargs are only passed when needed, so rollout workers of other engines keep their signature.
+    direct_quantized = getattr(options, "direct_install_quantized_moe", True)
+    extra_init_kwargs: dict[str, Any] = {} if direct_quantized else {"direct_install_quantized_moe": False}
+    if global_dtypes:
+        extra_init_kwargs["global_dtypes"] = global_dtypes
+    await _call_live_replicas(
+        manager,
+        "init_tpu_sync_on_worker",
+        lambda replica, replica_idx: replica.server_handle.collective_rpc.remote(
+            method="init_tpu_sync_on_worker",
+            kwargs={
+                "controller_address": manager._tpu_sync_address,
+                "global_shapes": global_shapes,
+                "parallelism": parallelism,
+                "job_name": _sampler_job_name(replica, replica_idx),
+                "receive_into_vllm": receive_into_vllm,
+                **extra_init_kwargs,
+            },
+        ),
+        global_steps,
     )
     t_init_sampler = time.perf_counter() - t_init_sampler_start
 
@@ -958,10 +1130,24 @@ async def _finish_tpu_sync(
         is_sender=True,
         expected_block_count=0,
         parallelism=parallelism,
+        group_size=options.group_size,
         req_id=f"verl_step_{global_steps or 0}",
         **transfer_kwargs,
     )
-    await transfer_future.wait()
+    # The plan of a transfer to these rollout units is cached once one has finished (see below).
+    plan_cached = getattr(manager, "_tpu_sync_transferred_dst_units", None) == dst_units
+    if plan_cached:
+        try:
+            await asyncio.wait_for(transfer_future.wait(), timeout=TPU_SYNC_TRANSFER_TIMEOUT_S)
+        except asyncio.TimeoutError as err:
+            dropped = sorted(_dead_replica_keys(manager))
+            raise RuntimeError(
+                f"[TPU-SYNC] Step {global_steps}: the weight transfer to the rollout did not finish within "
+                f"{TPU_SYNC_TRANSFER_TIMEOUT_S:.0f}s (VERL_TPU_SYNC_TRANSFER_TIMEOUT_S); a rollout host may be gone"
+                f"{f' (dropped replicas: {dropped})' if dropped else ''}. Failing the step instead of hanging."
+            ) from err
+    else:
+        await transfer_future.wait()
     t_transfer = time.perf_counter() - t_transfer_start
     # The plan of a transfer to these rollout units is cached now, so the trainer may stage the next syncs itself.
     manager._tpu_sync_transferred_dst_units = list(dst_units)
@@ -980,12 +1166,15 @@ async def _finish_tpu_sync(
 
     # 5. Rollout workers copy the received weights to TPU HBM and fuse them into vLLM's parameters.
     t_install_start = time.perf_counter()
-    install_results = await asyncio.gather(
-        *[
-            replica.server_handle.collective_rpc.remote(method="install_tpu_sync_weights", kwargs=exact_install_kwargs)
-            for replica in manager.replicas
-        ]
+    installed = await _call_live_replicas(
+        manager,
+        "install_tpu_sync_weights",
+        lambda replica, _: replica.server_handle.collective_rpc.remote(
+            method="install_tpu_sync_weights", kwargs=exact_install_kwargs
+        ),
+        global_steps,
     )
+    install_results = [result for _, result in installed]
     t_install = time.perf_counter() - t_install_start
     # collective_rpc returns one result per TP worker of each replica (when the server passes worker results
     # through); each is the timing dict returned by vLLMTPUSyncWorkerExtension.install_tpu_sync_weights. The
@@ -1000,8 +1189,11 @@ async def _finish_tpu_sync(
     # weights and keep the previous tag.
     t_finalize_start = time.perf_counter()
     if global_steps is not None:
-        await asyncio.gather(
-            *[replica.server_handle.set_global_steps.remote(global_steps) for replica in manager.replicas]
+        await _call_live_replicas(
+            manager,
+            "set_global_steps",
+            lambda replica, _: replica.server_handle.set_global_steps.remote(global_steps),
+            global_steps,
         )
     t_finalize = time.perf_counter() - t_finalize_start
 
@@ -1010,7 +1202,8 @@ async def _finish_tpu_sync(
     #    of resuming generation on wrong weights.
     t_parity_start = time.perf_counter()
     if exact_install_kwargs:
-        report_exact_parity(global_steps, install_results, _replica_labels(manager))
+        labels = _replica_labels(manager)
+        report_exact_parity(global_steps, install_results, [labels[index] for index, _ in installed])
     if verify_parity:
         await _verify_parity(manager, global_steps)
     t_parity = time.perf_counter() - t_parity_start
@@ -1019,7 +1212,13 @@ async def _finish_tpu_sync(
     #    for the trainer to free its send buffers below: that only gives trainer HBM back and must not keep the
     #    rollout idle.
     t_resume_start = time.perf_counter()
-    await manager.resume_generation_replicas()
+    await _run_on_live_replicas(
+        manager,
+        "resume_generation",
+        manager.resume_generation_replicas,
+        lambda replica, _: replica.resume_generation(),
+        global_steps,
+    )
     t_resume = time.perf_counter() - t_resume_start
     # From the pause (abort) to the resume (0 on the step-0 sync, which does not pause the rollout).
     t_rollout_paused = time.perf_counter() - t_paused_start if global_steps else 0.0
@@ -1096,11 +1295,135 @@ async def _finish_tpu_sync(
         "timing_s/tpu-sync/trainer_release": t_release,
         "timing_s/tpu-sync/total_sync": t_total,
     }
+    if _dead_replica_keys(manager):
+        # Only once a replica has been dropped, so a healthy run reports the same metrics as before.
+        metrics["tpu-sync/dropped_replicas"] = float(len(_dead_replica_keys(manager)))
     if t_h2d_pure is not None:
         # Pure _tpu_sync_ws.h2d() time on the slowest sampler worker (sampler_h2d above also includes the
         # fuse/transpose into vLLM params, the TPU sync barrier and the RPC round trip).
         metrics["timing_s/tpu-sync/sampler_h2d_pure"] = t_h2d_pure
     return metrics
+
+
+def _replica_key(replica: Any, index: int) -> str:
+    """Identifies a rollout replica: its server address (the load balancer's server id), or its rank."""
+    return getattr(replica, "server_address", None) or f"replica{_replica_rank(replica, index)}"
+
+
+def _dead_replica_keys(manager: Any) -> set[str]:
+    """The replicas dropped from the weight sync (and from request routing) for the rest of the run."""
+    dead = getattr(manager, "_tpu_sync_dead_replicas", None)
+    if dead is None:
+        dead = manager._tpu_sync_dead_replicas = set()
+    return dead
+
+
+def _live_replicas(manager: Any) -> list[tuple[int, Any]]:
+    """``(index, replica)`` of every replica in ``manager.replicas`` that has not been dropped."""
+    dead = _dead_replica_keys(manager)
+    return [
+        (index, replica) for index, replica in enumerate(manager.replicas) if _replica_key(replica, index) not in dead
+    ]
+
+
+def _rollout_load_balancers() -> list[tuple[list[str], Any]]:
+    """``(server addresses, load balancer)`` of the rollout's request routers in this (driver) process.
+
+    Only looked up when a replica is dropped, which is rare, so a scan of the live objects is cheap enough and does
+    not depend on when the plugin's hooks were installed relative to verl creating its LLMServerManager.
+    """
+    try:
+        from verl.workers.rollout.llm_server import LLMServerManager
+    except ImportError:
+        return []
+    balancers = []
+    for obj in gc.get_objects():
+        if isinstance(obj, LLMServerManager) and getattr(obj, "global_load_balancer", None) is not None:
+            balancers.append((list(getattr(obj, "server_addresses", None) or []), obj.global_load_balancer))
+    return balancers
+
+
+async def _drop_replicas(manager: Any, failed: list[tuple[int, Any, BaseException]], what: str, global_steps) -> None:
+    """Drops replicas that failed or timed out on a weight-sync RPC, from the sync and from request routing.
+
+    A dropped replica keeps its place in ``manager.replicas`` (and its units in the transfer, whose plan is cached for
+    that destination), so the remaining replicas reuse the cached plan; it is only skipped by every RPC from now on.
+    Taking it out of the load balancer matters as much as unblocking the sync: a dead engine fails its requests at
+    once, so a least-in-flight balancer would otherwise send it most new sessions.
+    """
+    dead = _dead_replica_keys(manager)
+    keys = []
+    for index, replica, err in failed:
+        key = _replica_key(replica, index)
+        dead.add(key)
+        keys.append(key)
+        logger.error(
+            f"[TPU-SYNC] Step {global_steps}: rollout replica {_replica_rank(replica, index)} ({key}) failed "
+            f"{what} ({type(err).__name__}: {err}); dropping it from the weight sync and from request routing for the "
+            f"rest of the run ({len(dead)}/{len(manager.replicas)} replicas dropped)"
+        )
+    for addresses, balancer in _rollout_load_balancers():
+        gone = [key for key in keys if key in addresses]
+        if not gone:
+            continue
+        try:
+            await asyncio.wait_for(balancer.remove_servers.remote(gone), timeout=60)
+        except Exception as e:
+            logger.warning(f"[TPU-SYNC] Failed to remove {gone} from the rollout load balancer: {e}")
+    if len(dead) >= len(manager.replicas):
+        first_error = failed[0][2]
+        raise RuntimeError(
+            f"[TPU-SYNC] Step {global_steps}: every rollout replica failed {what}; cannot continue "
+            f"(first error: {type(first_error).__name__}: {first_error})"
+        ) from first_error
+
+
+async def _call_live_replicas(manager: Any, what: str, call, global_steps) -> list[tuple[int, Any]]:
+    """Runs ``call(replica, index)`` on every live replica, each bounded by ``TPU_SYNC_REPLICA_RPC_TIMEOUT_S``.
+
+    Replicas that raise or time out are dropped (``_drop_replicas``); returns ``(index, result)`` of the others.
+    """
+    live = _live_replicas(manager)
+
+    async def call_one(replica: Any, index: int) -> Any:
+        # Awaited inside the coroutine so an error raised while issuing the call counts as that replica failing too.
+        return await call(replica, index)
+
+    results = await asyncio.gather(
+        *[
+            asyncio.wait_for(call_one(replica, index), timeout=TPU_SYNC_REPLICA_RPC_TIMEOUT_S)
+            for index, replica in live
+        ],
+        return_exceptions=True,
+    )
+    answered, failed = [], []
+    for (index, replica), result in zip(live, results, strict=True):
+        if isinstance(result, BaseException):
+            failed.append((index, replica, result))
+        else:
+            answered.append((index, result))
+    if failed:
+        await _drop_replicas(manager, failed, what, global_steps)
+    return answered
+
+
+async def _run_on_live_replicas(manager: Any, what: str, manager_call, replica_call, global_steps) -> None:
+    """Runs a manager-wide call (``abort_replicas``/``resume_generation_replicas``) bounded by the replica timeout.
+
+    While no replica has been dropped, the manager's own call runs as before. If it fails or times out (some replica
+    stopped answering), or once a replica has been dropped, the call runs replica by replica
+    (``_call_live_replicas``), which finds and drops the replicas that do not answer. Both calls are idempotent.
+    """
+    if not _dead_replica_keys(manager):
+        try:
+            await asyncio.wait_for(manager_call(), timeout=TPU_SYNC_REPLICA_RPC_TIMEOUT_S)
+            return
+        except Exception as e:
+            logger.warning(
+                f"[TPU-SYNC] Step {global_steps}: {what} failed on the rollout ({type(e).__name__}: {e}); "
+                "retrying replica by replica"
+            )
+    await _call_live_replicas(manager, what, replica_call, global_steps)
 
 
 def _replica_labels(manager: Any) -> list[str]:

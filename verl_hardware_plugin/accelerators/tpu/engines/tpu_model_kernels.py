@@ -28,11 +28,9 @@ Some models also need a mandatory TPU setup, independent of ``model_kernels``: `
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import importlib
 import importlib.util
-import inspect
 import logging
 import os
 import re
@@ -67,8 +65,8 @@ class LceBlockSizes(TypedDict, total=False):
 # Fused linear cross-entropy block sizes of ``lce`` (google-pytorch/torchtitan#78).
 _LCE_BLOCK_SIZES = LceBlockSizes(b_block_size=1024, h_block_size=2048, v_block_size=640)
 # Pallas grouped-matmul tiles of ``moe`` (google-pytorch/torchtitan#79).
-_MOE_GROUPED_MM_TILE_M = 512
-_MOE_GROUPED_MM_TGMM_TILING = (512, 0, 0)
+_MOE_GROUPED_MM_TILE_M = int(os.environ.get("VERL_TPU_MOE_TILE_M", "512"))
+_MOE_GROUPED_MM_TGMM_TILING = (_MOE_GROUPED_MM_TILE_M, 0, 0)
 _MOE_GROUPED_MM_TILES_MAX_DIM = 2048  # the model width those tiles fit (VMEM)
 # dWeight (TGMM) tiles of wider models (Qwen3.5-397B-A17B: hidden 4096, expert hidden 1024). The full-K/N tiles of
 # ``_use_tpu_moe_kernels`` keep (K, N) FP32 accumulators in VMEM: 16 MB for the down projection and 2 x 16 MB for the
@@ -82,9 +80,6 @@ _MOE_WIDE_W2_TGMM_TILING = (256, 1024, 1024)
 _SCOPED_VMEM_64MIB_MIN_KIB = 61440
 _MOE_WIDE_64M_VMEM_TGMM_TILING = (512, 1024, 0)
 _MOE_WIDE_64M_VMEM_W2_TRANSPOSED_TGMM_TILING = (512, 0, 2048)
-# Default ``TpuQwen35TokenDispatcher.capacity_factor`` under EP > 1. torchtitan's pretraining default (1.25) drops
-# skewed RL / math tokens at EP 32-64 while vLLM rollout is dropless, inflating logp_trainer - logp_vllm.
-DEFAULT_EP_CAPACITY_FACTOR = 4.0
 _SCOPED_VMEM_RE = re.compile(r"--xla_tpu_scoped_vmem_limit_kib(?:=|\s+)(\d+)")
 
 
@@ -100,6 +95,64 @@ def _qwen3_5_config_registry() -> Any:
     from torchtitan.experiments.tpu.qwen3_5 import config_registry
 
     return config_registry
+
+
+def _import_tpu_grouped_experts() -> Any:
+    """Imports torchtitan's TPU ``grouped_experts`` module (``components/`` on HEAD, top-level on older branches)."""
+    for mod_name in (
+        "torchtitan.experiments.tpu.components.grouped_experts",
+        "torchtitan.experiments.tpu.grouped_experts",
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            return mod
+    last_exc: Optional[ImportError] = None
+    for mod_name in (
+        "torchtitan.experiments.tpu.components.grouped_experts",
+        "torchtitan.experiments.tpu.grouped_experts",
+    ):
+        try:
+            return importlib.import_module(mod_name)
+        except ImportError as e:
+            last_exc = e
+            continue
+    raise RuntimeError(
+        "TPU MoE grouped experts require a TPU torchtitan build with grouped_experts "
+        "(components/grouped_experts.py); unavailable on upstream torchtitan HEAD."
+    ) from last_exc
+
+
+def _import_tpu_token_dispatcher() -> Any:
+    """Imports torchtitan's TPU ``token_dispatcher`` module (``components/`` on HEAD, top-level on older branches)."""
+    for mod_name in (
+        "torchtitan.experiments.tpu.components.token_dispatcher",
+        "torchtitan.experiments.tpu.token_dispatcher",
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            return mod
+    last_exc: Optional[ImportError] = None
+    for mod_name in (
+        "torchtitan.experiments.tpu.components.token_dispatcher",
+        "torchtitan.experiments.tpu.token_dispatcher",
+    ):
+        try:
+            return importlib.import_module(mod_name)
+        except ImportError as e:
+            last_exc = e
+            continue
+    raise RuntimeError(
+        "TPU MoE token dispatcher requires a TPU torchtitan build with token_dispatcher "
+        "(components/token_dispatcher.py); unavailable on upstream torchtitan HEAD."
+    ) from last_exc
+
+
+def _has_tpu_grouped_experts() -> bool:
+    try:
+        _import_tpu_grouped_experts()
+    except RuntimeError:
+        return False
+    return True
 
 
 def _has_tokamax_kda() -> bool:
@@ -120,7 +173,9 @@ def _available_kernels(torchtitan_name: str) -> frozenset[str]:
         return frozenset()
     kernels: set[str] = set()
     if hasattr(config_registry, "_use_tpu_moe_kernels"):  # google-pytorch/torchtitan#73
-        kernels.update(("moe", "lce"))
+        kernels.add("lce")
+        if _has_tpu_grouped_experts():
+            kernels.add("moe")
     if hasattr(config_registry, "TOKAMAX_GATED_DELTA_OVERRIDE") and _has_tokamax_kda():
         kernels.add("kda")  # google-pytorch/torchtitan#74
     return frozenset(kernels)
@@ -158,7 +213,12 @@ def model_registry_kwargs(kernels: frozenset[str]) -> dict[str, Any]:
     """Extra ``model_registry`` kwargs of ``kernels``: the TPU MoE converters for ``moe``."""
     if "moe" not in kernels:
         return {}
-    return {"converters": list(_qwen3_5_config_registry()._TPU_MOE_CONVERTERS)}
+    converters = list(_qwen3_5_config_registry()._TPU_MOE_CONVERTERS)
+    if os.environ.get("VERL_TPU_SCALE_BEFORE_W2", "0") == "1":
+        TpuRoutedExpertsConverter = _import_tpu_token_dispatcher().TpuRoutedExpertsConverter
+        if not any(isinstance(c, TpuRoutedExpertsConverter.Config) for c in converters):
+            converters.append(TpuRoutedExpertsConverter.Config())
+    return {"converters": converters}
 
 
 def configure_model_spec(
@@ -166,30 +226,32 @@ def configure_model_spec(
     kernels: frozenset[str],
     *,
     expert_parallel_degree: int = 1,
+    ep_transport: Optional[str] = None,
+    ep_capacity_factor: Optional[float] = None,
     ep_token_chunks: Optional[int] = None,
     ep_paired_grouped_mm: bool = False,
 ) -> None:
     """Sets the model-config options of ``kernels`` on ``model_spec.model`` in place (``moe``: Pallas grouped mm).
 
-    Under expert parallelism, ``ep_token_chunks`` / ``ep_paired_grouped_mm`` configure torchtitan's Qwen3.5 fast
-    dropless EP (``configure_qwen3_5_expert_parallel``) when the installed torchtitan provides it.
+    Under expert parallelism, the ``ep_*`` options go to torchtitan's ``use_expert_parallel``
+    (``configure_qwen3_5_expert_parallel``).
     """
     if "moe" not in kernels:
         return
-    from torchtitan.experiments.tpu.grouped_experts import TpuGroupedExperts
+    TpuGroupedExperts = _import_tpu_grouped_experts().TpuGroupedExperts
 
     _qwen3_5_config_registry()._use_tpu_moe_kernels(SimpleNamespace(model_spec=model_spec))
     paired_under_ep = expert_parallel_degree > 1 and configure_qwen3_5_expert_parallel(
         model_spec,
         expert_parallel_degree=expert_parallel_degree,
+        ep_transport=ep_transport,
+        ep_capacity_factor=ep_capacity_factor,
         num_token_chunks=ep_token_chunks,
         paired_grouped_mm=ep_paired_grouped_mm,
     )
     wide_64m_vmem = has_64mib_scoped_vmem()
     for _, experts, _, _ in model_spec.model.traverse(TpuGroupedExperts.Config):
-        # ExpertParallel shards expert weights on dim 0, which paired (w1 + w3) Pallas grouped matmul disallows on
-        # torchtitan builds without ``allow_ep_paired_grouped_mm``. Turn it off here too so builds with #73 but
-        # without #6's TpuQwen35Model.Config do not fail at EP > 1.
+        # Unpaired (w1, w3) Pallas grouped matmuls under EP unless ep_paired_grouped_mm keeps the paired kernel.
         if expert_parallel_degree > 1 and not paired_under_ep and hasattr(experts, "use_pallas_paired_grouped_mm"):
             experts.use_pallas_paired_grouped_mm = False
         # The 512-row tiles were tuned for Qwen3.5-35B-A3B (hidden 2048). At hidden 4096 (Qwen3.5-397B-A17B) the
@@ -216,56 +278,52 @@ def configure_model_spec(
             experts.pallas_grouped_mm_tile_m = _MOE_GROUPED_MM_TILE_M
         if hasattr(experts, "pallas_grouped_mm_tgmm_tiling"):
             experts.pallas_grouped_mm_tgmm_tiling = _MOE_GROUPED_MM_TGMM_TILING
+    if expert_parallel_degree <= 1 and os.environ.get("VERL_TPU_SCALE_BEFORE_W2", "0") == "1":
+        disp_mod = _import_tpu_token_dispatcher()
+        TpuRoutedExperts = disp_mod.TpuRoutedExperts
+        TpuRoutedExpertsConverter = disp_mod.TpuRoutedExpertsConverter
+        TpuAllToAllTokenDispatcher = disp_mod.TpuAllToAllTokenDispatcher
+        model_spec.model = TpuRoutedExpertsConverter(TpuRoutedExpertsConverter.Config()).convert(model_spec.model)
+        for _, disp, _, _ in model_spec.model.traverse(TpuAllToAllTokenDispatcher.Config):
+            disp.fuse_route_score_backward = False
+        for _, routed, _, _ in model_spec.model.traverse(TpuRoutedExperts.Config):
+            routed.scale_before_down_proj = True
 
 
 def configure_qwen3_5_expert_parallel(
     model_spec: Any,
     *,
     expert_parallel_degree: int,
+    ep_transport: Optional[str] = None,
+    ep_capacity_factor: Optional[float] = None,
     num_token_chunks: Optional[int] = None,
     paired_grouped_mm: bool = False,
 ) -> bool:
-    """Configures torchtitan's Qwen3.5 fast dropless EP on ``model_spec`` when the installed torchtitan has it.
+    """Configures torchtitan's TPU expert parallelism on ``model_spec.model`` before the model is built.
 
-    Calls the torchtitan recipe helper ``qwen3_5.config_registry._use_expert_parallel`` (fast dropless EP branch):
-    it switches the routed experts / dispatcher configs to ``TpuQwen35RoutedExperts`` /
-    ``TpuQwen35TokenDispatcher`` (``comm_mode="auto"``: Ring-of-Experts when ``ep <= top_k``, else
-    ``ragged_all_to_all``), sets ``num_token_chunks`` (``1`` when ``num_token_chunks`` is unset, i.e. no chunking)
-    and ``allow_ep_paired_grouped_mm``. Its SparseCore libtpu flags are left to the launcher (``LIBTPU_INIT_ARGS``),
-    since libtpu reads them before the model is built. Returns whether the paired grouped matmul stays enabled under
-    EP; ``False`` (nothing changed) on torchtitan builds without the helper.
+    Calls torchtitan's ``use_expert_parallel``: the MoE layers get ``TpuRoutedExperts`` with ``num_token_chunks`` and
+    ``TpuAllToAllTokenDispatcher`` with ``ep_transport`` / ``ep_capacity_factor`` (``None`` keeps torchtitan's
+    defaults: ``auto`` transport, dropless buffers, no chunking). ``TpuQwen35Model.Config.update_from_config`` calls it
+    again at build time and keeps the explicit values set here. Returns whether the paired (w1 + w3) Pallas grouped
+    matmul stays enabled under EP.
     """
-    try:
-        config_registry = _qwen3_5_config_registry()
-    except ImportError:
-        return False
-    use_expert_parallel = getattr(config_registry, "_use_expert_parallel", None)
-    if use_expert_parallel is None:
-        return False
-    params = inspect.signature(use_expert_parallel).parameters
-    if not {"num_token_chunks", "allow_ep_paired_grouped_mm"} <= set(params):
-        return False
-    kwargs: dict[str, Any] = {
-        "ep_degree": expert_parallel_degree,
-        "num_token_chunks": num_token_chunks or 1,
-        "allow_ep_paired_grouped_mm": bool(paired_grouped_mm),
-    }
-    if "enable_sparsecore_offload" in params:
-        kwargs["enable_sparsecore_offload"] = False
-    # The helper edits a trainer recipe; only ``model_spec`` matters here, the rest is a scratch namespace.
-    recipe = SimpleNamespace(
-        model_spec=model_spec,
-        parallelism=SimpleNamespace(expert_parallel_degree=expert_parallel_degree),
-        compile=SimpleNamespace(compile_grad_norm=False),
-        tpu_config=SimpleNamespace(eager_mode="DEFER_AND_FUSE"),
-        libtpu_init_flags={},
+    from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel
+
+    use_expert_parallel(
+        model_spec.model,
+        ep_degree=expert_parallel_degree,
+        ep_transport=ep_transport,
+        ep_capacity_factor=ep_capacity_factor,
+        num_token_chunks=num_token_chunks,
+        paired_grouped_mm=paired_grouped_mm,
     )
-    use_expert_parallel(recipe, **kwargs)
     logger.info(
-        "torchtitan Qwen3.5 fast EP: ep=%d, num_token_chunks=%d, paired grouped mm under EP=%s",
+        "torchtitan EP: ep=%d, transport=%s, capacity_factor=%s, num_token_chunks=%s, paired grouped mm=%s",
         expert_parallel_degree,
-        kwargs["num_token_chunks"],
-        kwargs["allow_ep_paired_grouped_mm"],
+        ep_transport or "auto",
+        ep_capacity_factor,
+        num_token_chunks,
+        paired_grouped_mm,
     )
     return bool(paired_grouped_mm)
 
@@ -280,8 +338,8 @@ def qwen3_moe_model_registry_kwargs() -> dict[str, Any]:
 
     Same order as torchtitan's Qwen3-30B-A3B TPU recipe. The default dispatcher's backward is ~5x slower on TPU.
     """
-    from torchtitan.experiments.tpu.grouped_experts import TpuGroupedExpertsConverter
-    from torchtitan.experiments.tpu.token_dispatcher import TpuTokenDispatcherConverter
+    TpuGroupedExpertsConverter = _import_tpu_grouped_experts().TpuGroupedExpertsConverter
+    TpuTokenDispatcherConverter = _import_tpu_token_dispatcher().TpuTokenDispatcherConverter
 
     return {"converters": [TpuTokenDispatcherConverter.Config(), TpuGroupedExpertsConverter.Config()]}
 
@@ -312,8 +370,9 @@ def configure_qwen3_moe(
         ValueError: if ``expert_parallel_size > 1``, or if ``seq_bucket_size * top_k`` is not a multiple of the
             256-row tile.
     """
-    from torchtitan.experiments.tpu.grouped_experts import TpuGroupedExperts
     from torchtitan.models.common.moe import MoE
+
+    TpuGroupedExperts = _import_tpu_grouped_experts().TpuGroupedExperts
 
     if expert_parallel_size > 1:
         raise ValueError(
@@ -422,17 +481,30 @@ def lce_block_sizes(kernels: frozenset[str], hidden_size: int, vocab_size: int) 
     single H block; wider models such as Qwen3.5-397B-A17B (``H=4096``) keep Tokamax's ``(1024, 512, 2048)`` default
     (matching ``qwen35_moe_397b_split_tokamax_ep_benchmark`` in google-pytorch/torchtitan#142).
     """
-    if (
-        "lce" not in kernels
-        or hidden_size != _LCE_BLOCK_SIZES["h_block_size"]
-        or vocab_size % _LCE_BLOCK_SIZES["v_block_size"] != 0
-    ):
+    if "lce" not in kernels:
+        return LceBlockSizes()
+    env_blocks = os.environ.get("VERL_TPU_LCE_BLOCKS", "").strip()
+    if env_blocks:
+        parts = [int(p.strip()) for p in env_blocks.split(",") if p.strip()]
+        if len(parts) == 3 and hidden_size % parts[1] == 0 and vocab_size % parts[2] == 0:
+            return LceBlockSizes(b_block_size=parts[0], h_block_size=parts[1], v_block_size=parts[2])
+    if hidden_size != _LCE_BLOCK_SIZES["h_block_size"] or vocab_size % _LCE_BLOCK_SIZES["v_block_size"] != 0:
         return LceBlockSizes()
     return LceBlockSizes(**_LCE_BLOCK_SIZES)
 
 
 # MaxText's MAX_SEGMENTS_PER_PACKED_ROW: the smallest Tokamax KDA document budget the engine sets.
 MIN_PACKED_DOCUMENT_BUDGET = 16
+
+
+def bucket_num_sequences(num_sequences: int) -> int:
+    """The sequence-count bucket of ``num_sequences``: the next power of two (at least 1).
+
+    One bucketing scheme for every static shape that follows the number of sequences in a micro-batch, which
+    ``use_dynamic_bsz`` varies from step to step: the Tokamax KDA document budget (:func:`packed_document_budget`) and
+    the rows of the PPO loss inputs (``tpu_padded_num_seqs``, ``align_micro_batch_shapes_across_ranks``).
+    """
+    return 1 << (max(int(num_sequences), 1) - 1).bit_length()
 
 
 def packed_document_budget(max_sequences_per_micro_batch: int) -> int:
@@ -443,8 +515,7 @@ def packed_document_budget(max_sequences_per_micro_batch: int) -> int:
     of sequences per token-budgeted micro-batch varies from step to step, and an exact budget would recompile every
     GatedDeltaNet layer whenever it changes. A larger budget only adds empty segments.
     """
-    raw = int(max_sequences_per_micro_batch) + 1
-    return max(MIN_PACKED_DOCUMENT_BUDGET, 1 << (raw - 1).bit_length())
+    return max(MIN_PACKED_DOCUMENT_BUDGET, bucket_num_sequences(int(max_sequences_per_micro_batch) + 1))
 
 
 def set_packed_document_budget(modules: Any, num_documents: int) -> int:
@@ -474,38 +545,12 @@ def set_packed_document_budget(modules: Any, num_documents: int) -> int:
     return updated
 
 
-def set_ep_capacity_factor(modules: Any, capacity_factor: float) -> int:
-    """Sets ``capacity_factor`` of every ``TpuQwen35TokenDispatcher`` in ``modules``.
-
-    torchtitan's ``TpuQwen35Model`` switches MoE layers to ``TpuQwen35TokenDispatcher(capacity_factor=1.25)`` when
-    ``expert_parallel_degree > 1``. ``RoutedExperts`` holds ``token_dispatcher`` as a ``Configurable`` object
-    attribute (not an ``nn.Module``), so inspect both each submodule and its ``token_dispatcher`` attribute. On skewed
-    RL / math batches at EP 32-64, a 1.25 per-rank cap drops real tokens while vLLM rollout is dropless, corrupting
-    ``logp_trainer - logp_vllm``. Must be called before the first compiled forward pass traces ``dispatch``.
-    """
-    model_list = modules if isinstance(modules, list | tuple | torch.nn.ModuleList) else [modules]
-    cap = float(capacity_factor)
-    seen: set[int] = set()
-    updated = 0
-    for model in model_list:
-        if not isinstance(model, torch.nn.Module):
-            continue
-        for module in model.modules():
-            for candidate in (module, getattr(module, "token_dispatcher", None)):
-                if candidate is None or id(candidate) in seen:
-                    continue
-                seen.add(id(candidate))
-                is_dispatcher = any(c.__name__ == "TpuQwen35TokenDispatcher" for c in type(candidate).__mro__)
-                if is_dispatcher and hasattr(candidate, "capacity_factor") and candidate.capacity_factor != cap:
-                    candidate.capacity_factor = cap
-                    updated += 1
-    return updated
-
-
 _DYNAMO_CACHE_TARGETS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("torchtitan.experiments.tpu.kernels.pallas_vmem", ("tpu_generation",)),
     ("torchtitan.experiments.tpu.qwen3_5.tokamax_gated_delta", ("_tpu_generation", "_import_kda")),
     ("torchtitan.experiments.tpu.kernels.ragged_gather_tc", ("_tpu_generation",)),
     ("torchtitan.experiments.tpu.kernels.causal_conv1d", ("_tpu_generation",)),
+    ("torchtitan.experiments.tpu.kernels.pallas_vmem", ("tpu_generation",)),
 )
 
 
@@ -575,232 +620,3 @@ def patch_torchtitan_tpu_dynamo_caches() -> int:
             except Exception:
                 logger.debug("Skipping Dynamo constant pin for %s.%s", mod_name, attr_name, exc_info=True)
     return patched
-
-
-_EP_CHUNK_UNIFORM_BUCKET = 2048
-_EP_CHUNK_MIN_ALIGN = 256
-_BARRIER_HOOK: Optional[Callable[[list[torch.Tensor]], list[torch.Tensor]]] = None
-_BARRIER_ROUTED_EXPERTS_SUBCLASSES: dict[type, type] = {}
-
-
-def _optimization_barrier_fake(inputs: list[torch.Tensor]) -> list[torch.Tensor]:
-    outputs: list[torch.Tensor] = []
-    for value in inputs:
-        output = torch.empty_strided(
-            value.shape,
-            value.stride(),
-            dtype=value.dtype,
-            device=value.device,
-            requires_grad=value.requires_grad,
-        )
-        if value.storage_offset():
-            output = output.as_strided(value.shape, value.stride(), value.storage_offset())
-        outputs.append(output)
-    return outputs
-
-
-def _ensure_optimization_barrier_fake() -> None:
-    op_name = "tpu::_optimization_barrier"
-    has_kernel = getattr(torch._C, "_dispatch_has_kernel_for_dispatch_key", None)
-    if callable(has_kernel) and not has_kernel(op_name, "Meta"):
-        torch.library.register_fake(op_name, _optimization_barrier_fake)
-
-
-def _tpu_optimization_barrier_tensors(tensors: list[torch.Tensor]) -> list[torch.Tensor]:
-    """Applies ``torch.tpu.ops.optimization_barrier`` on TPU tensors (cloning non-zero storage-offset slices)."""
-    if not tensors:
-        return []
-    if _BARRIER_HOOK is not None:
-        return _BARRIER_HOOK(tensors)
-    tpu_ops = getattr(getattr(torch, "tpu", None), "ops", None)
-    barrier_fn = getattr(tpu_ops, "optimization_barrier", None)
-    if callable(barrier_fn) and all(t.device.type == "tpu" for t in tensors):
-        _ensure_optimization_barrier_fake()
-        # torch_tpu's ContiguousToView re-wraps contiguous barrier outputs using each input's storage_offset(),
-        # so dim-0 chunk slices with storage_offset() > 0 must be materialized at offset 0 first.
-        normalized = [t.clone() if t.storage_offset() else t for t in tensors]
-        return list(barrier_fn(normalized))
-    return [t.clone() for t in tensors]
-
-
-class _EpChunkWindowBarrier(torch.autograd.Function):
-    """Autograd-aware ``optimization_barrier`` bounding live MoE EP chunks to ``max_inflight_chunks`` (default 2).
-
-    TorchTitan's ``TpuGraphTrainer`` lowers ``annotate({'ep_chunk_idx': k, 'ep_max_inflight_chunks': W})`` in
-    ``TpuQwen35RoutedExperts.forward`` via an FX pass (``insert_ep_chunk_barriers.py``), which does not run under
-    ``TorchTitanTPUEngine``'s per-block ``torch.compile(backend='tpu', fullgraph=True)``. Gating
-    ``(x_k, scores_k, ids_k, out_{k-W})`` here orders chunk ``k`` after chunk ``k - W`` in forward, and its exact
-    reverse-mode transpose holds ``grad_out_{k-W}`` until chunk ``k``'s backward exits ``(grad_x_k, grad_scores_k)``
-    complete.
-    """
-
-    @staticmethod
-    def forward(
-        ctx: Any,
-        x_c: torch.Tensor,
-        scores_c: torch.Tensor,
-        ids_c: torch.Tensor,
-        prev_out: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        ctx.set_materialize_grads(False)
-        gated = _tpu_optimization_barrier_tensors([x_c, scores_c, ids_c, prev_out])
-        return gated[0], gated[1], gated[2], gated[3]
-
-    @staticmethod
-    def backward(
-        ctx: Any,
-        grad_x_c: Optional[torch.Tensor],
-        grad_scores_c: Optional[torch.Tensor],
-        grad_ids_c: Optional[torch.Tensor],
-        grad_prev_out: Optional[torch.Tensor],
-    ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], None, Optional[torch.Tensor]]:
-        del ctx, grad_ids_c
-        grads: list[Optional[torch.Tensor]] = [grad_x_c, grad_scores_c, None, grad_prev_out]
-        present_idx = [idx for idx in (0, 1, 3) if grads[idx] is not None]
-        if len(present_idx) >= 2:
-            gated = _tpu_optimization_barrier_tensors([grads[idx] for idx in present_idx])  # type: ignore[misc]
-            for idx, g_out in zip(present_idx, gated, strict=True):
-                grads[idx] = g_out
-        return grads[0], grads[1], None, grads[3]
-
-
-def _resolve_ep_token_chunks(num_tokens: int, requested_chunks: int) -> int:
-    """Chunk count dividing ``num_tokens`` cleanly for dynamic-bsz buckets without falling back to unchunked EP."""
-    if requested_chunks <= 1 or num_tokens <= 0:
-        return 1
-    if num_tokens % requested_chunks == 0 and (
-        num_tokens < _EP_CHUNK_MIN_ALIGN or (num_tokens // requested_chunks) % _EP_CHUNK_MIN_ALIGN == 0
-    ):
-        return requested_chunks
-    if (
-        num_tokens >= _EP_CHUNK_UNIFORM_BUCKET
-        and num_tokens % _EP_CHUNK_UNIFORM_BUCKET == 0
-        and (num_tokens // _EP_CHUNK_UNIFORM_BUCKET) <= requested_chunks
-    ):
-        return num_tokens // _EP_CHUNK_UNIFORM_BUCKET
-    for chunks in range(min(requested_chunks, num_tokens), 1, -1):
-        if num_tokens % chunks == 0 and (
-            num_tokens < _EP_CHUNK_MIN_ALIGN or (num_tokens // chunks) % _EP_CHUNK_MIN_ALIGN == 0
-        ):
-            return chunks
-    return 1
-
-
-def _default_tokens_per_expert(ids_TK: torch.Tensor, num_experts: int) -> torch.Tensor:
-    return torch.bincount(ids_TK.reshape(-1), minlength=num_experts)[:num_experts].to(torch.int32)
-
-
-def _get_barrier_routed_experts_cls(cls: type) -> type:
-    cached = _BARRIER_ROUTED_EXPERTS_SUBCLASSES.get(cls)
-    if cached is not None:
-        return cached
-    base_cls: type = next((c for c in cls.__mro__ if c.__name__ == "TpuQwen35RoutedExperts"), cls)
-    mod = sys.modules.get(base_cls.__module__)
-    maybe_set_sparse_mesh = getattr(mod, "maybe_set_sparse_mesh", contextlib.nullcontext)
-    tokens_per_expert = getattr(mod, "_tokens_per_expert", _default_tokens_per_expert)
-    dispatcher_cls = getattr(mod, "TpuQwen35TokenDispatcher", None)
-
-    def _forward_with_chunk_barriers(
-        self: Any,
-        x_TD: torch.Tensor,
-        topk_scores_TK: torch.Tensor,
-        topk_expert_ids_TK: torch.Tensor,
-        num_local_tokens_per_expert_E: torch.Tensor,
-    ) -> torch.Tensor:
-        num_chunks = _resolve_ep_token_chunks(x_TD.shape[0], int(getattr(self, "num_token_chunks", 1)))
-        ep_mesh = getattr(self.token_dispatcher, "ep_mesh", None)
-        is_qwen35_disp = (
-            isinstance(self.token_dispatcher, dispatcher_cls)
-            if dispatcher_cls is not None
-            else any(c.__name__ == "TpuQwen35TokenDispatcher" for c in type(self.token_dispatcher).__mro__)
-        )
-        weights_on_activation = (
-            ep_mesh is not None
-            and is_qwen35_disp
-            and bool(getattr(self.token_dispatcher, "roe_weights_on_activation", False))
-            and bool(getattr(self.inner_experts, "use_pallas_grouped_mm", False))
-        )
-        if (
-            (num_chunks <= 1 and not weights_on_activation)
-            or ep_mesh is None
-            or x_TD.shape[0] == 0
-            or x_TD.shape[0] % num_chunks != 0
-        ):
-            return super(base_cls, self).forward(  # type: ignore[arg-type]
-                x_TD,
-                topk_scores_TK,
-                topk_expert_ids_TK,
-                num_local_tokens_per_expert_E,
-            )
-
-        needs_chunk_counts = True
-        resolve_comm_mode = getattr(self.token_dispatcher, "_resolve_comm_mode", None)
-        if is_qwen35_disp and callable(resolve_comm_mode):
-            needs_chunk_counts = resolve_comm_mode(ep_mesh.size()) != "ring_of_experts"
-
-        with maybe_set_sparse_mesh():
-            unsharded_weights = self.inner_experts(
-                x_TD,
-                num_local_tokens_per_expert_E,
-                unshard_only=True,
-            )
-
-        x_chunks = list(x_TD.chunk(num_chunks, dim=0))
-        score_chunks = list(topk_scores_TK.chunk(num_chunks, dim=0))
-        id_chunks = list(topk_expert_ids_TK.chunk(num_chunks, dim=0))
-        num_experts = num_local_tokens_per_expert_E.numel()
-        max_inflight = max(1, int(getattr(self, "max_inflight_chunks", 2)))
-
-        out_chunks: list[torch.Tensor] = []
-        for chunk_idx in range(num_chunks):
-            x_c = x_chunks[chunk_idx]
-            scores_c = score_chunks[chunk_idx]
-            ids_c = id_chunks[chunk_idx]
-            if chunk_idx >= max_inflight:
-                prev_idx = chunk_idx - max_inflight
-                x_c, scores_c, ids_c, out_chunks[prev_idx] = _EpChunkWindowBarrier.apply(
-                    x_c,
-                    scores_c,
-                    ids_c,
-                    out_chunks[prev_idx],
-                )
-            counts_c = tokens_per_expert(ids_c, num_experts) if needs_chunk_counts else num_local_tokens_per_expert_E
-            routed_input_c, num_tokens_per_expert_e, metadata_c = self.token_dispatcher.dispatch(
-                x_c, scores_c, ids_c, counts_c
-            )
-            row_scale_c = getattr(metadata_c, "expert_row_scale_R", None) if weights_on_activation else None
-            with maybe_set_sparse_mesh():
-                routed_output_c = self.inner_experts(
-                    routed_input_c,
-                    num_tokens_per_expert_e,
-                    row_scale_R=row_scale_c,
-                    pre_unsharded_weights=unsharded_weights,
-                )
-            if row_scale_c is not None:
-                metadata_c = dataclasses.replace(metadata_c, row_scale_applied=True)
-            out_chunks.append(self.token_dispatcher.combine(routed_output_c, metadata_c, x_c))
-        return torch.cat(out_chunks, dim=0)
-
-    subcls = type(
-        f"_Barrier{cls.__name__}",
-        (cls,),
-        {"forward": _forward_with_chunk_barriers, "_verl_ep_chunk_barrier_cls": True},
-    )
-    _BARRIER_ROUTED_EXPERTS_SUBCLASSES[cls] = subcls
-    return subcls
-
-
-def install_ep_chunk_barriers(modules: Any) -> int:
-    """Installs sliding-window ``optimization_barrier`` + dynamic-bucket chunking on ``TpuQwen35RoutedExperts``."""
-    model_list = modules if isinstance(modules, list | tuple | torch.nn.ModuleList) else [modules]
-    updated = 0
-    for model in model_list:
-        if not isinstance(model, torch.nn.Module):
-            continue
-        for module in model.modules():
-            if getattr(type(module), "_verl_ep_chunk_barrier_cls", False):
-                continue
-            if any(c.__name__ == "TpuQwen35RoutedExperts" for c in type(module).__mro__):
-                module.__class__ = _get_barrier_routed_experts_cls(type(module))
-                updated += 1
-    return updated
