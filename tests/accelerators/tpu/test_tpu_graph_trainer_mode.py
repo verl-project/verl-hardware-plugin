@@ -154,6 +154,21 @@ def test_validate_graph_trainer_engine():
             tpu_kernels=frozenset(),
         )
 
+    # fp32_logits=True is satisfied by the fused FP32 log-prob kernel; fp32_logits=False is rejected.
+    graph_trainer_mode.validate_graph_trainer_engine(
+        good,
+        _options(trainer_mode="graph_trainer", static_micro_batch_len=8192, fp32_logits=True),
+        use_simple_fsdp=True,
+        tpu_kernels=frozenset(),
+    )
+    with pytest.raises(ValueError, match="fp32_logits=False"):
+        graph_trainer_mode.validate_graph_trainer_engine(
+            good,
+            _options(trainer_mode="graph_trainer", static_micro_batch_len=8192, fp32_logits=False),
+            use_simple_fsdp=True,
+            tpu_kernels=frozenset(),
+        )
+
 
 def test_validate_graph_trainer_engine_accepts_kda():
     good = SimpleNamespace(forward_only=False, param_offload=False, data_parallel_shard_size=8)
