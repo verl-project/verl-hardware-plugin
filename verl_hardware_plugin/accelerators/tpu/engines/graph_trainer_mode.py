@@ -155,6 +155,96 @@ def check_kda_document_budget(budget: int, num_documents: int) -> None:
         )
 
 
+# Scan over layers (TorchTitan ``compile.use_scan_layers``): environment overrides of the
+# ``engine_kwargs.tpu.graph_trainer`` keys, in the style of the other ``VERL_TPU_*`` knobs. The environment wins.
+SCAN_ENV_VARS = {
+    "VERL_TPU_SCAN_LAYERS": "use_scan_layers",  # 1 / 0
+    "VERL_TPU_SCAN_PERIOD": "scan_period",  # int; default 4 for Qwen3.5 (3 GatedDeltaNet + 1 attention)
+    "VERL_TPU_SCAN_MEMORY_POLICY": "memory_policy",  # full | full_and_scan_offload (scan only)
+}
+# ``engine_kwargs.tpu.graph_trainer.tpu_config.<key>`` / env: fields of TorchTitan's trainer ``TPUConfig``.
+SCAN_TPU_CONFIG_ENV_VARS = {
+    "VERL_TPU_SCAN_ALLOW_EP_CP": "scan_allow_ep_cp",  # opt in to scan + EP + CP (TorchTitan 5ecfe6485)
+    "VERL_TPU_EP_ROE_FUSED_W13_GATHER": "ep_roe_fused_w13_gather",  # also set on the model by tpu_model_kernels
+}
+# Default scan period per TorchTitan model name.
+_DEFAULT_SCAN_PERIOD = {"qwen3_5": 4}
+# Memory policies a scan body can run: it is fully recomputed in backward (no save regions).
+_SCAN_MEMORY_POLICIES = ("full", "full_and_scan_offload")
+
+
+def _env_bool(value: str) -> bool:
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def apply_scan_env_overrides(user_cfg: dict[str, Any], tpu_cfg: dict[str, Any]) -> None:
+    """Applies the ``VERL_TPU_SCAN_*`` environment overrides to the graph-trainer and ``tpu_config`` dicts in place."""
+    for env, key in SCAN_ENV_VARS.items():
+        value = os.environ.get(env, "")
+        if not value:
+            continue
+        if key == "use_scan_layers":
+            user_cfg[key] = _env_bool(value)
+        elif key == "scan_period":
+            user_cfg[key] = int(value)
+        else:
+            user_cfg[key] = value
+    for env, key in SCAN_TPU_CONFIG_ENV_VARS.items():
+        value = os.environ.get(env, "")
+        if value:
+            tpu_cfg[key] = _env_bool(value)
+
+
+def sanitize_scan_compile_config(user_cfg: dict[str, Any], *, model_name: str | None) -> list[str]:
+    """Makes ``engine_kwargs.tpu.graph_trainer`` settings consistent with ``use_scan_layers=True``; returns changes.
+
+    A recipe tuned for the GraphSplitter (``tpu_selective`` + save regions, ``graph_split``, remat barriers, name-keyed
+    FSDP rewrites) is refused by TorchTitan under scan or silently does nothing, so scan replaces those settings:
+
+    * ``memory_policy``: ``full`` unless ``full`` / ``full_and_scan_offload`` is given (the scan body is fully
+      recomputed in backward; ``tpu_selective*`` is refused).
+    * ``save_regions=()`` and ``save_last_n_layers={}`` (they only apply to ``tpu_selective``).
+    * ``graph_split`` off: one scanned program replaces the per-layer executables.
+    * ``enable_remat_barriers=False``, ``fsdp_barrier_policy="none"`` (not partition-aware, need per-layer FX nodes).
+    * ``fsdp_allreduce_slice_parameter_patterns=()``: patterns match per-layer parameter FQNs, which scan stacks into
+      ``layer_stacks.*``.
+    * ``scan_period``: the model default (4 for Qwen3.5) when not set.
+    """
+    changes: list[str] = []
+
+    def _set(key: str, value: Any) -> None:
+        if key in user_cfg and user_cfg[key] == value:
+            return
+        if key in user_cfg:
+            changes.append(f"{key}: {user_cfg[key]!r} -> {value!r}")
+        user_cfg[key] = value
+
+    if "scan_period" not in user_cfg:
+        period = _DEFAULT_SCAN_PERIOD.get(model_name or "", 1)
+        user_cfg["scan_period"] = period
+        changes.append(f"scan_period: default -> {period}")
+    policy = user_cfg.get("memory_policy")
+    if policy not in _SCAN_MEMORY_POLICIES:
+        _set("memory_policy", "full")
+    if user_cfg.get("save_regions"):
+        _set("save_regions", ())
+    if user_cfg.get("save_last_n_layers"):
+        _set("save_last_n_layers", {})
+    gs = user_cfg.get("graph_split")
+    if gs is not None and (gs.get("enabled", False) if isinstance(gs, dict) else getattr(gs, "enabled", False)):
+        changes.append("graph_split.enabled: True -> False")
+        user_cfg.pop("graph_split")
+    if user_cfg.get("enable_remat_barriers"):
+        _set("enable_remat_barriers", False)
+    if user_cfg.get("fsdp_barrier_policy", "none") != "none":
+        _set("fsdp_barrier_policy", "none")
+    if user_cfg.get("fsdp_allreduce_slice_parameter_patterns"):
+        _set("fsdp_allreduce_slice_parameter_patterns", ())
+    # Barriers default to on for tpu_selective; scan never uses them.
+    user_cfg.setdefault("enable_remat_barriers", False)
+    return changes
+
+
 def resolve_memory_policy(options: TPUEngineOptions, activation_checkpoint: str) -> str:
     """TorchTitan graph-trainer memory policy: ``options.graph_trainer``, else analogue of ``activation_checkpoint``."""
     if options.graph_trainer and "memory_policy" in options.graph_trainer:
@@ -195,6 +285,26 @@ def build_graph_trainer_config(
 
     raw_user_cfg = dict(options.graph_trainer or {})
     user_cfg = dict(raw_user_cfg)
+    # engine_kwargs.tpu.graph_trainer.tpu_config: extra fields of TorchTitan's trainer TPUConfig (e.g.
+    # scan_allow_ep_cp), plus the VERL_TPU_SCAN_* environment overrides.
+    tpu_cfg_overrides = dict(user_cfg.pop("tpu_config", None) or {})
+    apply_scan_env_overrides(user_cfg, tpu_cfg_overrides)
+    if user_cfg.get("use_scan_layers"):
+        model_spec = trainer_config_kwargs.get("model_spec")
+        changes = sanitize_scan_compile_config(user_cfg, model_name=getattr(model_spec, "name", None))
+        logger.warning(
+            "TPU trainer_mode=graph_trainer: scan over layers (use_scan_layers, scan_period=%s, memory_policy=%s); "
+            "scan adjusted: %s",
+            user_cfg.get("scan_period"),
+            user_cfg.get("memory_policy"),
+            "; ".join(changes) or "nothing",
+        )
+    else:
+        if "scan_period" in user_cfg and not user_cfg.get("use_scan_layers"):
+            # VERL_TPU_SCAN_LAYERS=0 on a scan recipe: TorchTitan refuses a scan_period without scan.
+            user_cfg.pop("scan_period")
+        if user_cfg.get("memory_policy") == "full_and_scan_offload":
+            raise ValueError("graph_trainer.memory_policy=full_and_scan_offload needs use_scan_layers=True")
 
     # Normalize save_regions if passed as string or list
     if "save_regions" in user_cfg:
@@ -256,7 +366,13 @@ def build_graph_trainer_config(
 
     # bld_block_layout=False keeps packed [T, D] inputs for the plugin's Splash / varlen attention modules, as in
     # eager_blocks mode.
-    tpu_config = TPUConfig(use_simple_fsdp=True, bld_block_layout=False)
+    tpu_config_fields = {f.name for f in dataclasses.fields(TPUConfig)}
+    unknown = sorted(set(tpu_cfg_overrides) - tpu_config_fields)
+    if unknown:
+        raise ValueError(
+            f"engine_kwargs.tpu.graph_trainer.tpu_config: {unknown} are not fields of this TorchTitan's TPUConfig"
+        )
+    tpu_config = TPUConfig(use_simple_fsdp=True, bld_block_layout=False, **tpu_cfg_overrides)
     compile_config = TpuGraphTrainerCompileConfig(**compile_kwargs)
 
     kwargs = dict(trainer_config_kwargs)
