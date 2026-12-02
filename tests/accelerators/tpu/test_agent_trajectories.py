@@ -100,3 +100,20 @@ def test_cli_reads_a_job_log(tmp_path, capsys):
     assert "2 trajectories, 4 turns" in out and "turns 2+" in out
     assert len(trace.read_text().splitlines()) == 2 and waterfall.read_text().startswith('{"type":"benchmark_meta"')
     assert agent_trajectories.main([str(log), "--steps", "9-10"]) == 1  # nothing in that range
+
+
+def test_turns_are_grouped_by_session_id_when_rids_differ_per_turn():
+    """verl gives every turn a fresh vLLM request id; ``sid`` (the uni-agent session id) ties the turns together."""
+    events = []
+    for i, r in enumerate(REQUESTS_ONLY):
+        r = json.loads(json.dumps(r))
+        r["args"]["sid"] = r["args"]["rid"]
+        r["args"]["rid"] = f"uuid-{i}"
+        events.append(r)
+    events.append(_req(30.0, 1.0, rid="uuid-legacy"))  # span without sid (older plugin): its own trajectory
+    trajs = agent_trajectories.build_trajectories(events)
+    assert [tr["rid"] for tr in trajs] == [RID, "session-sample-3-rollout-8-ffff", "uuid-legacy"]
+    tr = trajs[0]
+    assert (tr["group"], tr["stream"], tr["num_turns"]) == (3, 7, 3)
+    assert [t["rids"] for t in tr["turns"]] == [["uuid-0"], ["uuid-1", "uuid-2"], ["uuid-3"]]
+    assert tr["turns"][1]["resumes"] == 1

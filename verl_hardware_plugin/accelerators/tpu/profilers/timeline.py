@@ -25,9 +25,10 @@ Groups, lanes and span names:
 * ``rollout_replica_<i>`` / ``requests``: one ``request`` per ``generate`` call, with the time parked at the closed
   submission gate (``admit``), the time to the first token (``first``), the prompt / generated tokens (``in`` /
   ``out``), the prompt tokens served from the prefix cache (``cached``), the finish reason (``stop``), the weight
-  version that generated it (``wv``) and the caller's request id (``rid``). Agent loops reuse one ``rid`` for every
-  turn of a trajectory (uni-agent passes its gateway session id), so ``profilers.agent_trajectories`` can rebuild
-  each trajectory's turns, and the tool / environment time between them, from these spans.
+  version that generated it (``wv``), the vLLM request id (``rid``) and the caller's session id (``sid``). verl
+  gives vLLM a fresh ``rid`` per turn but passes the caller's id as ``session_id``; agent loops reuse that id for
+  every turn of a trajectory (uni-agent passes its gateway session id), so ``profilers.agent_trajectories`` can
+  rebuild each trajectory's turns, and the tool / environment time between them, from these spans.
 * ``agent`` / ``<rid>`` (optional, printed by the agent framework, e.g. uni-agent with ``DEBUG_INFERENCE_LOGS=1``):
   ``trajectory``, its phases (``sandbox``, ``setup``, ``agent``, ``reward``), ``turn``, ``model`` and ``tool`` spans.
 * ``rollout_replica_<i>`` / ``server``: ``drain`` (submission gate closed for a weight sync, engine still running the

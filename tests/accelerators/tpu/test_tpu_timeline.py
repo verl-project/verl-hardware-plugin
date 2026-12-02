@@ -343,6 +343,33 @@ def test_server_timeline_records_request_id_and_cached_prompt_tokens(timeline_on
     assert (request["args"]["in"], request["args"]["cached"]) == (4, 3)
 
 
+def test_server_timeline_records_the_caller_session_id(timeline_on, capsys):
+    """verl passes a fresh uuid as ``request_id`` but the caller's (uni-agent session) id as ``session_id``."""
+
+    class _SessionBase(_FakeHttpServer):
+        async def generate(self, prompt_ids, sampling_params, request_id, priority=0, session_id=None):
+            return await super().generate(prompt_ids, sampling_params, request_id, priority)
+
+    class _SessionServer(vLLMServerTimelineMixin, _SessionBase):
+        pass
+
+    server = _SessionServer()
+
+    async def scenario():
+        await server.launch_server()
+        await server.generate([5, 6], {}, "uuid-turn-1", session_id="session-sample-2-rollout-5-abc")
+        await server.generate([5, 6, 7], {}, request_id="uuid-turn-2", session_id="session-sample-2-rollout-5-abc")
+        await server.generate([5], {}, "uuid-no-session")
+
+    asyncio.run(scenario())
+    requests = [e["args"] for e in _events(capsys.readouterr().out) if e["name"] == "request"]
+    assert [(a["rid"], a.get("sid")) for a in requests] == [
+        ("uuid-turn-1", "session-sample-2-rollout-5-abc"),
+        ("uuid-turn-2", "session-sample-2-rollout-5-abc"),
+        ("uuid-no-session", None),
+    ]
+
+
 # ----------------------------------------------------------------------------------------------------------------------
 # Report builder
 # ----------------------------------------------------------------------------------------------------------------------

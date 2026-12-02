@@ -4,9 +4,11 @@
 """Rebuild every agent trajectory of a ``VERL_TPU_TIMELINE=1`` run: per-turn, per-tool-call and per-trajectory times.
 
 The vLLM rollout server prints one ``request`` span per ``generate`` call (see ``profilers/timeline.py``), tagged with
-the caller's request id (``rid``). uni-agent reuses its gateway session id as the request id of every turn of a
-trajectory (``session-sample-<i>-rollout-<j>-<uuid>``), so grouping the request spans by ``rid`` gives each
-trajectory's turns: queueing at the submission gate, time to first token, decode time, prompt / cached / generated
+the vLLM request id (``rid``) and the caller's session id (``sid``). uni-agent uses its gateway session id
+(``session-sample-<i>-rollout-<j>-<uuid>``) as the caller id of every turn of a trajectory, so grouping the request
+spans by ``sid`` gives each trajectory's turns. (verl's ``LLMServerClient`` passes a fresh uuid per turn as the vLLM
+request id, so ``rid`` alone only groups turns under ``rollout.full_determinism`` or in logs rewritten by
+``remap_rids.py``; spans without ``sid``, from plugins before this change, fall back to ``rid``.) Per turn: queueing at the submission gate, time to first token, decode time, prompt / cached / generated
 tokens and the replica that served it. The gap between two turns is the time the agent spent outside the model
 (tool calls, environment, gateway). When the agent framework also prints ``agent`` spans (uni-agent with
 ``DEBUG_INFERENCE_LOGS=1``), those gaps are split into the individual tool calls, and each trajectory gets its sandbox
@@ -61,7 +63,9 @@ def _group_stream(rid: str) -> tuple[Optional[int], Optional[int]]:
 
 
 def build_trajectories(events: Iterable[dict]) -> list[dict]:
-    """Group request spans (and optional ``agent`` spans) by ``rid`` into trajectories with per-turn records.
+    """Group request spans (and optional ``agent`` spans) by trajectory id into trajectories with per-turn records.
+
+    The trajectory id of a request span is its ``sid`` (caller session id) when present, else its ``rid``.
 
     Returns:
         One dict per trajectory, sorted by start time, with a ``turns`` list. Times are epoch seconds.
@@ -69,8 +73,9 @@ def build_trajectories(events: Iterable[dict]) -> list[dict]:
     requests: dict[str, list[dict]] = defaultdict(list)
     agent: dict[str, list[dict]] = defaultdict(list)
     for e in events:
-        if e.get("name") == "request" and (e.get("args") or {}).get("rid") is not None:
-            requests[str(e["args"]["rid"])].append(e)
+        a = e.get("args") or {}
+        if e.get("name") == "request" and (a.get("sid") or a.get("rid")) is not None:
+            requests[str(a.get("sid") or a["rid"])].append(e)
         elif e.get("group") == AGENT_GROUP and e.get("lane"):
             agent[str(e["lane"])].append(e)
 
@@ -92,6 +97,7 @@ def build_trajectories(events: Iterable[dict]) -> list[dict]:
                 t["out"] += out
                 t["stop"] = a.get("stop") or "none"
                 t["wv_end"] = a.get("wv")
+                t["rids"].append(a.get("rid"))
                 continue
             first = float(a.get("first") or 0.0)
             turns.append(
@@ -110,6 +116,7 @@ def build_trajectories(events: Iterable[dict]) -> list[dict]:
                     "wv_end": a.get("wv"),
                     "resumes": 0,
                     "paused_s": 0.0,
+                    "rids": [a.get("rid")],
                 }
             )
 
