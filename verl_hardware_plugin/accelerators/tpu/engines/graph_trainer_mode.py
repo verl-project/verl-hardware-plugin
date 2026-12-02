@@ -14,8 +14,9 @@ optimizer, LR scheduler, chunked optimizer step, grad clipping and the tpu-sync 
 * Actor training only. ``old_log_probs`` must come from the rollout (``rollout_correction.bypass_mode=True``) and the
   KL loss must be off, so no forward-only pass runs: ``forward_only`` / ``infer_batch`` raises (TODO-3), and so does a
   reference (``forward_only``) engine configured with this mode.
-* Policy loss: verl's vanilla dual-clip PPO (``loss_mode=vanilla``, or ``bypass_mode`` with ``loss_type=ppo_clip``
-  and no rejection sampling), ``token-mean`` aggregation, no entropy term. Its tensor math is traced into the graph;
+* Policy loss: verl's vanilla dual-clip PPO (``loss_mode=vanilla``, or ``bypass_mode`` with ``loss_type=ppo_clip``),
+  ``bypass_mode`` REINFORCE (with optional ``rollout_is`` / ``rollout_rs``), ``token-mean`` aggregation, and no entropy
+  term. The PPO branch traces verl's own ``core_algos.compute_policy_loss_vanilla`` (with ``metrics_as_tensors=True``);
   verl's own ``ppo_loss`` then runs eagerly under ``no_grad`` on the per-token log-probs the graph returns, so the
   logged loss and metrics (``pg_clipfrac``, ``ppo_kl``, rollout-correction metrics, ...) are verl's.
 * Several micro-batches per mini-batch: ``TpuGraphTrainer`` adds each micro-batch's gradients to ``param.grad``.
@@ -32,6 +33,7 @@ factors are folded, so the summed gradient is the global token mean exactly as i
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import logging
 import math
 import os
@@ -402,8 +404,12 @@ def _parse_is_bounds(rollout_is_threshold: str | float | None) -> tuple[float | 
 
 
 @dataclasses.dataclass(frozen=True)
-class GraphPolicyLossSpec:
-    """The constants of the traced policy loss; they are baked into the graph, so they must not change per step."""
+class GraphPolicyLossConfig:
+    """Minimal implementation of verl's ``ActorConfig`` for the traced ``compute_policy_loss_vanilla`` step.
+
+    The scalar constants are baked into the traced graph, so they must not change per step; ``global_batch_info`` is
+    populated per call with ``dp_size=1`` and the traced ``global_valid_tokens`` tensor so it stays a graph input.
+    """
 
     clip_ratio_low: float
     clip_ratio_high: float
@@ -414,6 +420,14 @@ class GraphPolicyLossSpec:
     rollout_is_lower: float | None = None
     rollout_is_upper: float = 2.0
     rollout_rs_specs: tuple[tuple[str, float | None, float], ...] = ()
+    global_batch_info: dict[str, Any] = dataclasses.field(default_factory=dict, compare=False, repr=False)
+
+    @property
+    def clip_ratio(self) -> float:
+        return self.clip_ratio_high
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return getattr(self, key, default)
 
     @property
     def needs_seq_ids(self) -> bool:
@@ -427,7 +441,7 @@ class GraphPolicyLossSpec:
         temperature: float,
         calculate_entropy: bool,
         has_rollout_is_weights: bool,
-    ) -> GraphPolicyLossSpec:
+    ) -> GraphPolicyLossConfig:
         """Reads verl's actor config from ``partial(ppo_loss, config=actor_config)``."""
         config = getattr(loss_function, "keywords", {}).get("config") if loss_function is not None else None
         func = getattr(loss_function, "func", loss_function)
@@ -556,7 +570,7 @@ def _apply_traced_rollout_rs(
 
 
 class GraphPolicyLoss:
-    """Trace-safe verl PPO / bypass REINFORCE policy loss, the ``loss_fn`` of ``TpuGraphTrainer`` (pure tensor ops).
+    """verl PPO / bypass REINFORCE policy loss as the ``loss_fn`` of ``TpuGraphTrainer`` (traced into the step).
 
     ``pred`` is the model output with the fused LM-head override, ``(hidden_states, lm_head_weight_t)``: log-probs
     come from the Tokamax kernel, with no ``[tokens, vocab]`` logits (graph mode always uses the fused path). ``labels``
@@ -564,14 +578,16 @@ class GraphPolicyLoss:
     (``pack_rl_loss_targets`` / ``pack_rl_seq_ids``). Returns ``(loss, {LOG_PROBS_METRIC: log_probs.detach()})``;
     TorchTitan returns the metrics from the traced step as ``trainer.last_loss_metrics``.
 
-    Same math as ``verl.trainer.ppo.core_algos`` (vanilla dual-clip PPO or ``bypass_mode`` ``reinforce`` with
-    ``rollout_is`` and ``rollout_rs``) with ``token-mean`` ``agg_loss``, without the ``dp_size`` factor.
+    The dual-clip PPO branch traces verl's own ``core_algos.compute_policy_loss_vanilla`` with
+    ``metrics_as_tensors=True`` (no ``.item()`` host sync), ``token-mean`` aggregation, and ``dp_size=1`` (see the
+    module docstring). The ``bypass_mode`` ``reinforce`` branch (with optional ``rollout_is`` / ``rollout_rs``) keeps
+    its static-shape pure-tensor implementation.
     """
 
     def __init__(
-        self, spec: GraphPolicyLossSpec, tpu_kernels: frozenset[str] = frozenset(), cp_group: Any = None
+        self, config: GraphPolicyLossConfig, tpu_kernels: frozenset[str] = frozenset(), cp_group: Any = None
     ) -> None:
-        self.spec = spec
+        self.config = config
         self.tpu_kernels = tpu_kernels
         self.cp_group = cp_group
 
@@ -589,7 +605,7 @@ class GraphPolicyLoss:
             hidden_states,
             target_ids,
             lm_head_weight_t,
-            temperature=self.spec.temperature,
+            temperature=self.config.temperature,
             **tpu_model_kernels.lce_block_sizes(
                 self.tpu_kernels,
                 hidden_size=int(lm_head_weight_t.shape[0]),
@@ -606,25 +622,25 @@ class GraphPolicyLoss:
             target_ids, old_log_probs, advantages, loss_mask = labels
             seq_ids = None
         log_prob = self.log_probs(pred, target_ids)
-        spec = self.spec
+        config = self.config
         detached_log_ratio = torch.clamp(log_prob.detach() - old_log_probs, min=-20.0, max=20.0)
         effective_mask = loss_mask
-        if spec.rollout_rs_specs:
+        if config.rollout_rs_specs:
             assert seq_ids is not None
             effective_mask = _apply_traced_rollout_rs(
-                detached_log_ratio, loss_mask, seq_ids, spec.rollout_rs_specs, cp_group=self.cp_group
+                detached_log_ratio, loss_mask, seq_ids, config.rollout_rs_specs, cp_group=self.cp_group
             )
 
-        if spec.loss_type == "reinforce":
-            if spec.rollout_is == "token":
+        if config.loss_type == "reinforce":
+            if config.rollout_is == "token":
                 raw_w = torch.exp(detached_log_ratio) * loss_mask
-                if spec.rollout_is_lower is not None:
-                    kept = (raw_w >= spec.rollout_is_lower) & (raw_w <= spec.rollout_is_upper)
+                if config.rollout_is_lower is not None:
+                    kept = (raw_w >= config.rollout_is_lower) & (raw_w <= config.rollout_is_upper)
                     w = torch.where(kept, raw_w, torch.zeros_like(raw_w))
                 else:
-                    w = torch.clamp(raw_w, max=spec.rollout_is_upper)
+                    w = torch.clamp(raw_w, max=config.rollout_is_upper)
                 pg_losses = -advantages * log_prob * w
-            elif spec.rollout_is == "sequence":
+            elif config.rollout_is == "sequence":
                 assert seq_ids is not None
                 seq_grid = torch.arange(MAX_PACKED_SEQS, device=seq_ids.device, dtype=seq_ids.dtype).unsqueeze(1)
                 one_hot = ((seq_ids.unsqueeze(0) == seq_grid) & loss_mask.bool().unsqueeze(0)).to(
@@ -639,26 +655,43 @@ class GraphPolicyLoss:
                     20.0,
                 )
                 raw_w = (one_hot * torch.exp(seq_lr).unsqueeze(1)).sum(dim=0) * loss_mask
-                if spec.rollout_is_lower is not None:
-                    kept = (raw_w >= spec.rollout_is_lower) & (raw_w <= spec.rollout_is_upper)
+                if config.rollout_is_lower is not None:
+                    kept = (raw_w >= config.rollout_is_lower) & (raw_w <= config.rollout_is_upper)
                     w = torch.where(kept, raw_w, torch.zeros_like(raw_w))
                 else:
-                    w = torch.clamp(raw_w, max=spec.rollout_is_upper)
+                    w = torch.clamp(raw_w, max=config.rollout_is_upper)
                 pg_losses = -advantages * log_prob * w
             else:
                 pg_losses = -advantages * log_prob
+            # verl_F.masked_sum: zero outside the mask first, so bucket-padding tokens cannot leak NaN / inf.
+            masked = torch.where(effective_mask.bool(), pg_losses, torch.zeros_like(pg_losses)) * effective_mask
+            loss = masked.sum() / torch.clamp(global_valid_tokens.to(masked.dtype), min=1.0)
         else:
-            negative_approx_kl = torch.clamp(log_prob - old_log_probs, min=-20.0, max=20.0)
-            ratio = torch.exp(negative_approx_kl)
-            pg_losses1 = -advantages * ratio
-            pg_losses2 = -advantages * torch.clamp(ratio, 1.0 - spec.clip_ratio_low, 1.0 + spec.clip_ratio_high)
-            clip_pg_losses1 = torch.maximum(pg_losses1, pg_losses2)
-            pg_losses3 = -advantages * spec.clip_ratio_c
-            clip_pg_losses2 = torch.minimum(pg_losses3, clip_pg_losses1)
-            pg_losses = torch.where(advantages < 0, clip_pg_losses2, clip_pg_losses1)
-        # verl_F.masked_sum: zero outside the mask first, so bucket-padding tokens cannot leak NaN / inf.
-        masked = torch.where(effective_mask.bool(), pg_losses, torch.zeros_like(pg_losses)) * effective_mask
-        loss = masked.sum() / torch.clamp(global_valid_tokens.to(masked.dtype), min=1.0)
+            from verl.trainer.ppo.core_algos import compute_policy_loss_vanilla
+
+            # dp_size=1 skips agg_loss's * dp_size scaling because SimpleFSDP sums DP gradients rather than averaging
+            # them; clamping the token count to >= 1 avoids 0 / 0 when a mini-batch has no response tokens.
+            loss_config = dataclasses.replace(
+                config,
+                global_batch_info={
+                    "dp_size": 1,
+                    "batch_num_tokens": torch.clamp(global_valid_tokens.to(log_prob.dtype), min=1.0),
+                },
+            )
+            loss_kwargs = (
+                {"metrics_as_tensors": True}
+                if "metrics_as_tensors" in inspect.signature(compute_policy_loss_vanilla).parameters
+                else {}
+            )
+            loss, _ = compute_policy_loss_vanilla(
+                old_log_probs,
+                log_prob,
+                advantages,
+                effective_mask,
+                loss_agg_mode="token-mean",
+                config=loss_config,
+                **loss_kwargs,
+            )
         return loss, {LOG_PROBS_METRIC: log_prob.detach()}
 
 

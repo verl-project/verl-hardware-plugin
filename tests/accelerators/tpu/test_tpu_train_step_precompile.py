@@ -123,7 +123,7 @@ def test_precompile_traces_and_discards_its_effects():
     result = precompile_engine_train_step(engine, _loss_fn(), non_tensor=_non_tensor())
     assert result["status"] == "ok", result
     assert engine.trainer.calls and engine.trainer.calls[0][0] == (48,)
-    assert engine._graph_trainer_traced_len == 48 and engine._graph_policy_loss_spec is not None
+    assert engine._graph_trainer_traced_len == 48 and engine._graph_policy_loss_config is not None
     assert getattr(engine, train_step_precompile.PROVISIONAL_ATTR) is True
     assert all(p.grad is None for p in model.parameters())
     assert len(zero_calls) == 2
@@ -148,14 +148,14 @@ def test_precompile_traces_and_discards_its_effects():
 def test_real_step_with_other_loss_constants_retraces_instead_of_failing():
     engine, _, _ = _precompile_engine()
     assert precompile_engine_train_step(engine, _loss_fn(), non_tensor=_non_tensor())["status"] == "ok"
-    first_spec = engine._graph_policy_loss_spec
+    first_config = engine._graph_policy_loss_config
     mb = gt._engine_micro_batch([3, 5, 2], [4, 6, 5], 1)
     tu.assign_non_tensor(mb, temperature=0.7)
     tokens = float(mb["response_mask"].sum())
     tu.assign_non_tensor(mb, batch_num_tokens=tokens)
     with gt._patch_fused_logprobs():
         engine._graph_trainer_forward_backward(mb.copy(), [mb], None, _loss_fn(), tokens)
-    assert engine._graph_policy_loss_spec.temperature == 0.7 != first_spec.temperature
+    assert engine._graph_policy_loss_config.temperature == 0.7 != first_config.temperature
     # Not provisional any more: a later change is the usual hard error.
     tu.assign_non_tensor(mb, temperature=0.5)
     with pytest.raises(RuntimeError, match="traced the policy loss"), gt._patch_fused_logprobs():
@@ -181,7 +181,7 @@ def test_failed_precompile_restores_the_untraced_state():
     engine.trainer.forward_backward_step = mock.Mock(side_effect=RuntimeError("compile OOM"))
     result = precompile_engine_train_step(engine, _loss_fn(), non_tensor=_non_tensor())
     assert result["status"] == "failed" and "compile OOM" in result["error"]
-    assert engine._graph_policy_loss_spec is None and engine._graph_trainer_traced_len is None
+    assert engine._graph_policy_loss_config is None and engine._graph_trainer_traced_len is None
     assert engine.trainer.loss_fn is None
     assert not getattr(engine, train_step_precompile.PROVISIONAL_ATTR, False)
     assert all(p.grad is None for p in model.parameters())
