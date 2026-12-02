@@ -76,6 +76,7 @@ from verl.workers.engine.utils import (
 )
 from verl.workers.utils.padding import no_padding_2_padding
 from verl_hardware_plugin.accelerators.tpu.engines import (
+    compile_warmup,
     gdn_slot_schedule,
     graph_trainer_mode,
     tpu_model_kernels,
@@ -1771,6 +1772,12 @@ class TorchTitanTPUEngine(BaseEngine):
                 for p in part.parameters():
                     p.requires_grad_(False)
 
+        if self._tpu_options.compile_warmup:
+            self._drop_checkpoint_state_dict_cache()
+            if getattr(self.engine_config, "use_torch_compile", False) and self.parallel_dims.tp_enabled:
+                install_sync_dtensor_redistribute_for_tpu()
+            self._compile_warmup_result = self._compile_warmup()
+
         self.to(
             device="cpu",
             model=self._is_offload_param,
@@ -1778,11 +1785,16 @@ class TorchTitanTPUEngine(BaseEngine):
             grad=self._is_offload_param,
         )
 
-        self._drop_checkpoint_state_dict_cache()
-        if getattr(self.engine_config, "use_torch_compile", False) and self.parallel_dims.tp_enabled:
-            install_sync_dtensor_redistribute_for_tpu()
+        if not self._tpu_options.compile_warmup:
+            self._drop_checkpoint_state_dict_cache()
+            if getattr(self.engine_config, "use_torch_compile", False) and self.parallel_dims.tp_enabled:
+                install_sync_dtensor_redistribute_for_tpu()
 
         log_gpu_memory_usage("After offload model/optimizer/grad during init", logger=logger)
+
+    def _compile_warmup(self) -> dict[str, Any]:
+        """Precompile configured static micro-batch buckets during startup (``engine_kwargs.tpu.compile_warmup``)."""
+        return compile_warmup.compile_warmup_engine(self)
 
     def train_mode(self, **kwargs):
         """Return a context manager for training mode."""
@@ -2093,6 +2105,9 @@ class TorchTitanTPUEngine(BaseEngine):
                 output_lst.append(output)
 
         _backfill_empty_micro_batch_metrics(self, output_lst)
+        if getattr(self, "_compile_warmup_checks_remaining", 0) > 0:
+            padded_lens = [tu.get_non_tensor_data(mb, "tpu_padded_seq_len", None) for mb in micro_batches]
+            compile_warmup.check_post_warmup_compiles(self, forward_only=forward_only, padded_lens=padded_lens)
         return postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
 
     def _graph_trainer_forward_backward(

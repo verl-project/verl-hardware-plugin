@@ -512,3 +512,18 @@ def test_static_micro_batch_lens_parsing_validation_and_gdn_alignment():
         with pytest.raises(ValueError, match="divisible by gdn_auto_row_slot_len") as exc_info:
             get_tpu_engine_options(_cfg(bad_gdn_cfg))
         assert bad_tier_str in str(exc_info.value)
+
+
+def test_compile_warmup_option_parsing_and_graph_trainer_guard():
+    assert get_tpu_engine_options(_cfg()).compile_warmup is False
+    assert get_tpu_engine_options(_cfg({"compile_warmup": "true"})).compile_warmup is True
+    assert get_tpu_engine_options(_cfg({"compile_warmup": False})).compile_warmup is False
+    assert get_tpu_engine_options(_cfg({"compile_warmup": None})).compile_warmup is False
+
+    with pytest.raises(ValueError, match="compile_warmup must be a bool"):
+        TPUEngineOptions(compile_warmup="yes")  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="compile_warmup is not supported with trainer_mode=graph_trainer"):
+        get_tpu_engine_options(
+            _cfg({"trainer_mode": "graph_trainer", "static_micro_batch_len": 8192, "compile_warmup": True})
+        )

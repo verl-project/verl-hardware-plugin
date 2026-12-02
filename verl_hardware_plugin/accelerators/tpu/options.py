@@ -296,6 +296,18 @@ class TPUEngineOptions:
             cliff on multi-micro-batch spill steps while bounding XLA compilations to one shape per tier (default:
             unset, off). Mutually exclusive with ``static_micro_batch_len``. When ``gdn_auto_row_slot_len`` is set,
             every tier must be ``>= gdn_auto_row_slot_len`` and divisible by ``gdn_auto_row_slot_len``.
+        compile_warmup: Opt-in startup XLA compile warmup during ``TorchTitanTPUEngine.initialize()`` (default:
+            ``False``). When ``True``, runs minimal synthetic packed passes for every configured bucket in
+            ``static_micro_batch_lens`` (or ``static_micro_batch_len`` / ``static_log_prob_micro_batch_len``):
+            forward + backward and forward-only log-prob passes for actor engines (using
+            ``static_log_prob_micro_batch_len`` for forward-only when set, otherwise every configured bucket), and
+            forward-only passes for reference engines. With ``gdn_auto_row_slot_len``, warms every reachable GDN
+            layout (``row_slot``, ``single_doc``, ``segmented``) per bucket. Clears gradients and restores module
+            buffers, KDA document budgets, ``.training`` flags, and CPU/TPU RNG states without stepping the
+            optimizer. Eliminates step-1 and mid-run bucket-transition ``fwd_bwd`` / ``fwd_only`` XLA compile stalls
+            (one-time Step 1 AdamW optimizer compilation, ``calculate_entropy=True`` entropy graphs, and custom PPO
+            loss row-bucketing graphs are not warmed; post-warmup Dynamo compiles emit a warning on early steps).
+            Rejected under ``trainer_mode=graph_trainer`` (use ``precompile_train_step=True`` there).
         static_max_response_len: Pad every micro-batch's response-length bucket to at least this many tokens (e.g.
             ``max_response_length``), so response-shaped tensors also keep one shape (default: unset, off).
         loss_row_bucketing: Pad the PPO loss inputs of every micro-batch with fully masked rows up to a common row
@@ -392,6 +404,7 @@ class TPUEngineOptions:
     ac_save_splash_and_routing: Optional[bool] = None
     static_micro_batch_len: Optional[int] = None
     static_micro_batch_lens: Optional[tuple[int, ...]] = None
+    compile_warmup: bool = False
     static_max_response_len: Optional[int] = None
     loss_row_bucketing: Optional[bool] = None
     static_micro_batch_num_seqs: Optional[int] = None
@@ -427,6 +440,10 @@ class TPUEngineOptions:
                 f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.static_micro_batch_num_seqs must be >= 1, "
                 f"got {self.static_micro_batch_num_seqs!r}"
             )
+        if not isinstance(self.compile_warmup, bool):
+            raise ValueError(
+                f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.compile_warmup must be a bool, got {self.compile_warmup!r}"
+            )
 
 
 _ENGINE_KINDS: dict[str, Any] = {
@@ -458,6 +475,7 @@ _ENGINE_KINDS: dict[str, Any] = {
     "ac_save_splash_and_routing": bool,
     "static_micro_batch_len": int,
     "static_micro_batch_lens": StaticMicroBatchLens,
+    "compile_warmup": bool,
     "static_max_response_len": int,
     "loss_row_bucketing": bool,
     "static_micro_batch_num_seqs": int,
@@ -617,10 +635,17 @@ def get_tpu_engine_options(engine_config: Any) -> TPUEngineOptions:
             f"got {values['static_micro_batch_num_seqs']!r}"
         )
     _normalize_trainer_mode(values)
+    if values.get("compile_warmup") is None:
+        values.pop("compile_warmup", None)
     if values.get("precompile_train_step") and values.get("trainer_mode") != TRAINER_MODE_GRAPH_TRAINER:
         raise ValueError(
             f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.precompile_train_step needs "
             f"trainer_mode={TRAINER_MODE_GRAPH_TRAINER}"
+        )
+    if values.get("compile_warmup") and values.get("trainer_mode") == TRAINER_MODE_GRAPH_TRAINER:
+        raise ValueError(
+            f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.compile_warmup is not supported with "
+            f"trainer_mode={TRAINER_MODE_GRAPH_TRAINER}; use precompile_train_step=True instead"
         )
     return TPUEngineOptions(**values)
 
