@@ -1,0 +1,190 @@
+# Copyright (c) 2026 BAAI. All rights reserved.
+# Licensed under the Apache License, Version 2.0.
+
+"""The dispatch patch must make `xpu` resolve to the CUDA kernels and leave every other device type alone."""
+
+import importlib.machinery
+import importlib.util
+import sys
+import types
+
+import pytest
+
+from verl_hardware_plugin.accelerators.xpu.patches import fused_logprob_dispatch_patch as patch_mod
+
+
+def _fake_dispatch_module(accepts_xpu=False):
+    mod = types.ModuleType(patch_mod._DISPATCH_MODULE)
+
+    def get_backend_kernels(device_type):
+        if device_type == "cuda":
+            return "CUDA_KERNELS"
+        if device_type == "npu":
+            return "NPU_KERNELS"
+        if device_type == "xpu" and accepts_xpu:
+            return "NATIVE_XPU_KERNELS"
+        raise ValueError(f"Unsupported device type: {device_type}")
+
+    setattr(mod, patch_mod._DISPATCH_FUNCTION, get_backend_kernels)
+    return mod
+
+
+@pytest.fixture(autouse=True)
+def _reset(monkeypatch):
+    patch_mod._applied = False
+    monkeypatch.delenv("VERL_XPU_FUSED_LOGPROB_DISPATCH_PATCH", raising=False)
+    monkeypatch.delitem(sys.modules, patch_mod._DISPATCH_MODULE, raising=False)
+    before = list(sys.meta_path)
+    yield
+    sys.meta_path[:] = before
+    patch_mod._applied = False
+
+
+def _load(monkeypatch, mod, xpu=True):
+    monkeypatch.setattr(patch_mod, "_xpu_available", lambda: xpu)
+    monkeypatch.setitem(sys.modules, patch_mod._DISPATCH_MODULE, mod)
+    patch_mod.apply()
+
+
+def test_xpu_resolves_to_cuda_kernels_and_others_are_untouched(monkeypatch):
+    mod = _fake_dispatch_module()
+    _load(monkeypatch, mod)
+    fn = getattr(mod, patch_mod._DISPATCH_FUNCTION)
+    assert fn("xpu") == "CUDA_KERNELS"
+    assert fn("cuda") == "CUDA_KERNELS" and fn("npu") == "NPU_KERNELS"
+    with pytest.raises(ValueError):
+        fn("mps")
+    assert patch_mod._applied is True
+
+
+def test_native_xpu_support_is_left_alone(monkeypatch):
+    mod = _fake_dispatch_module(accepts_xpu=True)
+    original = getattr(mod, patch_mod._DISPATCH_FUNCTION)
+    _load(monkeypatch, mod)
+    assert getattr(mod, patch_mod._DISPATCH_FUNCTION) is original
+    assert original("xpu") == "NATIVE_XPU_KERNELS"
+
+
+def test_noop_without_xpu(monkeypatch):
+    mod = _fake_dispatch_module()
+    _load(monkeypatch, mod, xpu=False)
+    with pytest.raises(ValueError):
+        getattr(mod, patch_mod._DISPATCH_FUNCTION)("xpu")
+    assert patch_mod._applied is False
+
+
+def test_disable_switch(monkeypatch):
+    monkeypatch.setenv("VERL_XPU_FUSED_LOGPROB_DISPATCH_PATCH", "0")
+    mod = _fake_dispatch_module()
+    _load(monkeypatch, mod)
+    with pytest.raises(ValueError):
+        getattr(mod, patch_mod._DISPATCH_FUNCTION)("xpu")
+
+
+def test_idempotent(monkeypatch):
+    mod = _fake_dispatch_module()
+    _load(monkeypatch, mod)
+    first = getattr(mod, patch_mod._DISPATCH_FUNCTION)
+    patch_mod.apply()
+    assert getattr(mod, patch_mod._DISPATCH_FUNCTION) is first
+
+
+def test_half_imported_module_is_not_claimed_and_can_be_retried(monkeypatch):
+    partial = types.ModuleType(patch_mod._DISPATCH_MODULE)  # dispatcher not defined yet
+    _load(monkeypatch, partial)
+    assert patch_mod._applied is False
+    setattr(partial, patch_mod._DISPATCH_FUNCTION, _fake_dispatch_module()._get_backend_kernels)
+    patch_mod.apply()
+    assert patch_mod._applied is True
+    assert getattr(partial, patch_mod._DISPATCH_FUNCTION)("xpu") == "CUDA_KERNELS"
+
+
+def test_import_hook_installed_and_patches_after_exec(monkeypatch, tmp_path):
+    monkeypatch.setattr(patch_mod, "_xpu_available", lambda: True)
+    patch_mod.apply()
+    hook = sys.meta_path[0]
+    assert isinstance(hook, patch_mod._PatchAfterImport)
+
+    src = tmp_path / "fake_lce_kernel.py"
+    src.write_text(
+        "def _get_backend_kernels(t):\n"
+        "    if t == 'cuda':\n        return 'CUDA_KERNELS'\n"
+        "    raise ValueError('Unsupported device type: ' + t)\n"
+    )
+    spec = importlib.util.spec_from_file_location(patch_mod._DISPATCH_MODULE, src)
+    monkeypatch.setattr(importlib.machinery.PathFinder, "find_spec", staticmethod(lambda *a, **k: spec))
+    found = hook.find_spec(patch_mod._DISPATCH_MODULE, None)  # a spec-only lookup must not consume the hook
+    assert found is spec and hook in sys.meta_path
+    module = importlib.util.module_from_spec(found)
+    found.loader.exec_module(module)  # the real import
+    assert hook not in sys.meta_path
+    assert module._get_backend_kernels("xpu") == "CUDA_KERNELS"
+
+
+def test_failed_import_keeps_the_hook_so_a_retry_is_patched(monkeypatch, tmp_path):
+    monkeypatch.setattr(patch_mod, "_xpu_available", lambda: True)
+    patch_mod.apply()
+    hook = sys.meta_path[0]
+    bad = tmp_path / "bad_lce_kernel.py"
+    bad.write_text("raise RuntimeError('first import fails')\n")
+    spec = importlib.util.spec_from_file_location(patch_mod._DISPATCH_MODULE, bad)
+    monkeypatch.setattr(importlib.machinery.PathFinder, "find_spec", staticmethod(lambda *a, **k: spec))
+    found = hook.find_spec(patch_mod._DISPATCH_MODULE, None)
+    with pytest.raises(RuntimeError):
+        found.loader.exec_module(importlib.util.module_from_spec(found))
+    assert hook in sys.meta_path  # still installed for the retry
+
+    good = tmp_path / "good_lce_kernel.py"
+    good.write_text(
+        "def _get_backend_kernels(t):\n    if t == 'cuda':\n        return 'CUDA_KERNELS'\n    raise ValueError(t)\n"
+    )
+    spec = importlib.util.spec_from_file_location(patch_mod._DISPATCH_MODULE, good)
+    found = hook.find_spec(patch_mod._DISPATCH_MODULE, None)
+    module = importlib.util.module_from_spec(found)
+    found.loader.exec_module(module)
+    assert hook not in sys.meta_path
+    assert module._get_backend_kernels("xpu") == "CUDA_KERNELS"
+
+
+def test_import_finishing_between_lookup_and_hook_install_is_still_patched(monkeypatch):
+    monkeypatch.setattr(patch_mod, "_xpu_available", lambda: True)
+    late = _fake_dispatch_module()
+
+    class _RacyMetaPath(list):
+        def insert(self, index, item):  # the import "finishes" right as the hook is being installed
+            super().insert(index, item)
+            monkeypatch.setitem(sys.modules, patch_mod._DISPATCH_MODULE, late)
+
+    racy = _RacyMetaPath(sys.meta_path)
+    hooks_before = [f for f in racy if isinstance(f, patch_mod._PatchAfterImport)]  # the platform may own one already
+    monkeypatch.setattr(patch_mod, "sys", types.SimpleNamespace(modules=sys.modules, meta_path=racy))
+    patch_mod.apply()
+    assert patch_mod._applied is True
+    assert getattr(late, patch_mod._DISPATCH_FUNCTION)("xpu") == "CUDA_KERNELS"
+    assert [f for f in racy if isinstance(f, patch_mod._PatchAfterImport)] == hooks_before  # the unused hook is removed
+
+
+def test_import_that_runs_through_the_new_hook_before_the_second_lookup(monkeypatch, tmp_path):
+    monkeypatch.setattr(patch_mod, "_xpu_available", lambda: True)
+    src = tmp_path / "racing_lce_kernel.py"
+    src.write_text(
+        "def _get_backend_kernels(t):\n    if t == 'cuda':\n        return 'CUDA_KERNELS'\n    raise ValueError(t)\n"
+    )
+    spec = importlib.util.spec_from_file_location(patch_mod._DISPATCH_MODULE, src)
+    monkeypatch.setattr(importlib.machinery.PathFinder, "find_spec", staticmethod(lambda *a, **k: spec))
+    imported = {}
+
+    class _RacyMetaPath(list):
+        def insert(self, index, item):  # the import runs through the hook that is being installed
+            super().insert(index, item)
+            found = item.find_spec(patch_mod._DISPATCH_MODULE, None)
+            module = importlib.util.module_from_spec(found)
+            found.loader.exec_module(module)  # the hook removes itself and patches the module
+            imported["module"] = module
+            monkeypatch.setitem(sys.modules, patch_mod._DISPATCH_MODULE, module)
+
+    racy = _RacyMetaPath(sys.meta_path)
+    monkeypatch.setattr(patch_mod, "sys", types.SimpleNamespace(modules=sys.modules, meta_path=racy))
+    patch_mod.apply()  # must not raise although the hook is already gone
+    assert patch_mod._applied is True
+    assert imported["module"]._get_backend_kernels("xpu") == "CUDA_KERNELS"
