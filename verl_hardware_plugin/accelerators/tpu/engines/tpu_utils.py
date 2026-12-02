@@ -32,6 +32,7 @@ import torch.distributed
 import torch.nn as nn
 import torch.nn.functional as F
 from tensordict import TensorDict
+from tensordict.tensorclass import NonTensorData, NonTensorStack
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -39,7 +40,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from verl.utils import tensordict_utils as tu
 from verl.workers.config import TorchtitanEngineConfig
 from verl_hardware_plugin.accelerators.tpu.device_api import tpu_synchronize
-from verl_hardware_plugin.accelerators.tpu.engines.tpu_model_kernels import has_64mib_scoped_vmem
+from verl_hardware_plugin.accelerators.tpu.engines.tpu_model_kernels import bucket_num_sequences, has_64mib_scoped_vmem
 from verl_hardware_plugin.accelerators.tpu.options import get_tpu_engine_options
 
 logger = logging.getLogger(__name__)
@@ -124,6 +125,13 @@ class _TPUFp32LogitsLinear(torch.autograd.Function):
         grad_x = gradient @ weight
         grad_weight = gradient.reshape(-1, gradient.shape[-1]).t() @ x.reshape(-1, x.shape[-1])
         return grad_x.to(ctx.x_dtype), grad_weight.to(ctx.w_dtype)
+
+
+def fp32_logits_matmul_tpu(x: torch.Tensor, weight_t: torch.Tensor) -> torch.Tensor:
+    """Compute ``x @ weight_t`` with BF16 operands and FP32 accumulation (for differentiated entropy on fused path)."""
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        local_weight_t = weight_t.to_local() if isinstance(weight_t, DTensor) else weight_t
+        return _TPUFp32LogitsLinear.apply(x, local_weight_t.t())
 
 
 def _tpu_fp32_logits_forward(self: nn.Module, x: torch.Tensor) -> torch.Tensor:
@@ -494,7 +502,15 @@ def resolve_tpu_torchtitan_options(engine_config: Any) -> tuple[bool, bool, Opti
     """
     options = get_tpu_engine_options(engine_config)
     use_torch_compile = bool(getattr(engine_config, "use_torch_compile", False))
-    cp_enabled = int(getattr(engine_config, "context_parallel_size", 1) or 1) > 1
+    cp_size = int(getattr(engine_config, "context_parallel_size", 1) or 1)
+    cp_enabled = cp_size > 1
+    if not cp_enabled and (
+        options.context_parallel_gdn_strategy is not None or options.context_parallel_gdn_reduce_dtype is not None
+    ):
+        raise ValueError(
+            "engine_kwargs.tpu.context_parallel_gdn_strategy and context_parallel_gdn_reduce_dtype require "
+            f"context_parallel_size > 1 (got context_parallel_size={cp_size})"
+        )
     use_splash_attention = _or_default(options.use_splash_attention, use_torch_compile or cp_enabled)
     if use_torch_compile and not use_splash_attention:
         raise ValueError(
@@ -525,26 +541,49 @@ def resolve_tpu_torchtitan_options(engine_config: Any) -> tuple[bool, bool, Opti
 def resolve_tpu_use_fused_linear_cross_entropy(engine_config: Any, *, required: bool = False) -> bool:
     """Use fused FP32 log-probs with compile or models that require them, unless explicitly disabled.
 
-    An explicit ``fp32_logits`` choice selects the ordinary LM head and disables the automatic fused default.
-    Both fused log-probs and the FP32 LM head require ``tensor_parallel_size == 1``. Opting out on models that
-    require fused log-probs materializes ``[tokens, vocab]`` logits and may exhaust memory.
+    ``fp32_logits`` expresses the desired LM-head logit precision rather than disabling the fused kernel:
+    - ``fp32_logits=True`` keeps the fused FP32 log-prob kernel enabled when active (same kernel as when
+      ``fp32_logits`` is unset: matches eager ``_TPUFp32LogitsLinear`` within ~1e-5 max ``|Δlogp|`` at
+      ``temperature == 1.0``, but rounds ``hidden / temperature`` to BF16 before the matmul at
+      ``temperature != 1.0`` for ~2e-2 max ``|Δlogp|`` at 0.7), uses FP32 accumulation in the fused path's
+      entropy helpers, and patches the eager LM head via ``apply_fp32_logits_tpu`` when fused log-probs are off.
+    - ``fp32_logits=False`` requests materialized BF16 logits, which is incompatible with the fused FP32
+      kernel: it raises when fused log-probs are explicitly enabled or required by the model, and opts out
+      of the automatic ``use_torch_compile`` fused default (with a warning) otherwise.
+
+    Both fused log-probs and the eager FP32 LM head require ``tensor_parallel_size == 1``. Opting out on
+    models with large token budgets materializes ``[tokens, vocab]`` logits and may exhaust memory.
     """
     options = get_tpu_engine_options(engine_config)
     user_choice = options.use_fused_linear_cross_entropy
     fp32_logits = options.fp32_logits
     tp_size = int(getattr(engine_config, "tensor_parallel_size", 1) or 1)
-    if fp32_logits is not None:
+    compiled = bool(getattr(engine_config, "use_torch_compile", False))
+
+    if fp32_logits is True and tp_size > 1:
+        raise ValueError(
+            "torchtitan.fp32_logits=True supports tensor_parallel_size=1 only; "
+            "neither fused FP32 log-probs nor the local FP32 LM-head projection preserves "
+            "tensor-parallel output sharding. Set fp32_logits=False or tensor_parallel_size=1."
+        )
+
+    if fp32_logits is False:
         if user_choice is True:
             raise ValueError(
-                f"torchtitan.fp32_logits={fp32_logits} explicitly selects the LM-head precision, but "
-                "engine_kwargs.tpu.use_fused_linear_cross_entropy=True bypasses that head. "
-                "Set use_fused_linear_cross_entropy=False, or unset fp32_logits to use the fused kernel's precision."
+                "torchtitan.fp32_logits=False requests BF16 logits, but "
+                "engine_kwargs.tpu.use_fused_linear_cross_entropy=True always computes FP32 log-probs. "
+                "Set use_fused_linear_cross_entropy=False, or unset fp32_logits."
             )
-        if fp32_logits and tp_size > 1:
+        if user_choice is None and required:
             raise ValueError(
-                "torchtitan.fp32_logits=True supports tensor_parallel_size=1 only; "
-                "its local FP32 LM-head projection cannot preserve tensor-parallel output sharding. "
-                "Set fp32_logits=False or tensor_parallel_size=1."
+                "torchtitan.fp32_logits=False requests materialized BF16 logits, which conflicts with the "
+                "fused FP32 log-prob kernel required by this model. Set use_fused_linear_cross_entropy=False "
+                "explicitly to opt out (materializes [tokens, vocab] logits), or unset fp32_logits."
+            )
+        if user_choice is None and compiled and tp_size == 1:
+            logger.warning(
+                "torchtitan.fp32_logits=False disables the automatic use_torch_compile fused log-prob kernel: "
+                "[tokens, vocab] BF16 logits are materialized and large token budgets may run out of memory"
             )
         user_choice = False
 
@@ -565,7 +604,7 @@ def resolve_tpu_use_fused_linear_cross_entropy(engine_config: Any, *, required: 
             )
         return False
 
-    return bool(required or user_choice or getattr(engine_config, "use_torch_compile", False))
+    return bool(required or user_choice or compiled)
 
 
 _DEFAULT_SPLASH_MAX_BLOCK_SIZE = 512  # torchtitan's splash_block_size_for default
@@ -960,6 +999,8 @@ def align_micro_batch_shapes_across_ranks(
     static_len: int = 0,
     static_response_len: int = 0,
     gdn_row_slot_len: int = 0,
+    num_seqs_bucketing: bool = False,
+    static_num_seqs: int = 0,
 ) -> None:
     """Make every rank pad micro-batch ``i`` to the same packed length and response-length bucket.
 
@@ -975,6 +1016,9 @@ def align_micro_batch_shapes_across_ranks(
     set, each micro-batch also pads to at least ``num_sequences * gdn_row_slot_len`` (rounded to a multiple of
     ``lcm(bucket_size, gdn_row_slot_len)``) so ``log_prob_micro_batch_size_per_gpu > ppo_micro_batch_size_per_gpu``
     allocates one ``gdn_row_slot_len`` row per sequence without overflowing :func:`row_slot_permutation`.
+
+    With ``num_seqs_bucketing``, the same all-reduce also gives every micro-batch a common ``tpu_padded_num_seqs``
+    (see :func:`align_micro_batch_num_seqs`).
     """
     step = bucket_size if bucket_size is not None and bucket_size > 0 else get_tpu_seq_bucket_size()
     slot_len = int(gdn_row_slot_len or 0)
@@ -1003,6 +1047,9 @@ def align_micro_batch_shapes_across_ranks(
                 tu.assign_non_tensor_data(mb, "tpu_padded_seq_len", static_padded)
             if static_resp_padded:
                 tu.assign_non_tensor_data(mb, "tpu_max_response_len", static_resp_padded)
+        if num_seqs_bucketing:
+            raw_num_seqs, local_unpaddable = _encode_num_seqs_for_all_reduce(micro_batches)
+            _resolve_padded_num_seqs(micro_batches, raw_num_seqs, static_num_seqs, local_unpaddable)
         return
     lens: list[int] = []
     for mb in micro_batches:
@@ -1013,6 +1060,10 @@ def align_micro_batch_shapes_across_ranks(
             int(resp.offsets().diff().max().item()) if resp is not None and getattr(resp, "is_nested", False) else 0
         )
         lens += [_mb_seq_padded(mb, int(n_tokens)), bucket_length(max_resp, step) if max_resp else 0]
+    local_unpaddable = None
+    if num_seqs_bucketing:
+        raw_num_seqs, local_unpaddable = _encode_num_seqs_for_all_reduce(micro_batches)
+        lens.append(raw_num_seqs)
     lens_tensor = torch.tensor(lens, dtype=torch.int64)
     torch.distributed.all_reduce(lens_tensor, op=torch.distributed.ReduceOp.MAX)
     resolved_lens = lens_tensor.tolist()
@@ -1020,6 +1071,116 @@ def align_micro_batch_shapes_across_ranks(
         tu.assign_non_tensor_data(mb, "tpu_padded_seq_len", max(int(resolved_lens[2 * i]), static_padded))
         resp_len = int(resolved_lens[2 * i + 1])
         tu.assign_non_tensor_data(mb, "tpu_max_response_len", max(resp_len, static_resp_padded) if resp_len else 0)
+    if num_seqs_bucketing:
+        _resolve_padded_num_seqs(micro_batches, int(resolved_lens[-1]), static_num_seqs, local_unpaddable)
+
+
+# Sentinel in the int64 MAX all-reduce indicating that at least one micro-batch on at least one rank has an entry whose
+# rows cannot be padded (so every rank disables row bucketing in lockstep).
+_UNPADDABLE_NUM_SEQS = 1 << 62
+_WARNED_UNPADDABLE: set[tuple[str, str]] = set()
+
+
+def can_pad_nested_tensor_rows(value: torch.Tensor) -> bool:
+    """Whether ``value`` is a contiguous jagged nested tensor whose outer dim 0 can be padded with empty rows."""
+    return (
+        value.layout == torch.jagged
+        and getattr(value, "_lengths", None) is None
+        and int(getattr(value, "_ragged_idx", 0)) >= 1
+    )
+
+
+def first_unpaddable_tensordict_entry(td: TensorDict, prefix: str = "") -> Optional[tuple[str, str]]:
+    """``(key_path, type_desc)`` of the first entry in ``td`` whose rows cannot be padded, else ``None``."""
+    if len(td.batch_size) == 0:
+        return (prefix.rstrip(".") or "<root>", "0-D TensorDict")
+    for key, value in td.items():
+        path = f"{prefix}{key}"
+        if isinstance(value, NonTensorData | NonTensorStack):
+            continue
+        if isinstance(value, TensorDict):
+            bad = first_unpaddable_tensordict_entry(value, prefix=f"{path}.")
+            if bad is not None:
+                return bad
+            continue
+        if isinstance(value, torch.Tensor) and value.is_nested:
+            if not can_pad_nested_tensor_rows(value):
+                return (path, f"nested Tensor (layout={value.layout})")
+            continue
+        if isinstance(value, torch.Tensor):
+            if value.ndim < 1:
+                return (path, "0-D Tensor")
+            continue
+        return (path, type(value).__name__)
+    return None
+
+
+def can_pad_tensordict_rows(td: TensorDict) -> bool:
+    """Whether every per-row entry of ``td`` can be row-padded by ``pad_tensordict_rows``."""
+    return first_unpaddable_tensordict_entry(td) is None
+
+
+def _max_num_seqs(micro_batches: list[TensorDict]) -> int:
+    return max((int(mb.batch_size[0]) for mb in micro_batches), default=0)
+
+
+def _encode_num_seqs_for_all_reduce(
+    micro_batches: list[TensorDict],
+) -> tuple[int, Optional[tuple[str, str]]]:
+    for mb in micro_batches:
+        bad = first_unpaddable_tensordict_entry(mb)
+        if bad is not None:
+            return _UNPADDABLE_NUM_SEQS, bad
+    return _max_num_seqs(micro_batches), None
+
+
+def _assign_padded_num_seqs(micro_batches: list[TensorDict], max_num_seqs: int, static_num_seqs: int) -> None:
+    padded = max(bucket_num_sequences(max_num_seqs), int(static_num_seqs or 0))
+    for mb in micro_batches:
+        tu.assign_non_tensor_data(mb, "tpu_padded_num_seqs", padded)
+
+
+def _resolve_padded_num_seqs(
+    micro_batches: list[TensorDict],
+    reduced_num_seqs: int,
+    static_num_seqs: int,
+    local_unpaddable: Optional[tuple[str, str]],
+) -> None:
+    if reduced_num_seqs >= _UNPADDABLE_NUM_SEQS:
+        warn_key = local_unpaddable or ("<remote_rank>", "unpaddable_micro_batch")
+        if warn_key not in _WARNED_UNPADDABLE:
+            _WARNED_UNPADDABLE.add(warn_key)
+            if local_unpaddable is not None:
+                logger.warning(
+                    "Disabling PPO loss row bucketing: micro-batch field %r (%s) cannot be row-padded",
+                    local_unpaddable[0],
+                    local_unpaddable[1],
+                )
+            else:
+                logger.warning("Disabling PPO loss row bucketing: another rank's micro-batch has an unpaddable field")
+        for mb in micro_batches:
+            mb.pop("tpu_padded_num_seqs", None)
+        return
+    _assign_padded_num_seqs(micro_batches, reduced_num_seqs, static_num_seqs)
+
+
+def align_micro_batch_num_seqs(micro_batches: list[TensorDict], static_num_seqs: int = 0) -> None:
+    """Give every micro-batch of a mini-batch the same ``tpu_padded_num_seqs``, on every rank.
+
+    ``tpu_padded_num_seqs`` is the row count that ``prepare_tpu_loss_inputs`` pads the PPO loss inputs up to with
+    fully masked rows: the largest number of sequences in any micro-batch on any rank (one CPU all-reduce(MAX)),
+    rounded up to its sequence-count bucket (``bucket_num_sequences``, a power of two), and at least
+    ``static_num_seqs`` (``engine_kwargs.tpu.static_micro_batch_num_seqs``). If any micro-batch on any rank contains an
+    entry whose rows cannot be padded (:func:`can_pad_tensordict_rows`), every rank leaves ``tpu_padded_num_seqs``
+    unset so all ranks fall back to exact row counts together. :func:`align_micro_batch_shapes_across_ranks`
+    (``num_seqs_bucketing=True``) does the same within its own all-reduce.
+    """
+    raw_num_seqs, local_unpaddable = _encode_num_seqs_for_all_reduce(micro_batches)
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+        reduced = torch.tensor([raw_num_seqs], dtype=torch.int64)
+        torch.distributed.all_reduce(reduced, op=torch.distributed.ReduceOp.MAX)
+        raw_num_seqs = int(reduced.item())
+    _resolve_padded_num_seqs(micro_batches, raw_num_seqs, static_num_seqs, local_unpaddable)
 
 
 def _wrap_routed_experts_on_edp_mesh(model: nn.Module, *, parallel_dims: Any, training: Any) -> None:
@@ -1035,11 +1196,9 @@ def _wrap_routed_experts_on_edp_mesh(model: nn.Module, *, parallel_dims: Any, tr
         return
     from torch.distributed.fsdp import MixedPrecisionPolicy
     from torchtitan.config import TORCH_DTYPE_MAP
-    from torchtitan.distributed.utils import get_spmd_backend
     from torchtitan.experiments.graph_trainer.simple_fsdp import data_parallel
     from torchtitan.models.common.moe import MoE
 
-    use_spmd_types = get_spmd_backend() == "spmd_types"
     if parallel_dims.dp_replicate_enabled:
         dp_mode = "hybrid_shard" if (parallel_dims.dp_shard_enabled or parallel_dims.cp_enabled) else "replicate"
         edp_mesh_names = ["dp_replicate", "efsdp"]
@@ -1054,7 +1213,7 @@ def _wrap_routed_experts_on_edp_mesh(model: nn.Module, *, parallel_dims: Any, tr
         param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
         reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
     )
-    non_dp_mesh = parallel_dims.get_optional_mesh("ep") if use_spmd_types else None
+    non_dp_mesh = parallel_dims.get_optional_mesh("ep")  # TorchTitan always runs spmd_types
 
     for module_fqn, moe in model.named_modules():
         if not isinstance(moe, MoE):
@@ -1087,12 +1246,12 @@ def _wrap_routed_experts_on_edp_mesh(model: nn.Module, *, parallel_dims: Any, tr
 
 
 def _relax_non_static_ep_moe_compile(model: nn.Module, *, parallel_dims: Any, compile_config: Any) -> None:
-    """Use ``fullgraph=False`` on compiled MoE blocks whose EP dispatcher performs host split syncs.
+    """Use ``fullgraph=False`` on compiled MoE blocks under expert parallelism.
 
-    Without ``TpuQwen35TokenDispatcher`` (google-pytorch/torchtitan#6), ``AllToAllTokenDispatcher`` /
-    ``TpuAllToAllTokenDispatcher`` call ``.to("cpu")`` and ``.tolist()`` in ``_sync_token_count_exchange`` under
-    ``ep_enabled``, which raises a Dynamo graph-break error when ``apply_compile`` compiles the block with
-    ``fullgraph=True``.
+    torchtitan's EP token dispatchers do not trace with ``fullgraph=True`` under the engine's per-block
+    ``torch.compile``: upstream's ``AllToAllTokenDispatcher`` syncs token counts to the host (``.tolist()``), and
+    ``TpuAllToAllTokenDispatcher`` checks ``get_proxy_mode()`` (Dynamo: ``Unsupported _TorchDispatchModeKey``). Graph
+    mode traces them with TpuGraphTrainer instead.
     """
     if not getattr(parallel_dims, "ep_enabled", False) or not getattr(compile_config, "enable", False):
         return
@@ -1100,18 +1259,11 @@ def _relax_non_static_ep_moe_compile(model: nn.Module, *, parallel_dims: Any, co
     if layers is None:
         return
     backend = getattr(compile_config, "backend", "tpu")
-    _static_dispatchers = ("TpuQwen35TokenDispatcher", "TpuRaggedEPTokenDispatcher")
     for _, block in layers.named_children():
         if getattr(block, "_compiled_call_impl", None) is None:
             continue
-        needs_graph_break = any(
-            getattr(m, "token_dispatcher", None) is not None
-            and not any(c.__name__ in _static_dispatchers for c in type(m.token_dispatcher).__mro__)
-            for m in block.modules()
-        )
-        if needs_graph_break:
+        if any(getattr(m, "token_dispatcher", None) is not None for m in block.modules()):
             block.compile(backend=backend, fullgraph=False)
-            block._tpu_compile_relaxed = True  # type: ignore[attr-defined]
 
 
 def get_tpu_simple_fsdp_parallelize_fn(torchtitan_name: str) -> Callable[..., nn.Module]:
@@ -1257,10 +1409,22 @@ class TPUVarlenAttention(torch.nn.Module):
 
 def _is_kv_all_gather_cp(inner: torch.nn.Module) -> bool:
     """Whether ``inner`` is a torchtitan KV all-gather CP inner attention (Q shorter than K/V)."""
+    for mod_name in (
+        "torchtitan.experiments.tpu.distributed.cp_attention",
+        "torchtitan.experiments.tpu.cp_attention",
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            cls = getattr(mod, "KVAllGatherCPInnerAttention", None)
+            if cls is not None:
+                return isinstance(inner, cls)
     try:
-        from torchtitan.experiments.tpu.cp_attention import KVAllGatherCPInnerAttention
+        from torchtitan.experiments.tpu.distributed.cp_attention import KVAllGatherCPInnerAttention
     except ImportError:
-        return False
+        try:
+            from torchtitan.experiments.tpu.cp_attention import KVAllGatherCPInnerAttention
+        except ImportError:
+            return False
     return isinstance(inner, KVAllGatherCPInnerAttention)
 
 
@@ -1349,7 +1513,9 @@ def _tpu_attention(inner: torch.nn.Module, use_splash: bool, local_window_size: 
     if not use_splash:
         return reference
     splash_cls = precision_splash_attention_cls(_splash_attention_cls())
-    if has_64mib_scoped_vmem() and _splash_accepts_block_kwargs(splash_cls):
+    max_blk_env = int(os.environ.get("TT_SPLASH_MAX_BLOCK", "0") or 0)
+    use_tk_env = os.environ.get("TT_SPLASH_USE_TOKAMAX", "0") == "1"
+    if has_64mib_scoped_vmem() and _splash_accepts_block_kwargs(splash_cls) and max_blk_env <= 1024 and not use_tk_env:
         return _get_splash_1024_auto_cls(splash_cls)(
             is_causal=True,
             local_window_size=local_window_size,
@@ -1408,6 +1574,116 @@ def row_slot_permutation(cu_seqlens: torch.Tensor, padded_len: int, slot_len: in
     contig_src = torch.empty_like(slot_src)
     contig_src[slot_src] = torch.arange(padded_len)
     return slot_src, contig_src
+
+
+def _ffd_pack_indices(items_with_len: list[tuple[int, int]], bin_cap: int) -> list[list[int]]:
+    bins: list[list[int]] = []
+    used: list[int] = []
+    for idx, ln in sorted(items_with_len, key=lambda kv: -kv[1]):
+        placed = False
+        for b in range(len(bins)):
+            if used[b] + ln <= bin_cap:
+                bins[b].append(idx)
+                used[b] += ln
+                placed = True
+                break
+        if not placed:
+            bins.append([idx])
+            used.append(ln)
+    return bins
+
+
+def bin_slot_permutation(
+    cu_seqlens: torch.Tensor, padded_len: int, bin_len: int
+) -> tuple[torch.Tensor, torch.Tensor, list[tuple[int, int]]]:
+    """First-Fit Decreasing multi-sequence packing into ``padded_len // bin_len`` bins of ``bin_len`` tokens."""
+    offsets = cu_seqlens.tolist()
+    lengths = [b - a for a, b in zip(offsets[:-1], offsets[1:], strict=True)]
+    num_bins = padded_len // bin_len
+    if padded_len % bin_len or max(lengths, default=0) > bin_len:
+        raise ValueError(f"bin_slot_len={bin_len}: sequences {lengths} exceed bin_len in {padded_len}")
+    bin_used = [0] * num_bins
+    placed: list[tuple[int, int, int]] = []
+    ffd_ok = True
+    for i in sorted(range(len(lengths)), key=lambda k: -lengths[k]):
+        length = lengths[i]
+        b_idx = next((b for b in range(num_bins) if bin_used[b] + length <= bin_len), -1)
+        if b_idx < 0:
+            ffd_ok = False
+            break
+        placed.append((i, b_idx, bin_used[b_idx]))
+        bin_used[b_idx] += length
+    if not ffd_ok:
+        # Monotonic power-of-2 sub-bin pairing fallback: if sequences fit 2^k * num_bins smaller bins, pair them.
+        sub_len = bin_len // 2
+        recovered = False
+        while sub_len >= 1024 and padded_len % sub_len == 0:
+            if max(lengths, default=0) <= sub_len:
+                sub_bins = _ffd_pack_indices([(i, lengths[i]) for i in range(len(lengths))], sub_len)
+                ratio = bin_len // sub_len
+                if len(sub_bins) <= num_bins * ratio:
+                    bin_used = [0] * num_bins
+                    placed = []
+                    for sb_idx, sb_items in enumerate(sub_bins):
+                        b_idx = sb_idx // ratio
+                        for i in sb_items:
+                            placed.append((i, b_idx, bin_used[b_idx]))
+                            bin_used[b_idx] += lengths[i]
+                    recovered = True
+                    break
+            sub_len //= 2
+        if not recovered:
+            raise ValueError(f"bin_slot_len={bin_len}: sequences {lengths} need > {num_bins} bins")
+    slot_src = torch.full((padded_len,), -1, dtype=torch.int64)
+    for i, b_idx, off in placed:
+        start, length = offsets[i], lengths[i]
+        dst = b_idx * bin_len + off
+        slot_src[dst : dst + length] = torch.arange(start, start + length)
+    slot_src[slot_src < 0] = torch.arange(offsets[-1] if offsets else 0, padded_len)
+    contig_src = torch.empty_like(slot_src)
+    contig_src[slot_src] = torch.arange(padded_len)
+    tail_ranges = [(b * bin_len + bin_used[b], (b + 1) * bin_len) for b in range(num_bins) if bin_used[b] < bin_len]
+    return slot_src, contig_src, tail_ranges
+
+
+def pack_micro_batches_into_bins(
+    data: TensorDict, dp_group: Any, bin_len: int, num_bins: int
+) -> tuple[list[TensorDict], list[list[int]]]:
+    """Packs ``data`` into micro-batches that each provably fit ``num_bins`` bins of ``bin_len`` tokens."""
+    input_ids = data["input_ids"]
+    lengths = input_ids.offsets().diff().tolist()
+    bins: list[list[int]] = []
+    bin_used: list[int] = []
+    for idx in sorted(range(len(lengths)), key=lambda k: -int(lengths[k])):
+        ln = int(lengths[idx])
+        placed = False
+        for b in range(len(bins)):
+            if bin_used[b] + ln <= bin_len:
+                bins[b].append(idx)
+                bin_used[b] += ln
+                placed = True
+                break
+        if not placed:
+            bins.append([idx])
+            bin_used.append(ln)
+    mb_indices: list[list[int]] = []
+    for start_b in range(0, len(bins), num_bins):
+        merged = [idx for b_list in bins[start_b : start_b + num_bins] for idx in b_list]
+        mb_indices.append(sorted(merged))
+    if not mb_indices:
+        mb_indices = [list(range(len(lengths)))]
+    if dp_group is not None and torch.distributed.is_initialized() and torch.distributed.get_world_size(dp_group) > 1:
+        t_cnt = torch.tensor([len(mb_indices)], dtype=torch.int64)
+        torch.distributed.all_reduce(t_cnt, op=torch.distributed.ReduceOp.MAX, group=dp_group)
+        target_mbs = int(t_cnt.item())
+        while len(mb_indices) < target_mbs:
+            split_pos = max(range(len(mb_indices)), key=lambda k: len(mb_indices[k]))
+            if len(mb_indices[split_pos]) <= 1:
+                break
+            popped = mb_indices[split_pos].pop()
+            mb_indices.append([popped])
+    mbs = [tu.index_select_tensor_dict(data, idxs) for idxs in mb_indices]
+    return mbs, mb_indices
 
 
 def install_tpu_attention(modules: Any, use_splash: bool) -> int:
@@ -1473,13 +1749,19 @@ def fused_entropy_chunk_size(num_tokens: int, max_chunk: int = FUSED_ENTROPY_MAX
 
 @torch.no_grad()
 def chunked_entropy_from_hidden_tpu(
-    hidden_states: torch.Tensor, weight_t: torch.Tensor, temperature: float, chunk_size: Optional[int] = None
+    hidden_states: torch.Tensor,
+    weight_t: torch.Tensor,
+    temperature: float,
+    chunk_size: Optional[int] = None,
+    *,
+    fp32_logits: bool = False,
 ) -> torch.Tensor:
     """Per-token entropy of ``softmax(hidden_states @ weight_t / temperature)``, in token chunks, without gradient.
 
     For passes that report the entropy but do not differentiate it (old log-probs): the logits of one chunk of
-    tokens at a time are materialized (bf16 matmul as the unfused LM head, fp32 entropy as on GPU) instead of the
-    whole ``[T, V]`` logits.
+    tokens at a time are materialized instead of the whole ``[T, V]`` logits. When ``fp32_logits=True``, each
+    chunk's dot product uses BF16 operands with FP32 accumulation (matching ``_TPUFp32LogitsLinear``); otherwise
+    the matmul stays BF16 and entropy is computed in FP32 as on GPU.
     """
     from verl.utils.torch_functional import entropy_from_logits
 
@@ -1487,9 +1769,14 @@ def chunked_entropy_from_hidden_tpu(
     num_tokens = int(hidden.shape[0])
     chunk = chunk_size or fused_entropy_chunk_size(num_tokens)
     out = []
-    for start in range(0, num_tokens, chunk):
-        logits = (hidden[start : start + chunk] @ weight_t) / temperature
-        out.append(entropy_from_logits(logits.float()))
+    if fp32_logits:
+        for start in range(0, num_tokens, chunk):
+            logits = fp32_logits_matmul_tpu(hidden[start : start + chunk], weight_t) / temperature
+            out.append(entropy_from_logits(logits))
+    else:
+        for start in range(0, num_tokens, chunk):
+            logits = (hidden[start : start + chunk] @ weight_t) / temperature
+            out.append(entropy_from_logits(logits.float()))
     return torch.cat(out)
 
 
@@ -1507,7 +1794,7 @@ def pad_packed_inputs_for_tpu(
     """Bucket-pad packed (nested) 1D sequences on CPU before the H2D copy.
 
     Pad tokens get position 0, so the attention treats each one as its own document (it only attends to itself).
-    Under expert parallelism (``TpuQwen35TokenDispatcher``), repeating token 0 sends every pad slot to the same 8
+    Under expert parallelism, repeating token 0 sends every pad slot to the same 8
     experts, and cycling the micro-batch's own tokens concentrates pad traffic onto the same domain/math experts as
     real tokens; striding across ``vocab_size`` disperses pad slots across the full vocabulary and expert set.
     Returns ``(input_ids, position_ids, labels, orig_seq_len)``.
