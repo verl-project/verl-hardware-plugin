@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 BAAI. All rights reserved.
+# Licensed under the Apache License, Version 2.0.
 """Check that a built wheel carries the per-backend extras, without knowing any backend's pins.
 
     python scripts/check_extras_metadata.py dist/verl_hardware_plugin-*.whl
