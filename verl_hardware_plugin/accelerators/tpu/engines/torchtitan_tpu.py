@@ -39,6 +39,7 @@ import os
 import re
 import shutil
 import sys
+import time
 from collections.abc import Collection, Iterable, Mapping
 from contextlib import nullcontext
 from typing import Any, Callable, Iterator, Optional
@@ -1073,6 +1074,43 @@ def _import_set_unflatten_seq_len() -> Any:
     ) from last_exc
 
 
+_CHECKPOINT_ASYNC_MODES = ("disabled", "async", "async_with_pinned_mem")
+
+
+def _resolve_checkpoint_async_mode(
+    engine_config: Any,
+    checkpoint_config: Any,
+    tpu_options: Any,
+    environ: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Resolve TorchTitan DCP ``checkpoint.async_mode`` for a TPU engine.
+
+    Precedence (for non-forward-only engines):
+    1. ``engine_kwargs.tpu.checkpoint_async_mode``
+    2. ``VERL_TORCHTITAN_ASYNC_CHECKPOINT`` (``"1"`` -> ``"async"``, or an explicit mode name)
+    3. ``checkpoint.async_save`` (``True`` -> ``"async"``)
+    4. ``"disabled"``
+    """
+    if getattr(engine_config, "forward_only", False):
+        return "disabled"
+    opt_mode = getattr(tpu_options, "checkpoint_async_mode", None)
+    if opt_mode is not None:
+        return str(opt_mode).strip().lower()
+    env = os.environ if environ is None else environ
+    env_raw = env.get("VERL_TORCHTITAN_ASYNC_CHECKPOINT", "").strip().lower()
+    if env_raw in _CHECKPOINT_ASYNC_MODES:
+        return env_raw
+    if env_raw == "1":
+        return "async"
+    if env_raw and env_raw != "0":
+        raise ValueError(
+            f"VERL_TORCHTITAN_ASYNC_CHECKPOINT must be 0, 1, or one of {_CHECKPOINT_ASYNC_MODES}, got {env_raw!r}"
+        )
+    if bool(getattr(checkpoint_config, "async_save", False)):
+        return "async"
+    return "disabled"
+
+
 def _validate_cp_gdn_options_for_degree(context_parallel_size: int, tpu_options: Any) -> None:
     """Rejects ``context_parallel_gdn_*`` options when ``context_parallel_size <= 1``."""
     if int(context_parallel_size or 1) > 1:
@@ -1331,17 +1369,23 @@ class TorchTitanTPUEngine(BaseEngine):
         parallelism = ParallelismConfig(**parallelism_kwargs)
         if parallelism.context_parallel_degree > 1:
             self._enable_context_parallel(parallelism, model_spec.model)
-        async_save = not self.engine_config.forward_only and (
-            bool(getattr(self.checkpoint_config, "async_save", False))
-            or os.environ.get("VERL_TORCHTITAN_ASYNC_CHECKPOINT", "0") == "1"
+        self._checkpoint_async_mode = _resolve_checkpoint_async_mode(
+            self.engine_config, self.checkpoint_config, tpu_options
         )
+        if self._checkpoint_async_mode != "disabled" and not bool(getattr(self.checkpoint_config, "async_save", False)):
+            logger.warning(
+                "checkpoint_async_mode=%r is enabled while checkpoint.async_save=False; "
+                "set actor_rollout_ref.actor.checkpoint.async_save=True so verl does not write "
+                "latest_checkpointed_iteration.txt before the async save completes.",
+                self._checkpoint_async_mode,
+            )
         # interval=1: save whenever verl calls save_checkpoint (TorchTitan's default 500 skips the other steps).
         checkpoint = CheckpointManager.Config(
             enable=True,
             interval=1,
             initial_load_in_hf=True,
             initial_load_path=model_config.path,
-            async_mode="async" if async_save else "disabled",
+            async_mode=self._checkpoint_async_mode,
         )
         compile_config = CompileConfig(enable=self.engine_config.use_torch_compile, backend="tpu")
 
@@ -2493,6 +2537,7 @@ class TorchTitanTPUEngine(BaseEngine):
                     if grad_norm.device.type == "tpu":
                         tpu_synchronize(wait=True)
                     return grad_norm_val
+                self._wait_for_checkpoint_staging()
                 self.trainer.optimizers.step()
                 self.optimizer.zero_grad()
                 if grad_norm.device.type == "tpu":
@@ -2508,6 +2553,7 @@ class TorchTitanTPUEngine(BaseEngine):
                 if grad_norm.device.type == "tpu":
                     tpu_synchronize(wait=True)
                 return grad_norm_val
+            self._wait_for_checkpoint_staging()
             self._chunked_clip_and_step(param_chunks, grad_norm)
             return grad_norm_val
 
@@ -2646,6 +2692,8 @@ class TorchTitanTPUEngine(BaseEngine):
                 if not self.engine_config.forward_only and optimizer and self.optimizer is not None:
                     load_fsdp_optimizer(self.optimizer, target_device)
             elif device == "cpu":
+                if model or optimizer:
+                    self._wait_for_checkpoint_staging()
                 if model:
                     for module in self.module:
                         move_tpu_params_(
@@ -2850,6 +2898,27 @@ class TorchTitanTPUEngine(BaseEngine):
         contents = getattr(checkpoint_config, "save_contents", None)
         return set(contents) if contents is not None else set(_DCP_CHECKPOINT_CONTENTS)
 
+    def _wait_for_checkpoint_staging(self) -> None:
+        """Wait for any in-flight zero-overhead DCP staging before mutating or offloading weights/optimizer state."""
+        checkpointer = getattr(self, "checkpointer", None)
+        wait_fn = getattr(checkpointer, "maybe_wait_for_staging", None)
+        if wait_fn is None:
+            return
+        if getattr(checkpointer, "staging_future", None) is not None:
+            with timeline.span("wait_checkpoint_staging", group=timeline.TRAINER_WORKERS, lane=timeline.trainer_lane()):
+                wait_fn()
+        else:
+            wait_fn()
+
+    def _wait_for_checkpoint_saving(self) -> None:
+        """Wait for any in-flight async DCP checkpoint write (and staging) to complete."""
+        checkpointer = getattr(self, "checkpointer", None)
+        wait_fn = getattr(checkpointer, "maybe_wait_for_saving", None)
+        if wait_fn is not None:
+            wait_fn()
+        else:
+            self._wait_for_checkpoint_staging()
+
     def _save_dcp_checkpoint(self, local_path: str, global_step: int, max_ckpt_to_keep: Optional[int]) -> None:
         """Save the TorchTitan DCP checkpoint (or FP32 master shards when ``fp32_master=True``)."""
         masters = _fp32_masters_of(self)
@@ -2857,11 +2926,17 @@ class TorchTitanTPUEngine(BaseEngine):
             self._save_fp32_master_checkpoint(masters, local_path, global_step, max_ckpt_to_keep)
             return
 
+        if getattr(self, "_checkpoint_async_mode", "disabled") == "async_with_pinned_mem":
+            # DCP PROCESS mode spawns its writer subprocess asynchronously on a background thread;
+            # prevent that CPU-only child from autoloading torch_tpu and running TPU slice discovery.
+            os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+
         parent_dir = os.path.dirname(local_path)
         self.checkpointer.folder = parent_dir
         if max_ckpt_to_keep is not None:
             self.checkpointer.keep_latest_k = max_ckpt_to_keep
 
+        save_started_at = time.monotonic()
         self.checkpointer.save(curr_step=global_step)
         self._drop_checkpoint_state_dict_cache()
 
@@ -2869,11 +2944,19 @@ class TorchTitanTPUEngine(BaseEngine):
         if save_future is not None and (not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0):
             tracker_file = os.path.join(os.path.dirname(parent_dir), "latest_checkpointed_iteration.txt")
 
-            def _write_latest_tracker(fut, path=tracker_file, step=global_step):
-                if fut.exception() is None:
-                    os.makedirs(os.path.dirname(path), exist_ok=True)
-                    with open(path, "w", encoding="utf-8") as f:
-                        f.write(str(step))
+            def _write_latest_tracker(fut, path=tracker_file, step=global_step, started=save_started_at):
+                exc = fut.exception()
+                if exc is not None:
+                    logger.error("Async DCP checkpoint save for step %d failed: %r", step, exc)
+                    return
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(str(step))
+                logger.info(
+                    "Async DCP checkpoint save for step %d finished in %.2fs",
+                    step,
+                    time.monotonic() - started,
+                )
 
             save_future.add_done_callback(_write_latest_tracker)
 
@@ -2906,6 +2989,7 @@ class TorchTitanTPUEngine(BaseEngine):
     ) -> None:
         """Load checkpoint."""
         with timeline.span("load_checkpoint", group=timeline.TRAINER_WORKERS, lane=timeline.trainer_lane()):
+            self._wait_for_checkpoint_saving()
             masters = _fp32_masters_of(self)
             if masters is not None:
                 if self._is_offload_param:
