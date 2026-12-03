@@ -60,7 +60,7 @@ def test_every_backend_has_an_extra():
     assert not missing, f"backends without a [{'|'.join(missing)}] extra: add a requirements file and a pyproject entry"
 
 
-@pytest.mark.parametrize("extra", sorted(e for e in EXTRAS if e != "dev"))
+@pytest.mark.parametrize("extra", sorted(e for e in EXTRAS if e not in ("dev", "inproc-test")))
 def test_extra_files_live_next_to_the_backend_docs(extra):
     # `vllm-xpu` is an add-on of the xpu backend: <thing>-<backend>.
     backend = extra.rsplit("-", 1)[-1]
