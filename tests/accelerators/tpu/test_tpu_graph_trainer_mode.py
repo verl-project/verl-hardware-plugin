@@ -169,6 +169,57 @@ def test_validate_graph_trainer_engine():
             tpu_kernels=frozenset(),
         )
 
+    # Multi-tier and single-tier static_micro_batch_lens are accepted; every tier must divide gdn_row_slot_len.
+    graph_trainer_mode.validate_graph_trainer_engine(
+        good,
+        _options(trainer_mode="graph_trainer", static_micro_batch_lens=[4096, 8192]),
+        use_simple_fsdp=True,
+        tpu_kernels=frozenset(),
+    )
+    graph_trainer_mode.validate_graph_trainer_engine(
+        good,
+        _options(trainer_mode="graph_trainer", static_micro_batch_lens=[4096, 8192], gdn_row_slot_len=4096),
+        use_simple_fsdp=True,
+        tpu_kernels=frozenset(),
+    )
+    with pytest.raises(ValueError, match="must be a multiple of gdn_row_slot_len=3000"):
+        graph_trainer_mode.validate_graph_trainer_engine(
+            good,
+            _options(trainer_mode="graph_trainer", static_micro_batch_lens=[6000, 8192], gdn_row_slot_len=3000),
+            use_simple_fsdp=True,
+            tpu_kernels=frozenset(),
+        )
+    with pytest.raises(ValueError, match="optimizer_compile='in_graph'"):
+        graph_trainer_mode.validate_graph_trainer_engine(
+            good,
+            _options(
+                trainer_mode="graph_trainer",
+                static_micro_batch_lens=[4096, 8192],
+                graph_trainer={"optimizer_compile": "in_graph"},
+            ),
+            use_simple_fsdp=True,
+            tpu_kernels=frozenset(),
+        )
+    graph_trainer_mode.validate_graph_trainer_engine(
+        good,
+        _options(trainer_mode="graph_trainer", static_micro_batch_lens=[8192]),
+        use_simple_fsdp=True,
+        tpu_kernels=frozenset(),
+    )
+    graph_trainer_mode.validate_graph_trainer_engine(
+        good,
+        _options(trainer_mode="graph_trainer", static_micro_batch_lens=[8192], gdn_row_slot_len=4096),
+        use_simple_fsdp=True,
+        tpu_kernels=frozenset(),
+    )
+    with pytest.raises(ValueError, match="must be a multiple of gdn_row_slot_len=3000"):
+        graph_trainer_mode.validate_graph_trainer_engine(
+            good,
+            _options(trainer_mode="graph_trainer", static_micro_batch_lens=[8192], gdn_row_slot_len=3000),
+            use_simple_fsdp=True,
+            tpu_kernels=frozenset(),
+        )
+
 
 def test_validate_graph_trainer_engine_accepts_kda():
     good = SimpleNamespace(forward_only=False, param_offload=False, data_parallel_shard_size=8)
@@ -588,7 +639,7 @@ def test_graph_mode_step_matches_eager_ppo_loss_on_one_micro_batch():
         {},
         {"labels": torch.zeros(64, dtype=torch.int64), "orig_seq_len": 1},
     )
-    with pytest.raises(RuntimeError, match="TODO-2"):
+    with pytest.raises(RuntimeError, match="static_micro_batch_lens"):
         engine._graph_trainer_forward_backward(data, [micro_batch], None, loss_fn, global_tokens)
 
 
@@ -1058,3 +1109,108 @@ def test_zero_loss_keeping_graph_is_finite_and_backpropagates_zeros():
 
     jagged = torch.nested.nested_tensor_from_jagged(torch.tensor([1.0, 2.0, 3.0]), torch.tensor([0, 1, 3]))
     assert float(torchtitan_tpu._zero_loss_keeping_graph(jagged)) == 0.0
+
+
+def test_build_rl_graph_trainer_caches_per_seq_len_tier_and_accumulates_shared_grads():
+    """_RLTpuGraphTrainer traces once per (slot_len, seq_len), reuses cached graphs, and shares param.grad."""
+    shim_state = {"seq_len": None}
+
+    @contextlib.contextmanager
+    def set_unflatten_seq_len(seq_len):
+        old, shim_state["seq_len"] = shim_state["seq_len"], seq_len
+        try:
+            yield
+        finally:
+            shim_state["seq_len"] = old
+
+    shim_mod = SimpleNamespace(
+        set_unflatten_seq_len=set_unflatten_seq_len, get_unflatten_seq_len=lambda: shim_state["seq_len"]
+    )
+
+    class StubTpuGraphTrainer:
+        def __init__(self, cfg):
+            self.model = cfg.model
+            self._traced_step = None
+            self._graph_runner = None
+            self.trace_events = []
+
+        def _make_fx_forward_backward_step(self, model, inputs, labels, global_valid_tokens, params, extra_kwargs):
+            seq_len = int(inputs.shape[-1])
+            if self._traced_step is None:
+                self._traced_step = f"traced_{seq_len}"
+                self._graph_runner = f"runner_{seq_len}"
+                self.trace_events.append((shim_state["seq_len"], seq_len))
+            loss = (model(inputs.float().unsqueeze(-1)).sum()) / global_valid_tokens
+            loss.backward()
+            return loss.detach()
+
+    modules = {
+        "torchtitan": SimpleNamespace(),
+        "torchtitan.experiments": SimpleNamespace(),
+        "torchtitan.experiments.tpu": SimpleNamespace(),
+        "torchtitan.experiments.tpu.components": SimpleNamespace(unflatten_shim=shim_mod),
+        "torchtitan.experiments.tpu.components.unflatten_shim": shim_mod,
+        "torchtitan.experiments.tpu.unflatten_shim": shim_mod,
+        "torchtitan.experiments.tpu.graph_trainer": SimpleNamespace(),
+        "torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer": SimpleNamespace(
+            TpuGraphTrainer=StubTpuGraphTrainer
+        ),
+    }
+    model = torch.nn.Linear(1, 1, bias=False)
+    torch.nn.init.ones_(model.weight)
+
+    with mock.patch.dict("sys.modules", modules):
+        trainer = graph_trainer_mode.build_rl_graph_trainer(SimpleNamespace(model=model))
+        gtok = torch.tensor(10.0)
+        # Call tier 20, tier 32, tier 20, tier 32 -> should trace each length exactly once and accumulate gradients.
+        for length in (20, 32, 20, 32):
+            inp = torch.ones(1, length)
+            trainer._make_fx_forward_backward_step(model, inp, None, gtok, list(model.parameters()), {})
+        assert trainer.trace_events == [(None, 20), (None, 32)]
+        assert set(trainer._slot_cache.keys()) == {(None, 20), (None, 32)}
+        # Shared param.grad accumulated across all 4 mixed-tier micro-batches: (20 + 32 + 20 + 32) / 10.0 = 10.4
+        torch.testing.assert_close(model.weight.grad, torch.tensor([[10.4]]))
+
+
+def test_graph_trainer_multi_tier_allows_configured_tiers_and_rejects_overflow():
+    """Engine switches seamlessly across configured static_micro_batch_lens tiers and rejects unconfigured overflows."""
+    model = _TinyLM()
+    engine = _graph_engine(model, padded_len=48)
+    engine._tpu_options = _options(trainer_mode="graph_trainer", static_micro_batch_lens=[48, 64])
+    engine._graph_trainer_traced_lens = set()
+
+    def _dynamic_tier_inputs(micro_batch):
+        ids = micro_batch["input_ids"].values()
+        n = int(ids.numel())
+        padded = 48 if n <= 48 else (64 if n <= 64 else 96)
+        pad = padded - n
+        input_ids = torch.cat([ids, torch.zeros(pad, dtype=ids.dtype)])
+        positions = torch.cat([micro_batch["position_ids"].values(), torch.zeros(pad, dtype=torch.int64)])
+        labels = torch.cat([torch.roll(ids, -1), torch.zeros(pad, dtype=ids.dtype)])
+        return (
+            input_ids,
+            {"positions": positions},
+            {},
+            {"labels": labels, "orig_seq_len": n, "padded_seq_len": padded},
+        )
+
+    engine.prepare_model_inputs = _dynamic_tier_inputs
+    loss_fn = functools.partial(ppo_loss, config=_actor_config())
+
+    # Step 1: mixed 48-token and 64-token micro-batches both succeed
+    mb_small = _engine_micro_batch([4, 4], [8, 8], 1)  # 24 <= 48 -> tier 48
+    mb_large = _engine_micro_batch([10, 10], [18, 18], 2)  # 56 in (48, 64] -> tier 64
+    tokens = float(mb_small["response_mask"].sum() + mb_large["response_mask"].sum())
+    for mb in (mb_small, mb_large):
+        tu.assign_non_tensor(mb, batch_num_tokens=tokens)
+    with _patch_fused_logprobs():
+        out = engine._graph_trainer_forward_backward(mb_small.copy(), [mb_small, mb_large], None, loss_fn, tokens)
+    assert len(out["loss"]) == 2
+    assert engine._graph_trainer_traced_lens == {48, 64}
+    assert [shape for shape, _ in engine.trainer.calls] == [(48,), (64,)]
+
+    # Overflow above highest tier (96 > 64) still raises shape_change_error clearly
+    mb_overflow = _engine_micro_batch([20, 20], [20, 20], 3)  # 80 > 64 -> padded 96
+    tu.assign_non_tensor(mb_overflow, batch_num_tokens=40.0)
+    with pytest.raises(RuntimeError, match=r"not in configured tiers \[48, 64\]"), _patch_fused_logprobs():
+        engine._graph_trainer_forward_backward(mb_overflow.copy(), [mb_overflow], None, loss_fn, 40.0)

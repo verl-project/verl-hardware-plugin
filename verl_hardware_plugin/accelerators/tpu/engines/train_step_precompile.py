@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import logging
+import math
 import os
 import time
 from typing import Any, Callable, Optional
@@ -158,10 +159,12 @@ def _restore_attrs(owner: Any, saved: dict[str, Any]) -> None:
 def _save_pinned_state(engine: Any) -> dict[str, Any]:
     trainer = getattr(engine, "trainer", None)
     slot_cache = getattr(trainer, "_slot_cache", None)
+    traced_lens = getattr(engine, "_graph_trainer_traced_lens", None)
     return {
         "engine": _save_attrs(engine, _ENGINE_PINNED_ATTRS),
         "trainer": _save_attrs(trainer, _TRAINER_PINNED_ATTRS),
         "slot_cache": dict(slot_cache) if isinstance(slot_cache, dict) else None,
+        "traced_lens": set(traced_lens) if isinstance(traced_lens, set) else None,
     }
 
 
@@ -173,6 +176,12 @@ def _restore_pinned_state(engine: Any, state: dict[str, Any]) -> None:
     if state["slot_cache"] is not None and isinstance(cache, dict):
         cache.clear()
         cache.update(state["slot_cache"])
+    traced_lens = getattr(engine, "_graph_trainer_traced_lens", None)
+    if state.get("traced_lens") is not None and isinstance(traced_lens, set):
+        traced_lens.clear()
+        traced_lens.update(state["traced_lens"])
+    elif isinstance(traced_lens, set):
+        traced_lens.clear()
     # The dropped trace holds the compiled PJRT executable; graph modules keep reference cycles, so free it now
     # rather than while the next step compiles its own.
     gc.collect()
@@ -225,8 +234,10 @@ def _skip_reason(engine: Any, loss_function: Optional[Callable], non_tensor: dic
         return "engine_kwargs.tpu.precompile_train_step is off"
     if loss_function is None:
         return "no loss function installed"
-    if getattr(engine, "_graph_policy_loss_config", None) is not None or getattr(
-        engine, "_graph_trainer_traced_len", None
+    if (
+        getattr(engine, "_graph_policy_loss_config", None) is not None
+        or getattr(engine, "_graph_trainer_traced_len", None)
+        or getattr(engine, "_graph_trainer_traced_lens", None)
     ):
         return "graph step already traced"
     if getattr(getattr(engine, "trainer", None), "_optimizer_in_graph", False):
@@ -247,38 +258,115 @@ def _skip_reason(engine: Any, loss_function: Optional[Callable], non_tensor: dic
     return None
 
 
-def precompile_engine_train_step(engine: Any, loss_function: Optional[Callable], *, non_tensor: dict[str, Any]) -> dict:
-    """Runs one graph-trainer forward/backward on synthetic data and discards its effects (see module docstring).
+def _synthetic_tier_batch_shape(
+    *,
+    tier_len: int,
+    prev_tier_len: int,
+    base_num_seqs: int,
+    use_dynamic_bsz: bool,
+    row_slot_len: int = 0,
+    bin_slot_len: int = 0,
+    max_seq_len: int = 0,
+    kda_doc_budget: Optional[int] = None,
+) -> Optional[tuple[int, int, int]]:
+    """Returns ``(num_seqs, prompt_len, response_len)`` whose packed length lands in ``(prev_tier_len, tier_len]``."""
+    if prev_tier_len <= 0:
+        lengths = synthetic_sequence_lengths(
+            static_len=tier_len,
+            num_seqs=base_num_seqs,
+            row_slot_len=row_slot_len,
+            bin_slot_len=bin_slot_len,
+            max_seq_len=max_seq_len,
+        )
+        if lengths is None:
+            return None
+        return base_num_seqs, lengths[0], lengths[1]
 
-    ``non_tensor`` holds the micro-batch metadata of a real ``update_actor`` call (``temperature``,
-    ``use_dynamic_bsz``, ``micro_batch_size_per_gpu``, ...). Every trainer rank must call this together (the step runs
-    collectives). Returns a status dict.
+    hard_limits = [int(x) for x in (row_slot_len, bin_slot_len, max_seq_len, tier_len) if x and int(x) > 0]
+    hard_cap = min(hard_limits) if hard_limits else int(tier_len)
+    # Prefer <= 4096 tokens per synthetic sequence to stay safely within RoPE/model context length, relaxing to
+    # hard_cap only if KDA document budget prevents packing enough shorter sequences.
+    preferred_cap = min(hard_cap, 4096)
+    for per_seq_cap in (preferred_cap, hard_cap):
+        if per_seq_cap < 2:
+            continue
+        if use_dynamic_bsz:
+            n_seqs = max(base_num_seqs, math.ceil((prev_tier_len + 1) / per_seq_cap))
+        else:
+            n_seqs = base_num_seqs
+        if kda_doc_budget is not None and n_seqs + 1 > kda_doc_budget:
+            continue
+        seq_len = min(per_seq_cap, int(tier_len) // max(1, n_seqs))
+        if seq_len < 2 or n_seqs * seq_len <= prev_tier_len or n_seqs * seq_len > tier_len:
+            continue
+        prompt_len = max(1, seq_len // 4)
+        return n_seqs, prompt_len, seq_len - prompt_len
+    return None
+
+
+def precompile_engine_train_step(engine: Any, loss_function: Optional[Callable], *, non_tensor: dict[str, Any]) -> dict:
+    """Runs graph-trainer forward/backward on synthetic data and discards its effects (see module docstring).
+
+    When ``static_micro_batch_lens`` defines multiple coarse tiers (e.g. ``[20480, 32768]``), precompiles every
+    configured tier in descending order (largest tier first so peak HBM is established upfront). Every trainer rank
+    must call this together (the step runs collectives). Returns a status dict.
     """
+    from verl_hardware_plugin.accelerators.tpu.engines import graph_trainer_mode
+
     t0 = time.perf_counter()
     reason = _skip_reason(engine, loss_function, non_tensor)
     if reason is not None:
         return {"status": "skipped", "reason": reason}
     options = engine._tpu_options
+    use_dynamic_bsz = bool(non_tensor.get("use_dynamic_bsz", True))
     # Without dynamic batch sizes every micro-batch holds exactly micro_batch_size_per_gpu sequences.
-    num_seqs = (
-        1 if non_tensor.get("use_dynamic_bsz", True) else max(1, int(non_tensor.get("micro_batch_size_per_gpu") or 1))
+    base_num_seqs = 1 if use_dynamic_bsz else max(1, int(non_tensor.get("micro_batch_size_per_gpu") or 1))
+    tiers = graph_trainer_mode.configured_static_micro_batch_lens(options)
+    if not tiers:
+        return {"status": "skipped", "reason": "no static_micro_batch_len or static_micro_batch_lens configured"}
+
+    row_slot_len = int(getattr(engine, "_gdn_row_slot_len", 0) or 0)
+    bin_slot_len = int(getattr(engine, "_bin_slot_len", 0) or 0)
+    max_seq_len = int(non_tensor.get("max_token_len_per_gpu") or 0)
+    kda_budget = (
+        int(options.kda_document_budget)
+        if ("kda" in getattr(engine, "_tpu_kernels", ()) and getattr(options, "kda_document_budget", None))
+        else None
     )
-    lengths = synthetic_sequence_lengths(
-        static_len=int(options.static_micro_batch_len or 0),
-        num_seqs=num_seqs,
-        row_slot_len=int(getattr(engine, "_gdn_row_slot_len", 0) or 0),
-        bin_slot_len=int(getattr(engine, "_bin_slot_len", 0) or 0),
-        max_seq_len=int(non_tensor.get("max_token_len_per_gpu") or 0),
-    )
-    if lengths is None:
-        return {"status": "skipped", "reason": f"{num_seqs} synthetic sequences do not fit static_micro_batch_len"}
-    prompt_len, response_len = lengths
-    data = build_synthetic_train_batch(
-        num_seqs=num_seqs, prompt_len=prompt_len, response_len=response_len, vocab_size=_vocab_size(engine)
-    )
+    vocab_size = _vocab_size(engine)
+
+    # Build one synthetic batch per configured tier, ordered largest-first so peak HBM is allocated upfront.
+    tier_pairs = [(tiers[i], tiers[i - 1] if i > 0 else 0) for i in range(len(tiers) - 1, -1, -1)]
+    tier_batches: list[tuple[int, TensorDict, int]] = []
     from verl.utils import tensordict_utils as tu
 
-    tu.assign_non_tensor(data, **non_tensor)
+    for tier_len, prev_tier_len in tier_pairs:
+        shape = _synthetic_tier_batch_shape(
+            tier_len=tier_len,
+            prev_tier_len=prev_tier_len,
+            base_num_seqs=base_num_seqs,
+            use_dynamic_bsz=use_dynamic_bsz,
+            row_slot_len=row_slot_len,
+            bin_slot_len=bin_slot_len,
+            max_seq_len=max_seq_len,
+            kda_doc_budget=kda_budget,
+        )
+        if shape is None:
+            if len(tiers) == 1:
+                return {
+                    "status": "skipped",
+                    "reason": f"{base_num_seqs} synthetic sequences do not fit static_micro_batch_len",
+                }
+            return {
+                "status": "skipped",
+                "reason": f"could not construct synthetic batch for static_micro_batch_lens tier {tier_len}",
+            }
+        n_seqs, prompt_len, response_len = shape
+        batch = build_synthetic_train_batch(
+            num_seqs=n_seqs, prompt_len=prompt_len, response_len=response_len, vocab_size=vocab_size
+        )
+        tu.assign_non_tensor(batch, **non_tensor)
+        tier_batches.append((tier_len, batch, n_seqs * (prompt_len + response_len)))
 
     trainer = getattr(engine, "trainer", None)
     untraced = _save_pinned_state(engine)
@@ -290,11 +378,18 @@ def precompile_engine_train_step(engine: Any, loss_function: Optional[Callable],
     result: dict[str, Any]
     with timeline.span("precompile_train_step", group=timeline.TRAINER_WORKERS, lane=timeline.trainer_lane()):
         try:
-            engine.optimizer_zero_grad()
-            engine.forward_backward_batch(data, loss_function, forward_only=False)
-            # Surface a failed (asynchronously dispatched) execution here, while the untraced state can be restored.
-            device_api.tpu_synchronize(wait=True, strict=on_tpu)
-            result = {"status": "ok", "padded_len": getattr(engine, "_graph_trainer_traced_len", None)}
+            for _, data, _ in tier_batches:
+                engine.optimizer_zero_grad()
+                engine.forward_backward_batch(data, loss_function, forward_only=False)
+                # Surface a failed (asynchronously dispatched) execution here, while the untraced state can be restored.
+                device_api.tpu_synchronize(wait=True, strict=on_tpu)
+            traced_len = getattr(engine, "_graph_trainer_traced_len", None)
+            traced_lens = sorted(getattr(engine, "_graph_trainer_traced_lens", None) or ())
+            result = {
+                "status": "ok",
+                "padded_len": traced_len,
+                "padded_lens": traced_lens or ([traced_len] if traced_len is not None else []),
+            }
         except Exception as exc:  # noqa: BLE001 - the real step must still run; it then traces from scratch.
             logger.warning("trainer precompile failed; the first step will trace as usual: %r", exc, exc_info=True)
             _restore_pinned_state(engine, untraced)
@@ -310,7 +405,7 @@ def precompile_engine_train_step(engine: Any, loss_function: Optional[Callable],
         setattr(engine, _UNTRACED_STATE_ATTR, untraced)
         setattr(engine, PROVISIONAL_ATTR, True)
     result["seconds"] = round(time.perf_counter() - t0, 3)
-    result["synthetic_tokens"] = num_seqs * (prompt_len + response_len)
+    result["synthetic_tokens"] = sum(toks for _, _, toks in tier_batches)
     logger.warning("trainer precompile: %s", result)
     return result
 
