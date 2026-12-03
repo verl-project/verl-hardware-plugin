@@ -80,16 +80,16 @@ export CCL_SYCL_ALLGATHERV_TMP_BUF=1 CCL_SYCL_ALLREDUCE_TMP_BUF=1 \
        CCL_SYCL_REDUCE_SCATTER_TMP_BUF=1 CCL_SYCL_BROADCAST_TMP_BUF=1
 
 git clone https://github.com/verl-project/verl-hardware-plugin.git && cd verl-hardware-plugin
-pip install "verl[verl-core] @ git+https://github.com/verl-project/verl.git@<commit>" ".[xpu,vllm-xpu]" \
+pip install "verl[verl-core]>=0.10.0" ".[xpu,vllm-xpu]" \
     --extra-index-url https://download.pytorch.org/whl/xpu \
     --extra-index-url https://wheels.vllm.ai/0.34.0/xpu \
     --extra-index-url https://wheels.vllm.ai/xpu \
     --extra-index-url https://vllm-project.github.io/vllm-xpu-kernels/whl
 ```
 
-- verl comes from a git commit because the verl on PyPI (0.9.1) pins `transformers<5.11`, while vLLM 0.34.0 needs
-  `>=5.16.1,<5.23`; use a commit whose `requirements.txt` allows it (verl `main` since PR #8390). `verl[verl-core]` adds
-  `TransferQueue`, `pyzmq` and `mathruler`, which `verl.trainer.main_ppo` imports and verl's base install omits.
+- Use verl 0.10.0 or newer: verl 0.9.x (PyPI) pins `transformers<5.11`, while vLLM 0.34.0 needs `>=5.16.1,<5.23`, so pip
+  stops with `ResolutionImpossible`. `verl[verl-core]` adds `TransferQueue`, `pyzmq` and `mathruler`, which
+  `verl.trainer.main_ppo` imports and verl's base install omits.
 - Extra names are case-insensitive: `[xpu]` and `[XPU]` are the same extra. Choose one vendor extra; a second vendor's
   torch pin would conflict.
 - This path leaves both `triton` and `triton-xpu` installed. Option C removes `triton`; a 2-step GRPO run on 2 B60 cards

@@ -32,9 +32,9 @@ else pass "the safety test rejects a bad requirements file (we planted one on pu
 (cd "$ROOT" && python -m pytest -q tests/test_vendor_extras.py >"$T/pos.log" 2>&1) && pass "the safety test accepts the real files" || fail "the safety test accepts the real files" "see -v"; tail -2 "$T/pos.log" | raw
 
 if [ "$R" = 1 ]; then
-  SHA=${VERL_CORE_SHA:-8612d0292c38dbe7b104a8c783594f5c57119fa7}
+  VERL_SPEC=${VERL_SPEC:-verl[verl-core]>=0.10.0}
   F="--extra-index-url https://download.pytorch.org/whl/xpu --extra-index-url https://wheels.vllm.ai/0.34.0/xpu --extra-index-url https://wheels.vllm.ai/xpu --extra-index-url https://vllm-project.github.io/vllm-xpu-kernels/whl"
-  if pip install --dry-run --ignore-installed "verl[verl-core] @ git+https://github.com/verl-project/verl.git@${SHA}" "$ROOT[xpu,vllm-xpu]" $F >"$T/res.log" 2>&1; then
+  if pip install --dry-run --ignore-installed "$VERL_SPEC" "$ROOT[xpu,vllm-xpu]" $F >"$T/res.log" 2>&1; then
     pass "the pinned Intel torch, vLLM and kernels all exist on the real package servers today"; grep '^Would install' "$T/res.log" | tr ' ' '\n' | grep -E '^(torch|vllm|kernels)-' | raw
   else fail "the pins resolve on the real servers" "a pinned version is gone or two pins conflict (see -v)"; tail -5 "$T/res.log" | raw; fi
   if pip install --dry-run --ignore-installed "$ROOT[xpu]" >"$T/nores.log" 2>&1; then fail "without the Intel index pip refuses (so it cannot grab CUDA torch)" "pip succeeded without the flag: it could install the wrong torch"
