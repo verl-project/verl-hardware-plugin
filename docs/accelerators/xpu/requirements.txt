@@ -10,4 +10,4 @@ torch==2.15.0+xpu
 dpctl
 # fsdp_xpu.py loads the XPU flash-attention kernels through the HF kernels hub. transformers declares `kernels` only under
 # an extra, and rejects any version outside this window at import time.
-kernels>=0.16.0,<0.17.0
+kernels>=0.17.0,<0.18.0
