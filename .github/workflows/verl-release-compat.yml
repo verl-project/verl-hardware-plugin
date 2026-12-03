@@ -111,7 +111,8 @@ jobs:
               if requirement.marker is not None and requirement.marker.evaluate({"extra": "dev"}):
                   requirement.marker = None
                   extras.append(str(requirement))
-          subprocess.check_call([sys.executable, "-m", "pip", "install", *extras])
+          # einops is imported by verl.utils.tensor.padding but not declared by verl; tests.yml installs it too.
+          subprocess.check_call([sys.executable, "-m", "pip", "install", *extras, "einops"])
           PY
             python -c 'import pathlib, verl; assert pathlib.Path(verl.__file__).resolve().is_relative_to(pathlib.Path(".upstream/verl").resolve())'
           } 2>&1 | tee .compat-work/install.log
