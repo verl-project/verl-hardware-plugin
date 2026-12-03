@@ -23,7 +23,7 @@ import torch
 from tensordict import TensorDict
 
 from verl.trainer.ppo.core_algos import compute_policy_loss_vanilla
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.utils.losses import ppo_loss
 from verl_hardware_plugin.accelerators.tpu.engines import fused_logprob, graph_trainer_mode
 from verl_hardware_plugin.accelerators.tpu.losses.loss_inputs import _response_gather_index

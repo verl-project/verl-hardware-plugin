@@ -78,7 +78,7 @@ from verl.checkpoint_engine.base import (
     merge_weight_chunks,
     split_weight_chunks,
 )
-from verl.workers.rollout.utils import ensure_async_iterator
+from verl.utils.misc.py_functional import ensure_async_iterator
 
 # MoRI is imported lazily (first prepare()), so registering the engine never loads the MoRI/HIP stack;
 # only its presence is checked here, which lets verl record a missing dependency as an import error.
@@ -289,7 +289,7 @@ class MoriCheckpointEngine(CheckpointEngine):
         self._send_model_type = self._recv_model_type = None
         if export == "shard":
             # imported now rather than on the first received tensor: importing verl's engine package takes seconds
-            from verl.workers.engine.fsdp.utils import unfuse_moe_params
+            from verl.workers.engine.fsdp.utils.fsdp_utils import unfuse_moe_params
 
             self._unfuse_moe_params = unfuse_moe_params
         self._chain_rank: int | None = None  # last position, kept for logs after finalize

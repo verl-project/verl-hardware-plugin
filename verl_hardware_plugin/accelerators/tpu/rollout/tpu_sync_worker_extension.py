@@ -980,7 +980,7 @@ def __getattr__(name: str) -> Any:
     global _VLLM_EXTENSION_CLS
     if name == "vLLMTPUSyncWorkerExtension":
         if _VLLM_EXTENSION_CLS is None:
-            from verl.workers.rollout.vllm_rollout.utils import vLLMColocateWorkerExtension
+            from verl.workers.rollout.vllm.utils.vllm_utils import vLLMColocateWorkerExtension
 
             class vLLMTPUSyncWorkerExtension(TPUSyncWorkerMixin, vLLMColocateWorkerExtension):
                 """vLLM Worker Extension for Google Cloud TPU with tpu-sync P2P weight synchronization."""

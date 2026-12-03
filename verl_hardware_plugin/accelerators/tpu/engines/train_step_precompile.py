@@ -276,7 +276,7 @@ def precompile_engine_train_step(engine: Any, loss_function: Optional[Callable],
     data = build_synthetic_train_batch(
         num_seqs=num_seqs, prompt_len=prompt_len, response_len=response_len, vocab_size=_vocab_size(engine)
     )
-    from verl.utils import tensordict_utils as tu
+    from verl.utils.tensor import tensordict_utils as tu
 
     tu.assign_non_tensor(data, **non_tensor)
 

@@ -37,7 +37,7 @@ from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config import TorchtitanEngineConfig
 from verl_hardware_plugin.accelerators.tpu.device_api import tpu_synchronize
 from verl_hardware_plugin.accelerators.tpu.engines.tpu_model_kernels import bucket_num_sequences, has_64mib_scoped_vmem
@@ -708,7 +708,7 @@ def _tpu_logprobs_chunk_step(
     temperature: float,
 ) -> torch.Tensor:
     """All-gather one static sequence chunk of ``logits_chunk`` (if ``DTensor``) and compute log-probs."""
-    from verl.utils.torch_functional import logprobs_from_logits_naive
+    from verl.utils.tensor.torch_functional import logprobs_from_logits_naive
 
     if isinstance(logits_chunk, DTensor):
         logits_chunk = logits_chunk.full_tensor()
@@ -1763,7 +1763,7 @@ def chunked_entropy_from_hidden_tpu(
     chunk's dot product uses BF16 operands with FP32 accumulation (matching ``_TPUFp32LogitsLinear``); otherwise
     the matmul stays BF16 and entropy is computed in FP32 as on GPU.
     """
-    from verl.utils.torch_functional import entropy_from_logits
+    from verl.utils.tensor.torch_functional import entropy_from_logits
 
     hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
     num_tokens = int(hidden.shape[0])

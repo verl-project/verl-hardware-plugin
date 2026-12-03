@@ -44,7 +44,7 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 
-from verl.utils.device import get_torch_device
+from verl.utils.distributed.device import get_torch_device
 
 
 def _is_on_accelerator(t: torch.Tensor) -> bool:

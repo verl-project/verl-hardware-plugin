@@ -206,6 +206,8 @@ def _module_surface(
     visiting.remove(module)
 
     declared_all = _declared_all(tree.body)
+    if "__getattr__" in bindings and declared_all is not None:
+        bindings.update(declared_all)
     star_exports = {name for name in bindings if not name.startswith("_")}
     if declared_all is not None:
         star_exports &= declared_all

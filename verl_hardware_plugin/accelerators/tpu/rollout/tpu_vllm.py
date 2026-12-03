@@ -34,8 +34,8 @@ import uuid
 import ray
 
 from verl.single_controller.ray import RayResourcePool, ResourcePoolManager
-from verl.utils.device import get_device_name
-from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer, vLLMReplica
+from verl.utils.distributed.device import get_device_name
+from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer, vLLMReplica
 from verl_hardware_plugin.accelerators.tpu.platform_tpu import (
     TPU_V7X_DEVICES_PER_HOST,
     TPU_V7X_PROCESS_BOUNDS,

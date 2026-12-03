@@ -23,7 +23,7 @@ import torch.nn.functional as F
 from tensordict import TensorDict
 from tensordict.tensorclass import NonTensorData, NonTensorStack
 
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.utils.losses import ppo_loss
 from verl_hardware_plugin.accelerators.tpu.device_api import accelerator_is_tpu
 from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (

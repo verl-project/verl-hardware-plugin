@@ -47,7 +47,7 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 _applied = False
 
-_KERNELS_MODULE = "verl.utils.kernel.linear_cross_entropy.triton.lce_cuda"
+_KERNELS_MODULE = "verl.workers.kernel.linear_cross_entropy.triton.lce_cuda"
 _TILED_KERNELS = (
     "efficient_entropy_kernel_general_mainloop",
     "efficient_entropy_backward_kernel_general_d_logits_split_N",
