@@ -309,6 +309,11 @@ class TPUEngineOptions:
             trace and compile the training step on a synthetic micro-batch right after the initial weight sync, while
             the first rollout batch is generated, instead of in the first ``update_actor`` (default: ``False``; see
             ``engines/train_step_precompile.py``). Workers that host a rollout engine skip it.
+        checkpoint_async_mode: TorchTitan DCP ``checkpoint.async_mode`` on the trainer (``"disabled"``, ``"async"``,
+            or ``"async_with_pinned_mem"``). ``"async"`` blocks on device-to-host staging and runs disk writes in the
+            background; ``"async_with_pinned_mem"`` (zero-overhead) overlaps both staging and disk writes with the next
+            training step, waiting for staging before ``optimizer_step`` and before any CPU offload. When unset, falls
+            back to ``VERL_TORCHTITAN_ASYNC_CHECKPOINT`` and ``checkpoint.async_save``.
     """
 
     use_splash_attention: Optional[bool] = None
@@ -356,6 +361,7 @@ class TPUEngineOptions:
     graph_trainer: Optional[dict[str, Any]] = None
     kda_document_budget: Optional[int] = None
     precompile_train_step: Optional[bool] = None
+    checkpoint_async_mode: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.static_micro_batch_num_seqs is not None and (
@@ -413,6 +419,7 @@ _ENGINE_KINDS: dict[str, Any] = {
     "graph_trainer": dict,
     "kda_document_budget": int,
     "precompile_train_step": bool,
+    "checkpoint_async_mode": str,
 }
 assert set(_ENGINE_KINDS) == {f.name for f in dataclasses.fields(TPUEngineOptions)}
 
@@ -422,6 +429,7 @@ _ENGINE_CHOICES: dict[str, tuple[str, ...]] = {
     "context_parallel_gdn_strategy": ("all_to_all", "allgather_reducescatter"),
     "context_parallel_gdn_reduce_dtype": ("float32", "bfloat16"),
     "ep_transport": ("auto", "ring_of_experts", "ragged_all_to_all"),
+    "checkpoint_async_mode": ("disabled", "async", "async_with_pinned_mem"),
 }
 
 # engine_kwargs.tpu.trainer_mode values.
