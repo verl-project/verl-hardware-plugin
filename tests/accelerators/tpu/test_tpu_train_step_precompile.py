@@ -13,7 +13,7 @@ import pytest
 import torch
 
 from tests.accelerators.tpu import test_tpu_graph_trainer_mode as gt
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.utils.losses import ppo_loss
 from verl_hardware_plugin.accelerators.tpu.engines import graph_trainer_mode, train_step_precompile
 from verl_hardware_plugin.accelerators.tpu.engines.train_step_precompile import (

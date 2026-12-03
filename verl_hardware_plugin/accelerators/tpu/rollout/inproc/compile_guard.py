@@ -421,8 +421,8 @@ class LogitsAtLoad:
             rpc(**spec)  # verl's extension method itself
             via = "the worker's monkey_patch_model"
         else:
-            from verl.utils.vllm.patch import patch_vllm_moe_model_weight_loader
-            from verl.workers.rollout.vllm_rollout.utils import monkey_patch_compute_logits
+            from verl.workers.rollout.vllm.utils.patch import patch_vllm_moe_model_weight_loader
+            from verl.workers.rollout.vllm.utils.vllm_utils import monkey_patch_compute_logits
 
             monkey_patch_compute_logits(model, spec["vocab_size"], spec["banned_token_ids"])
             patch_vllm_moe_model_weight_loader(model)

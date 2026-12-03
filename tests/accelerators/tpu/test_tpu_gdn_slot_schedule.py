@@ -19,8 +19,8 @@ import torch
 import torch.distributed as dist
 from tensordict import TensorDict
 
-import verl.utils.torch_functional as verl_F
-from verl.utils import tensordict_utils as tu
+import verl.utils.tensor.torch_functional as verl_F
+from verl.utils.tensor import tensordict_utils as tu
 from verl_hardware_plugin.accelerators.tpu.engines import gdn_slot_schedule, torchtitan_tpu, tpu_model_kernels
 
 

@@ -23,7 +23,7 @@ from safetensors.torch import load_file as load_safetensors_file
 from tensordict import TensorDict
 
 from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config import TorchtitanEngineConfig
 from verl_hardware_plugin.accelerators.tpu.engines.torchtitan_tpu import TorchTitanTPUEngine, write_hf_safetensors
 from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (
@@ -1198,7 +1198,7 @@ def test_fp32_logits_interaction_with_fused_linear_cross_entropy(caplog):
 
 
 def test_chunked_entropy_from_hidden_matches_full_logits():
-    import verl.utils.torch_functional as verl_F
+    import verl.utils.tensor.torch_functional as verl_F
     from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (
         chunked_entropy_from_hidden_tpu,
         fused_entropy_chunk_size,
@@ -1217,7 +1217,7 @@ def test_chunked_entropy_from_hidden_matches_full_logits():
 
 def test_fused_path_entropy_honors_fp32_logits():
     """Both chunked no-grad entropy and differentiated entropy matmul honor fp32_logits=True."""
-    import verl.utils.torch_functional as verl_F
+    import verl.utils.tensor.torch_functional as verl_F
     from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (
         chunked_entropy_from_hidden_tpu,
         fp32_logits_matmul_tpu,
@@ -1253,7 +1253,7 @@ def test_prepare_model_outputs_takes_log_probs_from_the_fused_kernel_on_every_pa
     The reference, old-log-prob (entropy) and update passes then compute log-probs the same way, so an on-policy
     PPO ratio is exactly 1. Entropy honors ``fp32_logits`` on both the chunked no-grad and differentiated paths.
     """
-    import verl.utils.torch_functional as verl_F
+    import verl.utils.tensor.torch_functional as verl_F
     from verl_hardware_plugin.accelerators.tpu.engines import torchtitan_tpu
     from verl_hardware_plugin.accelerators.tpu.options import TPUEngineOptions
 
@@ -1346,7 +1346,7 @@ def test_offload_and_reload_tpu_model_reuses_cached_cpu_copy_for_frozen_models(t
 
 
 def test_compute_tpu_logprobs_chunked_matches_naive_and_propagates_grad():
-    from verl.utils.torch_functional import logprobs_from_logits_naive
+    from verl.utils.tensor.torch_functional import logprobs_from_logits_naive
     from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import compute_tpu_logprobs_chunked
 
     torch.manual_seed(0)

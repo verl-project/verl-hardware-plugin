@@ -26,7 +26,7 @@ import ray.util.scheduling_strategies  # noqa: F401  (tpu_vllm reaches it throug
 # Import before any test patches sys.modules, so mock.patch.dict never evicts it.
 from verl_hardware_plugin.accelerators.tpu.rollout import tpu_vllm_patches
 
-VAS = "verl.workers.rollout.vllm_rollout.vllm_async_server"
+VAS = "verl.workers.rollout.vllm.vllm_async_server"
 
 
 class _FakeHttpServer:
@@ -44,7 +44,7 @@ class _FakeHttpServer:
         return "ran"
 
     def _get_worker_extension_cls(self):
-        return "verl.workers.rollout.vllm_rollout.utils.vLLMColocateWorkerExtension"
+        return "verl.workers.rollout.vllm.utils.vllm_utils.vLLMColocateWorkerExtension"
 
 
 class _FakeReplica:
@@ -115,11 +115,11 @@ def test_vllm_loader_defers_off_tpu_and_picks_tpu_replica_on_tpu():
     with mock.patch.dict(RolloutReplicaRegistry._registry, {"vllm": lambda: sentinel_upstream}):
         register_rollout()
 
-        with mock.patch("verl.utils.device.get_resource_name", return_value="GPU"):
+        with mock.patch("verl.utils.distributed.device.get_resource_name", return_value="GPU"):
             assert RolloutReplicaRegistry.get("vllm") is sentinel_upstream
 
         with (
-            mock.patch("verl.utils.device.get_resource_name", return_value="TPU"),
+            mock.patch("verl.utils.distributed.device.get_resource_name", return_value="TPU"),
             mock.patch.dict(sys.modules, {"verl_hardware_plugin.accelerators.tpu.rollout.tpu_vllm": fake_tpu_module}),
         ):
             assert RolloutReplicaRegistry.get("vllm") is sentinel_tpu
@@ -150,7 +150,7 @@ def test_server_engine_kwargs_disable_sleep_mode_and_keep_mp_executor(tpu_vllm):
 
 
 def test_server_worker_extension_defers_to_upstream(tpu_vllm):
-    upstream_cls = "verl.workers.rollout.vllm_rollout.utils.vLLMColocateWorkerExtension"
+    upstream_cls = "verl.workers.rollout.vllm.utils.vllm_utils.vLLMColocateWorkerExtension"
     server = tpu_vllm.TPUvLLMHttpServer()
     assert server._get_worker_extension_cls() == upstream_cls  # no rollout config
     for backend in ("ray-plasma-store", "tpu"):  # "tpu": former name of ray-plasma-store

@@ -21,8 +21,8 @@ import torch
 from torch.distributed.tensor import DTensor, Shard
 from torch.distributed.tensor.placement_types import _StridedShard
 
-from verl.utils.debug import log_gpu_memory_usage
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
+from verl.utils.profiler.performance import log_gpu_memory_usage
 from verl_hardware_plugin.accelerators.tpu.rollout.moe_weights import (
     EP_EXPERT_TENSORS,
     FP8_MOE_DTYPE,

@@ -179,7 +179,7 @@ def install_local_device_count():
 
 def install_worker_setup():
     """Install process-group preparation before verl caches the initializer."""
-    from verl.utils import distributed
+    from verl.utils.distributed import distributed
 
     for name in ("initialize_global_process_group", "initialize_global_process_group_ray"):
         original = getattr(distributed, name)

@@ -78,7 +78,7 @@ def test_monkey_patch_model_is_frozen_once_the_mask_went_in_at_load(monkeypatch)
     from vllm.v1.serial_utils import run_method
     from vllm.v1.worker.worker_base import WorkerWrapperBase
 
-    from verl.workers.rollout.vllm_rollout.utils import vLLMColocateWorkerExtension as Ext
+    from verl.workers.rollout.vllm.utils.vllm_utils import vLLMColocateWorkerExtension as Ext
     from verl_hardware_plugin.accelerators.tpu.rollout.inproc import compile_guard as cg
 
     logits = cg.LogitsAtLoad()

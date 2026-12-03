@@ -66,7 +66,7 @@ def collect_requirements(plugin_root: Path) -> list[Requirement]:
                         if alias.asname:
                             module_aliases[alias.asname] = alias.name
         for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and isinstance(node.ctx, ast.Load):
                 module = module_aliases.get(node.value.id)
                 if module:
                     requirements.add(Requirement(source, node.lineno, module, node.attr))
@@ -206,6 +206,8 @@ def _module_surface(
     visiting.remove(module)
 
     declared_all = _declared_all(tree.body)
+    if "__getattr__" in bindings and declared_all is not None:
+        bindings.update(declared_all)
     star_exports = {name for name in bindings if not name.startswith("_")}
     if declared_all is not None:
         star_exports &= declared_all

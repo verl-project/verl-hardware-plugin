@@ -50,7 +50,7 @@ def _wait_for_import(name: str) -> None:
         pass
 
 
-_DISPATCH_MODULE = "verl.utils.kernel.linear_cross_entropy.triton.lce_kernel"
+_DISPATCH_MODULE = "verl.workers.kernel.linear_cross_entropy.triton.lce_kernel"
 _DISPATCH_FUNCTION = "_get_backend_kernels"
 
 

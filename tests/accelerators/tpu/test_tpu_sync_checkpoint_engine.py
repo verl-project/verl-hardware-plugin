@@ -634,9 +634,9 @@ def fake_tpu_sync(monkeypatch):
 @pytest.fixture
 def worker_ext(fake_tpu_sync, monkeypatch):
     """Imports ``tpu_sync_worker_extension`` against a stubbed upstream worker extension."""
-    utils = ModuleType("verl.workers.rollout.vllm_rollout.utils")
+    utils = ModuleType("verl.workers.rollout.vllm.utils.vllm_utils")
     utils.vLLMColocateWorkerExtension = _WorkerExtensionBase  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "verl.workers.rollout.vllm_rollout.utils", utils)
+    monkeypatch.setitem(sys.modules, "verl.workers.rollout.vllm.utils.vllm_utils", utils)
     # vLLM's mp workers are not Ray processes: the extension takes its bind address from vLLM.
     network_utils = ModuleType("vllm.utils.network_utils")
     network_utils.get_ip = lambda: "10.0.0.1"  # type: ignore[attr-defined]

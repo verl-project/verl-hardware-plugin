@@ -165,7 +165,7 @@ def test_launcher_selects_maxtext(fake_primus, tmp_path):
 def test_hydra_groups_compose_with_verl(fake_primus):
     hydra = pytest.importorskip("hydra")
     import verl
-    from verl.utils.config import omega_conf_to_dataclass
+    from verl.utils.misc.config import omega_conf_to_dataclass
     from verl_hardware_plugin.accelerators.rocm.hydra_searchpath import register_search_path
     from verl_hardware_plugin.accelerators.rocm.primus.maxtext.config import MaxTextActorConfig, MaxTextEngineConfig
 
@@ -197,14 +197,9 @@ def test_hydra_groups_compose_with_verl(fake_primus):
 
 
 def test_detach_worker_gets_maxtext_handlers():
-    separation = pytest.importorskip("verl.experimental.separation.engine_workers")
-    from types import SimpleNamespace
+    from verl_hardware_plugin.accelerators.rocm.primus.maxtext.engine import _MaxTextEngine
 
-    from verl_hardware_plugin.accelerators.rocm.primus.maxtext.engine import install_detach_handlers
-
-    install_detach_handlers()
-    worker = SimpleNamespace(_strategy_handlers=None, config=SimpleNamespace(actor=SimpleNamespace(strategy="maxtext")))
-    save, restore = separation.DetachActorWorker._get_strategy_handlers(worker)
-    assert save(None) is None
+    engine = _MaxTextEngine.__new__(_MaxTextEngine)
+    assert engine.save_model_to_cpu() is None
     with pytest.raises(NotImplementedError, match="parameter_sync_step=1"):
-        restore(None, None)
+        engine.restore_model_from_cpu(None)

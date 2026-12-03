@@ -25,7 +25,7 @@ class _FakeHttpServer:
 @pytest.fixture
 def neuron_vllm():
     """Exercise our server hooks without importing or starting a vLLM engine."""
-    server_module = "verl.workers.rollout.vllm_rollout.vllm_async_server"
+    server_module = "verl.workers.rollout.vllm.vllm_async_server"
     target = "verl_hardware_plugin.accelerators.neuron.rollout.vllm_neuron"
     upstream = ModuleType(server_module)
     upstream.vLLMHttpServer = _FakeHttpServer

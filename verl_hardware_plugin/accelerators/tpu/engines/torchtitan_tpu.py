@@ -54,27 +54,27 @@ from torch.distributed.tensor.experimental._context_parallel._load_balancer impo
 
 from verl.trainer.config import CheckpointConfig
 from verl.trainer.ppo.core_algos import agg_loss
-from verl.utils import tensordict_utils as tu
-from verl.utils import torch_functional as verl_F
 from verl.utils.dataset.dataset_utils import DatasetPadMode
-from verl.utils.debug import log_gpu_memory_usage
-from verl.utils.device import get_device_id, get_device_name
-from verl.utils.fsdp_utils import (
+from verl.utils.distributed.determinism import enable_full_determinism
+from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.logger.metric import AggregationType, Metric
+from verl.utils.profiler.performance import log_gpu_memory_usage
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor import torch_functional as verl_F
+from verl.utils.tensor.model import extract_multi_modal_inputs
+from verl.utils.tensor.padding import no_padding_2_padding
+from verl.utils.tensor.torch_functional import logprobs_from_logits_naive
+from verl.workers.config import HFModelConfig, TorchtitanEngineConfig, TorchtitanOptimizerConfig
+from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
+from verl.workers.engine.fsdp.utils.fsdp_utils import (
     load_fsdp_optimizer,
     offload_fsdp_optimizer,
 )
-from verl.utils.metric import AggregationType, Metric
-from verl.utils.model import extract_multi_modal_inputs
-from verl.utils.torch_functional import logprobs_from_logits_naive
-from verl.workers.config import HFModelConfig, TorchtitanEngineConfig, TorchtitanOptimizerConfig
-from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
 from verl.workers.engine.utils import (
     detach_tree,
-    enable_full_determinism,
     postprocess_batch_func,
     prepare_micro_batches,
 )
-from verl.workers.utils.padding import no_padding_2_padding
 from verl_hardware_plugin.accelerators.tpu.engines import (
     gdn_slot_schedule,
     graph_trainer_mode,

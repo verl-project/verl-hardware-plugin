@@ -82,7 +82,7 @@ def ray_actor(monkeypatch):
 
     monkeypatch.setattr(ray, "is_initialized", lambda: state["initialized"])
     monkeypatch.setattr(ray, "get_runtime_context", _get_runtime_context)
-    monkeypatch.setattr("verl.utils.device.get_resource_name", lambda: "GPU")
+    monkeypatch.setattr("verl.utils.distributed.device.get_resource_name", lambda: "GPU")
 
     for key, val in {
         "WORLD_SIZE": "2",
@@ -265,7 +265,7 @@ def test_in_flight_fallback_never_resolves_get_platform(ray_actor, recorder, mon
         raise AssertionError("in-flight fallback must not resolve get_platform()")
 
     monkeypatch.setattr(patch, "_xpu_selected", _must_not_be_called)
-    monkeypatch.setattr("verl.utils.device.get_resource_name", _must_not_be_called)
+    monkeypatch.setattr("verl.utils.distributed.device.get_resource_name", _must_not_be_called)
     monkeypatch.setenv("VERL_PLATFORM", "intel")
 
     original_env_keys = Worker.env_keys.__func__

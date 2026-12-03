@@ -36,7 +36,7 @@ from verl_hardware_plugin.accelerators.tpu.weight_sync import (  # noqa: E402
 )
 from verl_hardware_plugin.accelerators.tpu.weight_sync import tpu_sync_parity as parity  # noqa: E402
 
-ASS = "verl.workers.rollout.sglang_rollout.async_sglang_server"
+ASS = "verl.workers.rollout.sglang.async_sglang_server"
 
 
 class _ConfigObj(dict):
@@ -233,12 +233,12 @@ def test_sglang_loader_defers_off_tpu_and_calls_upstream_before_tpu_replica():
         register_rollout()
         upstream_loader.assert_not_called()
 
-        with mock.patch("verl.utils.device.get_resource_name", return_value="GPU"):
+        with mock.patch("verl.utils.distributed.device.get_resource_name", return_value="GPU"):
             assert RolloutReplicaRegistry.get("sglang") is sentinel_upstream
         upstream_loader.assert_called_once_with()
 
         with (
-            mock.patch("verl.utils.device.get_resource_name", return_value="TPU"),
+            mock.patch("verl.utils.distributed.device.get_resource_name", return_value="TPU"),
             mock.patch.dict(sys.modules, {"verl_hardware_plugin.accelerators.tpu.rollout.tpu_sglang": fake_tpu_module}),
         ):
             assert RolloutReplicaRegistry.get("sglang") is sentinel_tpu
