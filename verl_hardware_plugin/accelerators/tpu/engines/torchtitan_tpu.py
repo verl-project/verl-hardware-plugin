@@ -2631,6 +2631,55 @@ class TorchTitanTPUEngine(BaseEngine):
         lr = self.lr_scheduler.schedulers[0].get_last_lr()[0]
         return lr
 
+    def _snapshot_parameters(self) -> list[dict[str, torch.nn.Parameter]]:
+        """Named parameters of every model part, with FSDP2 groups resharded so the local shards are read."""
+        parameters = []
+        for part in self.module:
+            # A forward-only pass can leave child FSDP2 groups unsharded even after the root resharded.
+            for submodule in part.modules():
+                if isinstance(submodule, FSDPModule):
+                    submodule.reshard()
+            parameters.append(dict(part.named_parameters()))
+        return parameters
+
+    def save_model_to_cpu(self) -> list[dict[str, tuple[torch.Tensor, Any]]]:
+        """Copy the local parameter shards of every model part to CPU.
+
+        ``DetachActorWorker`` (V1 ``separate_async`` decoupled PPO with ``parameter_sync_step > 1``) stashes the
+        policy with this and restores it with :meth:`restore_model_from_cpu`. FP32 masters and optimizer states are
+        not part of the snapshot: the swap only changes the weights used by forward passes.
+        """
+        snapshot = []
+        with tpu_eager_mode_context(self._tpu_eager_mode):
+            for parameters in self._snapshot_parameters():
+                part_snapshot = {}
+                for name, param in parameters.items():
+                    local = param._local_tensor if isinstance(param, DTensor) else param
+                    spec = param._spec if isinstance(param, DTensor) else None
+                    part_snapshot[name] = (local.detach().to("cpu", copy=True), spec)
+                snapshot.append(part_snapshot)
+        return snapshot
+
+    @torch.no_grad()
+    def restore_model_from_cpu(self, saved_state: list[dict[str, tuple[torch.Tensor, Any]]]) -> None:
+        """Copy a :meth:`save_model_to_cpu` snapshot back into the parameters in place.
+
+        In-place copies keep the parameter objects (and the programs compiled against them) valid.
+        """
+        with tpu_eager_mode_context(self._tpu_eager_mode):
+            for parameters, part_snapshot in zip(self._snapshot_parameters(), saved_state, strict=True):
+                if parameters.keys() != part_snapshot.keys():
+                    raise ValueError("CPU model snapshot does not match the model's parameter names")
+                for name, param in parameters.items():
+                    saved, spec = part_snapshot[name]
+                    current_spec = param._spec if isinstance(param, DTensor) else None
+                    if current_spec != spec:
+                        raise ValueError(f"CPU model snapshot sharding changed for {name}")
+                    local = param._local_tensor if isinstance(param, DTensor) else param
+                    if local.shape != saved.shape or local.dtype != saved.dtype:
+                        raise ValueError(f"CPU model snapshot shape or dtype changed for {name}")
+                    local.copy_(saved.to(local.device))
+
     def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True):
         """Move model and/or optimizer to CPU or accelerator."""
         super().to(device=device, model=model, optimizer=optimizer, grad=grad)
