@@ -1549,6 +1549,124 @@ def test_build_vllm_layout_export_follows_vllm_fusion_not_a_table():
         vllm_layout.build_vllm_layout_export(list(weights.items()), {}, bad, 2)
 
 
+def test_build_vllm_layout_export_sharded_fused_with_gather():
+    """Sharded fused parameters use ``gather`` when F != TP or KV heads are replicated, re-shard back to 1/F when
+    divisible (else emit full), and skip ``gather`` on the F == TP fast path."""
+    weights = _trainer_weights()
+    gate, up = weights[LAYER + "mlp.gate_proj.weight"], weights[LAYER + "mlp.up_proj.weight"]
+    q, k, v = (weights[n] for n in QKV)
+
+    def make_gather(full_by_local: dict[int, torch.Tensor]):
+        calls: list[tuple[int, int]] = []
+
+        def gather(local: torch.Tensor, num_shards: int, shard_index: int) -> torch.Tensor:
+            calls.append((num_shards, shard_index))
+            return full_by_local[local.data_ptr()]
+
+        return gather, calls
+
+    # 1. F == TP (2 == 2), kv_replicas == 1: fast local path must not call gather.
+    params_eq = {
+        LAYER + "mlp.gate_up_proj.weight": vllm_layout.VllmParam(
+            (HIDDEN, 2 * INTERMEDIATE // 2),
+            "torch.bfloat16",
+            True,
+            (LAYER + "mlp.gate_proj.weight", LAYER + "mlp.up_proj.weight"),
+            (INTERMEDIATE, INTERMEDIATE),
+        ),
+    }
+    local_g, local_u = gate.chunk(2)[0], up.chunk(2)[0]
+    gather_eq, calls_eq = make_gather({local_g.data_ptr(): gate, local_u.data_ptr(): up})
+    export_eq = vllm_layout.build_vllm_layout_export(
+        [(LAYER + "mlp.gate_proj.weight", local_g), (LAYER + "mlp.up_proj.weight", local_u)],
+        {LAYER + "mlp.gate_proj.weight": (2, 0), LAYER + "mlp.up_proj.weight": (2, 0)},
+        params_eq,
+        tp_size=2,
+        gather=gather_eq,
+    )
+    assert calls_eq == []
+    assert export_eq.shards[LAYER + "mlp.gate_up_proj.weight"] == (2, 0, 1)
+
+    # 2. F=4 != TP=2, flipped gate_up_proj: gathers per source, re-shards back to 4 blocks on dim 1.
+    rank_blocks = []
+    for f_rank in range(4):
+        lg, lu = gate.chunk(4)[f_rank], up.chunk(4)[f_rank]
+        g_fn, calls = make_gather({lg.data_ptr(): gate, lu.data_ptr(): up})
+        exp = vllm_layout.build_vllm_layout_export(
+            [(LAYER + "mlp.gate_proj.weight", lg), (LAYER + "mlp.up_proj.weight", lu)],
+            {LAYER + "mlp.gate_proj.weight": (4, f_rank), LAYER + "mlp.up_proj.weight": (4, f_rank)},
+            params_eq,
+            tp_size=2,
+            gather=g_fn,
+        )
+        assert len(calls) == 2
+        assert exp.shards[LAYER + "mlp.gate_up_proj.weight"] == (4, f_rank, 1)
+        rank_blocks.append(dict(exp.weights)[LAYER + "mlp.gate_up_proj.weight"])
+    expected_global = torch.cat([torch.cat([gate.chunk(2)[r], up.chunk(2)[r]]) for r in range(2)]).T
+    assert torch.equal(torch.cat(rank_blocks, dim=1), expected_global)
+
+    # 3. F=2 != TP=4 with kv_replicas=2 (TP > KV_HEADS): gathers q/k/v and re-shards back to 2 blocks on dim 1.
+    tp = 4
+    local_rows = Q_ROWS // tp + 2 * KV_ROWS // KV_HEADS
+    params_qkv = {
+        LAYER + "self_attn.qkv_proj.weight": vllm_layout.VllmParam(
+            (HIDDEN, local_rows), "torch.bfloat16", True, tuple(QKV), (Q_ROWS, KV_ROWS, KV_ROWS), kv_replicas=2
+        ),
+    }
+    qkv_blocks = []
+    for f_rank in range(2):
+        lq, lk, lv = q.chunk(2)[f_rank], k.chunk(2)[f_rank], v.chunk(2)[f_rank]
+        g_fn, calls = make_gather({lq.data_ptr(): q, lk.data_ptr(): k, lv.data_ptr(): v})
+        exp = vllm_layout.build_vllm_layout_export(
+            list(zip(QKV, (lq, lk, lv), strict=True)),
+            {n: (2, f_rank) for n in QKV},
+            params_qkv,
+            tp_size=tp,
+            gather=g_fn,
+        )
+        assert len(calls) == 3
+        assert exp.shards[LAYER + "self_attn.qkv_proj.weight"] == (2, f_rank, 1)
+        qkv_blocks.append(dict(exp.weights)[LAYER + "self_attn.qkv_proj.weight"])
+    expected_qkv = torch.cat(
+        [torch.cat([q.chunk(tp)[r], k.chunk(KV_HEADS)[r // 2], v.chunk(KV_HEADS)[r // 2]]) for r in range(tp)]
+    ).T
+    assert torch.equal(torch.cat(qkv_blocks, dim=1), expected_qkv)
+
+
+@pytest.mark.parametrize("fsdp,tp", [(4, 2), (2, 4)])
+def test_receive_into_vllm_fsdp_ne_tp_end_to_end(fake_tpu_sync, worker_ext, monkeypatch, fsdp, tp):
+    """With a distributed gather hook, ``receive_into_vllm=auto`` binds vLLM's parameters directly (no staging) even
+    when FSDP != TP or TP > KV_HEADS (replicated GQA KV heads)."""
+    weights = _trainer_weights()
+    models = [_FakeVllmModel(tp, flip_linears=True) for _ in range(tp)]
+    samplers = [_make_sampler(worker_ext, rank, tp, model) for rank, model in enumerate(models)]
+    engines = [_trainer_engine(rank, verify_parity=True) for rank in range(fsdp)]
+
+    def fake_gather(local_tensor: torch.Tensor, num_shards: int, shard_index: int) -> torch.Tensor:
+        assert num_shards == fsdp
+        for full in weights.values():
+            if full.ndim == local_tensor.ndim and full.shape[0] == local_tensor.shape[0] * fsdp:
+                if torch.equal(full.chunk(fsdp, dim=0)[shard_index], local_tensor):
+                    return full
+        raise AssertionError(f"Could not match local shard {tuple(local_tensor.shape)} on rank {shard_index}")
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(tpu_sync_engine.TPUSyncCheckpointEngine, "_gather_fsdp_shard", staticmethod(fake_gather))
+
+    manager, _ = _make_manager(
+        engines, lambda rank: _LocalShardWeights(weights, rank, fsdp), samplers, [], verify_parity=True
+    )
+    asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=1))
+
+    for rank, model in enumerate(models):
+        _assert_state(model, _expected_vllm_state(weights, rank, tp, flip_linears=True))
+    for sampler, model in zip(samplers, models, strict=True):
+        assert sampler._tpu_sync_bound_names == set(VLLM_PARAMS)
+        assert {t.data_ptr() for t in sampler._tpu_sync_ws.tensors} == {
+            p.data_ptr() for n, p in model.state_dict().items() if n in VLLM_PARAMS
+        }
+
+
 def test_describe_vllm_params_reports_vllm_fusion_sources(fake_tpu_sync, worker_ext):
     """The rollout reports each fused parameter's HF sources, output sizes and KV replication from the vLLM model
     (``packed_modules_mapping`` + the fused module), so the trainer needs no model knowledge."""

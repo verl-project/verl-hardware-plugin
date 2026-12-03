@@ -552,8 +552,11 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
             self._vllm_tp_size = int(published["tp_size"])
             self._vllm_params = {name: VllmParam.from_dict(d) for name, d in published["params"].items()}
         assert self._vllm_tp_size is not None
+        gather = self._gather_fsdp_shard if torch.distributed.is_initialized() else None
         try:
-            export = build_vllm_layout_export(valid_weights, self._shard_info, self._vllm_params, self._vllm_tp_size)
+            export = build_vllm_layout_export(
+                valid_weights, self._shard_info, self._vllm_params, self._vllm_tp_size, gather=gather
+            )
         except VllmLayoutError as err:
             if auto:
                 logger.info(
@@ -570,6 +573,21 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
             f"({len(export.shards)} sharded, TP={self._vllm_tp_size})"
         )
         return export.weights
+
+    @staticmethod
+    def _gather_fsdp_shard(local_tensor: torch.Tensor, num_shards: int, shard_index: int) -> torch.Tensor:
+        """All-gathers a dim-0 FSDP shard across the trainer world group."""
+        world_size = torch.distributed.get_world_size()
+        rank = torch.distributed.get_rank()
+        if num_shards != world_size or shard_index != rank:
+            raise VllmLayoutError(
+                f"FSDP shard ({num_shards}, {shard_index}) does not match trainer world group "
+                f"(world_size={world_size}, rank={rank})"
+            )
+        local_contig = local_tensor.contiguous()
+        gathered = local_contig.new_empty((local_contig.size(0) * num_shards, *local_contig.shape[1:]))
+        torch.distributed.all_gather_into_tensor(gathered, local_contig)
+        return gathered
 
     async def _create_and_register(self, valid_weights: list[tuple[str, torch.Tensor]]) -> None:
         """(Re)creates the WeightSynchronizer over ``valid_weights`` and registers it with the controller."""
