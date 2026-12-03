@@ -319,7 +319,52 @@ trainer and the rollout replicas on separate hosts is experimental; see
 [Run the trainer and rollout on separate hosts](#run-the-trainer-and-rollout-on-separate-hosts-experimental).
 
 We use CPU sampling because vLLM-Neuron's current on-device sampler limits
-sampling to at most 256 candidates, even with `top_k: -1`.
+sampling to at most 256 candidates, even with `top_k: -1`. Speculative
+decoding is the exception; see below.
+
+### Speculative decoding (experimental)
+
+Dense Qwen3 rollout can use a DFlash or EAGLE-3 draft model (`method: dflash`
+or `method: eagle3`). Pass vLLM's speculative configuration through the
+rollout engine arguments:
+
+```yaml
+actor_rollout_ref:
+  rollout:
+    calculate_log_probs: false
+    top_k: 256
+    engine_kwargs:
+      vllm:
+        speculative_config:
+          method: dflash
+          model: /path/to/draft
+          num_speculative_tokens: 15
+```
+
+The plugin then switches this rollout to vLLM-Neuron's on-device sampler and
+rejection sampler, because the CPU sampler cannot verify draft tokens. This
+differs from the default rollout in two ways:
+
+- **At most 256 candidates.** The on-device sampler keeps at most 256
+  candidates per token. Set `top_k` between 1 and 256 for sampled requests
+  (training and, when `val_kwargs.do_sample` is true, validation). The
+  plugin rejects `top_k: -1` instead of capping it silently. Greedy requests
+  (temperature 0) are unaffected.
+- **No rollout log-probabilities.** The rejection sampler returns token ids
+  only. Keep `calculate_log_probs: false`; the actor computes the GRPO log
+  probabilities. Requests that ask for log-probabilities fail.
+
+Speculative decoding does not otherwise change the sampling distribution. At
+each draft position the rejection sampler accepts the draft token with its
+target probability and otherwise samples from the target distribution without
+it, so every emitted token follows the target distribution; the draft only sets
+how many positions one step advances.
+
+Set `method` explicitly. The plugin fails at startup for other speculative
+methods and for verl's MTP rollout. vLLM-Neuron also limits DFlash to
+`max_num_seqs * (num_speculative_tokens + 1) <= 256`. The pinned vLLM-Neuron
+release's on-device top-p filter drops the token that crosses `top_p`, unlike
+vLLM's sampler, so keep `top_p: 1.0` with speculative decoding.
 
 ### Launch and inspect the run
 
