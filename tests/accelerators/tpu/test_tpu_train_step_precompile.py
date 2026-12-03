@@ -78,9 +78,8 @@ def _precompile_engine(padded_len=48, **tpu):
     model = gt._TinyLM()
     engine = gt._graph_engine(model, padded_len)
     engine._graph_trainer_mode = True
-    engine._tpu_options = gt._options(
-        trainer_mode="graph_trainer", static_micro_batch_len=padded_len, precompile_train_step=True, **tpu
-    )
+    tpu.setdefault("static_micro_batch_len", padded_len)
+    engine._tpu_options = gt._options(trainer_mode="graph_trainer", precompile_train_step=True, **tpu)
     engine.module = [model]
     engine.model_config = SimpleNamespace(hf_config=SimpleNamespace(vocab_size=100, hidden_size=16))  # _TinyLM's
     engine.trainer.ntokens_seen = 7
@@ -405,3 +404,53 @@ def test_worker_method_is_registered_non_blocking():
     method = engine_workers.ActorRolloutRefWorker.precompile_train_step
     attrs = getattr(method, MAGIC_ATTR)
     assert attrs["blocking"] is False
+
+
+def test_precompile_multi_tier_compiles_all_tiers_largest_first_and_restores_on_failure():
+    engine, model, zero_calls = _precompile_engine(static_micro_batch_len=None, static_micro_batch_lens=[48, 64])
+    engine._graph_trainer_traced_lens = set()
+
+    def _tier_inputs(micro_batch):
+        ids = micro_batch["input_ids"].values()
+        n = int(ids.numel())
+        padded = 48 if n <= 48 else 64
+        pad = padded - n
+        input_ids = torch.cat([ids, torch.zeros(pad, dtype=ids.dtype)])
+        positions = torch.cat([micro_batch["position_ids"].values(), torch.zeros(pad, dtype=torch.int64)])
+        labels = torch.cat([torch.roll(ids, -1), torch.zeros(pad, dtype=ids.dtype)])
+        return (
+            input_ids,
+            {"positions": positions},
+            {},
+            {"labels": labels, "orig_seq_len": n, "padded_seq_len": padded},
+        )
+
+    engine.prepare_model_inputs = _tier_inputs
+    result = precompile_engine_train_step(engine, _loss_fn(), non_tensor=_non_tensor(max_token_len_per_gpu=64))
+    assert result["status"] == "ok", result
+    assert result["padded_lens"] == [48, 64]
+    # Largest tier (64) compiled before smaller tier (48)
+    assert [shape for shape, _ in engine.trainer.calls] == [(64,), (48,)]
+    assert engine._graph_trainer_traced_lens == {48, 64}
+    assert all(p.grad is None for p in model.parameters())
+    assert len(zero_calls) == 3  # once before each of 2 tiers + once in finally
+
+    # Failure during second tier restores untraced state cleanly
+    engine2, model2, _ = _precompile_engine(static_micro_batch_len=None, static_micro_batch_lens=[48, 64])
+    engine2._graph_trainer_traced_lens = set()
+    engine2.prepare_model_inputs = _tier_inputs
+    calls = {"n": 0}
+    orig_fbs = engine2.trainer.forward_backward_step
+
+    def _fail_second(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("tier-2 boom")
+        return orig_fbs(**kwargs)
+
+    engine2.trainer.forward_backward_step = _fail_second
+    res2 = precompile_engine_train_step(engine2, _loss_fn(), non_tensor=_non_tensor(max_token_len_per_gpu=64))
+    assert res2["status"] == "failed" and "tier-2 boom" in res2["error"]
+    assert engine2._graph_trainer_traced_lens == set()
+    assert engine2._graph_trainer_traced_len is None
+    assert all(p.grad is None for p in model2.parameters())

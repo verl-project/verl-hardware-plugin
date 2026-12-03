@@ -1208,6 +1208,7 @@ class TorchTitanTPUEngine(BaseEngine):
             )
         self._graph_policy_loss_config: Optional[graph_trainer_mode.GraphPolicyLossConfig] = None
         self._graph_trainer_traced_len: Optional[int] = None
+        self._graph_trainer_traced_lens: set[int] = set()
         # trainer_mode=graph_trainer with kda: the Tokamax KDA document budget pinned on the first step.
         self._kda_pinned_budget: Optional[int] = None
         registry_params = inspect.signature(model_module.model_registry).parameters
@@ -2204,18 +2205,36 @@ class TorchTitanTPUEngine(BaseEngine):
         cp_enabled = parallel_dims is not None and bool(getattr(parallel_dims, "cp_enabled", False))
         cp_size = int(parallel_dims.cp) if (parallel_dims is not None and cp_enabled) else 1
         full_padded_len = local_padded_len * cp_size
-        if (
-            self._graph_trainer_traced_len is not None
-            and local_padded_len != self._graph_trainer_traced_len
-            and train_step_precompile.reset_provisional_trace(
-                self, f"padded length {self._graph_trainer_traced_len} -> {local_padded_len}"
-            )
-        ):
-            self._ensure_graph_policy_loss(self._graph_step_loss_function, micro_batch)
-        if self._graph_trainer_traced_len is None:
+        configured_tiers = graph_trainer_mode.configured_static_micro_batch_lens(self._tpu_options)
+        traced_lens = getattr(self, "_graph_trainer_traced_lens", None)
+        if traced_lens is None:
+            traced_lens = set()
+            self._graph_trainer_traced_lens = traced_lens
+        if len(configured_tiers) > 1:
+            cfg = getattr(self, "engine_config", None)
+            bucket_sz = get_tpu_seq_bucket_size(cfg) if cfg is not None else 1
+            allowed_full_lens = {bucket_length(t, bucket_sz) for t in configured_tiers}
+            if full_padded_len not in allowed_full_lens:
+                allowed_local_lens = {t // cp_size for t in allowed_full_lens}
+                raise graph_trainer_mode.shape_change_error(allowed_local_lens, local_padded_len)
+            traced_lens.add(local_padded_len)
             self._graph_trainer_traced_len = local_padded_len
-        elif local_padded_len != self._graph_trainer_traced_len:
-            raise graph_trainer_mode.shape_change_error(self._graph_trainer_traced_len, local_padded_len)
+        else:
+            if (
+                self._graph_trainer_traced_len is not None
+                and local_padded_len != self._graph_trainer_traced_len
+                and train_step_precompile.reset_provisional_trace(
+                    self, f"padded length {self._graph_trainer_traced_len} -> {local_padded_len}"
+                )
+            ):
+                self._ensure_graph_policy_loss(self._graph_step_loss_function, micro_batch)
+                traced_lens = set()
+                self._graph_trainer_traced_lens = traced_lens
+            if self._graph_trainer_traced_len is None:
+                self._graph_trainer_traced_len = local_padded_len
+            elif local_padded_len != self._graph_trainer_traced_len:
+                raise graph_trainer_mode.shape_change_error(self._graph_trainer_traced_len, local_padded_len)
+            traced_lens.add(local_padded_len)
 
         old_log_probs, advantages, loss_mask = graph_trainer_mode.pack_rl_loss_targets(micro_batch, full_padded_len)
         slot_src_cpu = output_args.get("gdn_slot_src_cpu")

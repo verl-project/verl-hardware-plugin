@@ -22,7 +22,9 @@ optimizer, LR scheduler, chunked optimizer step, grad clipping and the tpu-sync 
 * Several micro-batches per mini-batch: ``TpuGraphTrainer`` adds each micro-batch's gradients to ``param.grad``.
   Every micro-batch loss is normalized by the mini-batch's global token count, as in the eager engine, so the sum is
   the mini-batch's token mean.
-* One sequence shape (``static_micro_batch_len``), traced once (TODO-2: cache one graph per bucket length).
+* One sequence shape (``static_micro_batch_len``) or a small set of coarse tiers (``static_micro_batch_lens``,
+  e.g. ``[20480, 32768]``), with one traced/compiled executable cached per ``(slot_len, seq_len)`` while sharing
+  ``param.grad`` accumulation across tiers.
 
 Loss scaling: verl's ``token-mean`` loss is ``sum(pg * mask) / global_tokens * dp_size`` and the eager engine scales
 it by ``1 / dp_size`` before ``backward()`` because SimpleFSDP's reduce-scatter sums gradients. The graph loss is
@@ -37,7 +39,7 @@ import inspect
 import logging
 import math
 import os
-from typing import Any, Callable
+from typing import Any, Callable, Collection
 
 import torch
 from tensordict import TensorDict
@@ -55,11 +57,24 @@ TPU_COMPILE_MODE = "aot_fx_trace"
 # Static sequence-count grid for traced sequence-level rollout correction (rollout_rs / sequence rollout_is).
 MAX_PACKED_SEQS = 128
 
-_TODO_2 = "graph_trainer mode traces one sequence shape and cannot retrace (TODO-2: one traced graph per bucket length)"
+_TODO_2 = (
+    "graph_trainer mode traces fixed sequence shapes (configure static_micro_batch_len or coarse "
+    "static_micro_batch_lens tiers)"
+)
+_MAX_RECOMMENDED_TIERS = 4
 _TODO_3 = (
     "graph_trainer mode has no forward-only path yet (TODO-3): run with algorithm.rollout_correction.bypass_mode=True "
     "(old_log_probs = rollout log-probs) and the KL loss off, and keep trainer_mode=eager_blocks on the reference model"
 )
+
+
+def configured_static_micro_batch_lens(options: TPUEngineOptions) -> tuple[int, ...]:
+    """Sorted positive static micro-batch token tiers configured on ``options``."""
+    if options.static_micro_batch_lens:
+        return tuple(int(x) for x in options.static_micro_batch_lens)
+    if options.static_micro_batch_len:
+        return (int(options.static_micro_batch_len),)
+    return ()
 
 
 def is_graph_trainer_mode(options: TPUEngineOptions) -> bool:
@@ -71,38 +86,48 @@ def forward_only_error() -> NotImplementedError:
     return NotImplementedError(f"forward_only / infer_batch: {_TODO_3}")
 
 
-def shape_change_error(traced_len: int, padded_len: int) -> RuntimeError:
+def shape_change_error(traced_len: int | Collection[int], padded_len: int) -> RuntimeError:
+    if isinstance(traced_len, int):
+        return RuntimeError(
+            f"{_TODO_2}: traced with {traced_len} packed tokens, got {padded_len}. Raise "
+            "engine_kwargs.tpu.static_micro_batch_len to at least the largest micro-batch "
+            "(e.g. ppo_max_token_len_per_gpu)."
+        )
+    allowed = sorted(int(x) for x in traced_len)
     return RuntimeError(
-        f"{_TODO_2}: traced with {traced_len} packed tokens, got {padded_len}. Raise "
-        "engine_kwargs.tpu.static_micro_batch_len to at least the largest micro-batch (e.g. ppo_max_token_len_per_gpu)."
+        f"{_TODO_2}: padded length {padded_len} is not in configured tiers {allowed}. Raise the largest tier in "
+        "engine_kwargs.tpu.static_micro_batch_lens to at least the largest micro-batch "
+        "(e.g. ppo_max_token_len_per_gpu)."
     )
 
 
 def validate_graph_trainer_engine(
     engine_config: Any, options: TPUEngineOptions, *, use_simple_fsdp: bool, tpu_kernels: frozenset[str]
 ) -> None:
-    """Raises ``ValueError`` listing every setting Phase 1 of ``trainer_mode=graph_trainer`` does not support."""
+    """Raises ``ValueError`` listing every setting ``trainer_mode=graph_trainer`` does not support."""
     # TODO: drop checks here as follow-ups land:
     # - forward_only (TODO-3): once TorchTitan's graph trainer can trace a forward-only log-prob step.
-    # - static_micro_batch_len (TODO-2): once the traced step is cached per sequence shape (TorchTitan / plugin).
-    # - pipeline / context / tensor parallel sizes: once the graph-trainer path supports and is validated with them.
-    # - gdn_row_slot_len: once the traced step restores the packed token order (gdn_contig_src) before the LM head
-    #   and traces with the shim row length set to the slot length (see _packed_stream_as_one_row).
+    # - pipeline / tensor parallel sizes: once the graph-trainer path supports and is validated with them.
     # use_simple_fsdp and param_offload stay: the graph trainer shards with SimpleFSDP and holds the live parameters.
     errors = []
+    tiers = configured_static_micro_batch_lens(options)
     if getattr(engine_config, "forward_only", False):
         errors.append(f"it trains actors only, but this engine is forward_only ({_TODO_3})")
     if not use_simple_fsdp:
         errors.append(
             "it needs engine_kwargs.tpu.use_simple_fsdp=True (TorchTitan's graph trainer shards with SimpleFSDP)"
         )
-    if options.static_micro_batch_lens and len(options.static_micro_batch_lens) > 1:
-        errors.append(
-            f"static_micro_batch_lens={list(options.static_micro_batch_lens)} has multiple tiers ({_TODO_2}); "
-            "use a single static_micro_batch_len"
+    if not tiers:
+        errors.append(f"it needs engine_kwargs.tpu.static_micro_batch_len or static_micro_batch_lens ({_TODO_2})")
+    if len(tiers) > 1 and (options.graph_trainer or {}).get("optimizer_compile") == "in_graph":
+        errors.append("multi-tier static_micro_batch_lens does not support graph_trainer.optimizer_compile='in_graph'")
+    if len(tiers) > _MAX_RECOMMENDED_TIERS:
+        logger.warning(
+            "trainer_mode=graph_trainer: static_micro_batch_lens=%s has %d tiers; each tier traces and compiles "
+            "its own whole-step graph. Prefer 2-3 coarse tiers (e.g. [20480, 32768]).",
+            list(tiers),
+            len(tiers),
         )
-    elif not options.static_micro_batch_len and not options.static_micro_batch_lens:
-        errors.append(f"it needs engine_kwargs.tpu.static_micro_batch_len ({_TODO_2})")
     if options.use_fused_linear_cross_entropy is False:
         errors.append(
             "it needs engine_kwargs.tpu.use_fused_linear_cross_entropy=True (the non-fused log-prob path "
@@ -128,17 +153,12 @@ def validate_graph_trainer_engine(
             errors.append("precompile_train_step with the Tokamax KDA kernels needs kda_document_budget")
         if (options.graph_trainer or {}).get("optimizer_compile") == "in_graph":
             errors.append("precompile_train_step does not support graph_trainer.optimizer_compile='in_graph'")
-    single_static_len = options.static_micro_batch_len or (
-        options.static_micro_batch_lens[0]
-        if options.static_micro_batch_lens and len(options.static_micro_batch_lens) == 1
-        else None
-    )
-    if options.gdn_row_slot_len and single_static_len:
-        if int(single_static_len) % int(options.gdn_row_slot_len) != 0:
-            errors.append(
-                f"static_micro_batch_len={single_static_len} must be a multiple of "
-                f"gdn_row_slot_len={options.gdn_row_slot_len}"
-            )
+    if options.gdn_row_slot_len and tiers:
+        bad_tiers = [t for t in tiers if t % int(options.gdn_row_slot_len) != 0]
+        if bad_tiers:
+            label = "static_micro_batch_len" if len(tiers) == 1 else "static_micro_batch_lens"
+            bad_val = bad_tiers[0] if len(bad_tiers) == 1 else bad_tiers
+            errors.append(f"{label}={bad_val} must be a multiple of gdn_row_slot_len={options.gdn_row_slot_len}")
     if errors:
         raise ValueError("engine_kwargs.tpu.trainer_mode=graph_trainer: " + "; ".join(errors))
 
@@ -309,14 +329,21 @@ def build_rl_graph_trainer(config: Any, *, row_slot_len: int | None = None) -> A
         def __init__(self, cfg: Any) -> None:
             super().__init__(cfg)
             self.active_slot_len: int | None = shim_len
-            self._slot_cache: dict[int | None, tuple[Any, Any]] = {}
+            self._slot_cache: dict[tuple[int | None, int | None], tuple[Any, Any]] = {}
 
         def _make_fx_forward_backward_step(self, *args: Any, **kwargs: Any) -> torch.Tensor:
             cur_slot = self.active_slot_len
-            self._traced_step, self._graph_runner = self._slot_cache.get(cur_slot, (None, None))
+            inputs = kwargs.get("inputs")
+            if inputs is None and len(args) >= 2:
+                inputs = args[1]
+            if isinstance(inputs, tuple) and inputs:
+                inputs = inputs[0]
+            cur_seq_len = int(inputs.shape[-1]) if isinstance(inputs, torch.Tensor) and inputs.ndim >= 1 else None
+            cache_key = (cur_slot, cur_seq_len)
+            self._traced_step, self._graph_runner = self._slot_cache.get(cache_key, (None, None))
             with _packed_stream_as_one_row(cur_slot):
                 out = super()._make_fx_forward_backward_step(*args, **kwargs)
-            self._slot_cache[cur_slot] = (self._traced_step, self._graph_runner)
+            self._slot_cache[cache_key] = (self._traced_step, self._graph_runner)
             return out
 
     return _RLTpuGraphTrainer(config)
