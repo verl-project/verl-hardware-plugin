@@ -66,7 +66,7 @@ def collect_requirements(plugin_root: Path) -> list[Requirement]:
                         if alias.asname:
                             module_aliases[alias.asname] = alias.name
         for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and isinstance(node.ctx, ast.Load):
+            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) and isinstance(node.value, ast.Name):
                 module = module_aliases.get(node.value.id)
                 if module:
                     requirements.add(Requirement(source, node.lineno, module, node.attr))
