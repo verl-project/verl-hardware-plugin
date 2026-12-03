@@ -3757,3 +3757,36 @@ def test_pr170_cp_layer_transforms_and_torchtitan_dual_layout(monkeypatch):
     with graph_trainer_mode._packed_stream_as_one_row():
         pass
     set_unflatten_fn.assert_called_once_with(None)
+
+
+def test_save_and_restore_model_to_cpu_round_trips_the_policy_in_place():
+    """DetachActorWorker's CPU snapshot hooks (verl#8978) restore the stashed weights into the same parameters."""
+    engine = object.__new__(TorchTitanTPUEngine)
+    engine._tpu_eager_mode = None
+    parts = [torch.nn.Linear(4, 3).to(torch.bfloat16), torch.nn.Linear(3, 2)]
+    engine.module = parts
+    params_before = [dict(part.named_parameters()) for part in parts]
+    original = [{name: p.detach().clone() for name, p in part.named_parameters()} for part in parts]
+
+    snapshot = engine.save_model_to_cpu()
+    assert [set(s) for s in snapshot] == [{"weight", "bias"}, {"weight", "bias"}]
+    assert all(t.device.type == "cpu" and spec is None for s in snapshot for t, spec in s.values())
+
+    with torch.no_grad():
+        for part in parts:
+            for p in part.parameters():
+                p.add_(1.0)
+    engine.restore_model_from_cpu(snapshot)
+
+    for part, before, expected in zip(parts, params_before, original, strict=True):
+        for name, p in part.named_parameters():
+            assert p is before[name]
+            assert p.dtype == expected[name].dtype
+            torch.testing.assert_close(p.detach(), expected[name], rtol=0, atol=0)
+
+    with pytest.raises(ValueError, match="parameter names"):
+        engine.restore_model_from_cpu([{"weight": snapshot[0]["weight"]}, snapshot[1]])
+    bad = [dict(snapshot[0]), snapshot[1]]
+    bad[0]["weight"] = (snapshot[0]["weight"][0].float(), None)
+    with pytest.raises(ValueError, match="shape or dtype"):
+        engine.restore_model_from_cpu(bad)
