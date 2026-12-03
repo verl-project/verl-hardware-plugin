@@ -37,6 +37,7 @@ from .checkpoint import NeuronCheckpointManager
 from .compat import configure_torch_compile_for_neuron
 from .config import NeuronTorchtitanEngineConfig
 from .lora import AdapterGather, adapter_tensors, converter_config, disabled_adapters, lora_spec
+from .seq_buckets import resolve_seq_ladder, seq_width_for
 from .tensor_parallel import token_statistics
 
 _actor_engine: TorchTitanNeuronEngineWithLMHead | None = None
@@ -168,8 +169,10 @@ class TorchTitanNeuronEngineWithLMHead(TorchTitanEngineWithLMHead):
         for field in ("num_attention_heads", "num_key_value_heads", "vocab_size", "intermediate_size"):
             if getattr(model_config.hf_config, field) % engine_config.tensor_parallel_size:
                 raise ValueError(f"Trainium requires {field} divisible by tensor_parallel_size")
+        self.seq_ladder = resolve_seq_ladder(engine_config)
         if engine_config.use_torch_compile:
-            configure_torch_compile_for_neuron(2 * model_config.hf_config.num_hidden_layers + 8)
+            layers = model_config.hf_config.num_hidden_layers
+            configure_torch_compile_for_neuron((2 * layers + 8) * len(self.seq_ladder))
         parallel_dims = None
         if engine_config.forward_only and _actor_engine is not None:
             dimensions = (
@@ -254,8 +257,9 @@ class TorchTitanNeuronEngineWithLMHead(TorchTitanEngineWithLMHead):
     @snapshot_memory_on_error
     def forward_step(self, micro_batch, loss_function, forward_only):
         pad_token_id = int(tu.get_non_tensor_data(micro_batch, "pad_token_id", 0))
+        longest = int(micro_batch["input_ids"].offsets().diff().max())
         inputs, positions, labels, offsets = padded_inputs(
-            micro_batch["input_ids"], self.engine_config.max_seq_len, pad_token_id
+            micro_batch["input_ids"], seq_width_for(self.seq_ladder, longest), pad_token_id
         )
         device = self.trainer.device
         inputs, positions, labels = inputs.to(device), positions.to(device), labels.to(device)

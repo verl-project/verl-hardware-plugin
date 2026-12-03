@@ -33,6 +33,7 @@ def test_forward_preserves_loss_autograd_and_row_boundaries(monkeypatch):
 
     engine = SimpleNamespace(
         engine_config=SimpleNamespace(max_seq_len=8, log_prob_chunk_size=0),
+        seq_ladder=(8,),
         trainer=SimpleNamespace(device="cpu"),
         model_forward_step=forward,
         get_data_parallel_group=lambda: None,

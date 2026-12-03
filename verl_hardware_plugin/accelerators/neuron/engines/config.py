@@ -22,6 +22,10 @@ class NeuronTorchtitanEngineConfig(TorchtitanEngineConfig):
     # The fused wqkv state-dict hook gathers each layer's full wqkv on every rank; disable for large models.
     fuse_qkv: bool = True
     log_prob_chunk_size: int = 2048
+    # Narrower frames a micro-batch may pad to instead of max_seq_len, which is always the top rung.
+    # "" keeps the single frame, "auto" derives power-of-two rungs, or give a comma list. Each rung
+    # compiles its own graph per gradient mode, so prefer a few rungs near the median row.
+    seq_buckets: str = ""
 
     def __post_init__(self):
         EngineConfig.__post_init__(self)
