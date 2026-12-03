@@ -3,19 +3,23 @@
 
     python scripts/check_extras_metadata.py dist/verl_hardware_plugin-*.whl
 
-For every extra mapped in pyproject.toml ([tool.setuptools.dynamic.optional-dependencies]) the wheel metadata must list
-exactly the requirements written in that extra's file(s). So a backend can change its pins freely; this check only fails
-when the wheel and the files disagree, when a backend has no extra, or when a requirements file holds something pip cannot
-use in an extra (an option line such as --extra-index-url).
+For every extra mapped in pyproject.toml ([tool.setuptools.dynamic.optional-dependencies]) the wheel metadata must
+list exactly the requirements written in that extra's file(s). So a backend can change its pins freely; this check only
+fails when the wheel and the files disagree, when a backend has no extra, or when a requirements file holds something
+pip cannot use in an extra (an option line such as --extra-index-url).
 """
 
 import pathlib
 import sys
-import tomllib
 import zipfile
 from email.parser import Parser
 
 from packaging.requirements import Requirement
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
