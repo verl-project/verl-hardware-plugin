@@ -94,13 +94,24 @@ def test_cpu_buckets_are_host_uint8_and_registered(engine_cls, monkeypatch):
     assert engine.agent.register_memory.call_count == 2
 
 
-def test_cuda_bucket_path_reports_cupy_is_missing(core, monkeypatch):
+def test_cupy_stand_in_is_safe_to_introspect(core):
+    """Ray workers walk sys.modules and read __file__; the stand-in must look like an empty module."""
+    xne._ensure_cupy_stub()
+    stub = sys.modules["cupy"]
+    assert getattr(stub, "__file__", None) is None
+    assert not hasattr(stub, "zeros")
+    for name, module in list(sys.modules.items()):
+        getattr(module, "__file__", None)  # must never raise, for any module including the stand-in
+        getattr(module, "__spec__", None)
+
+
+def test_cuda_bucket_path_without_cupy_fails_clearly(core, monkeypatch):
     monkeypatch.setattr(torch, "xpu", MagicMock(), raising=False)
     module_cls = xne.build_engine_class()
     base = module_cls.__mro__[1]
     monkeypatch.setattr(sys.modules[CORE], "NixlAgent", MagicMock())
     engine = base(bucket_size=4096, device="cuda")  # verl's own class, bypassing the translation
-    with pytest.raises(ImportError, match="cupy"):
+    with pytest.raises(AttributeError, match="cupy"):
         engine.prepare()
 
 

@@ -20,7 +20,7 @@ What it changes, and nothing else:
   ``engine_kwargs``) becomes ``"cpu"``, i.e. pinned host buckets that NIXL registers
   as DRAM. ``"xpu"`` is honoured when asked for explicitly. ``VERL_XPU_NIXL_DEVICE``
   (``cpu`` or ``xpu``) overrides both.
-- ``cupy`` is replaced by a stub that raises only if the CUDA bucket path is used.
+- ``cupy`` is replaced by an empty stand-in module so verl's module-level import succeeds.
 - ``torch.cuda.synchronize`` inside the verl engine module is routed to
   ``torch.xpu.synchronize``.
 - ``build_topology`` slices the rollout agents off first. verl's version uses negative
@@ -81,10 +81,16 @@ def resolve_device(requested: Optional[str]) -> str:
 
 
 class _MissingCupy(types.ModuleType):
-    """Stands in for ``cupy`` so verl's module-level import succeeds; raises on use."""
+    """Stands in for ``cupy`` so verl's module-level import succeeds.
+
+    It behaves like an empty module: every attribute lookup raises ``AttributeError``. Raising anything
+    else breaks code that walks ``sys.modules`` and reads ``__file__`` or probes with ``hasattr``
+    (Ray workers do). The CUDA bucket path cannot be reached through the XPU engine, which maps
+    ``device="cuda"`` to ``"cpu"``; verl's own engine would fail there with a missing ``cupy.zeros``.
+    """
 
     def __getattr__(self, name):
-        raise ImportError(f"cupy.{name} is only used for CUDA buckets; this host has no CUDA (use device='cpu')")
+        raise AttributeError(f"module 'cupy' has no attribute {name!r} (cupy is CUDA-only; this host has no CUDA)")
 
 
 class _CudaShim:

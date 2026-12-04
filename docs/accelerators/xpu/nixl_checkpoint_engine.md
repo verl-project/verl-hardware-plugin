@@ -16,7 +16,7 @@ verl's engine imports `cupy` at module level, defaults its buckets to `device="c
 |---|---|
 | `device="cuda"` (engine default, or set in `engine_kwargs`) | `cpu`: pinned host buckets, registered with NIXL as host memory |
 | `device="xpu"` set explicitly | kept; see below |
-| module-level `import cupy` | replaced by a stub that raises only if the CUDA bucket path is used |
+| module-level `import cupy` | replaced by an empty stand-in module (every attribute lookup raises `AttributeError`), so the import succeeds and introspection of `sys.modules` still works |
 | `torch.cuda.synchronize()` | `torch.xpu.synchronize()` |
 | `build_topology` with one rollout worker | rollout agents are sliced off first; verl's negative offsets return the whole list when there is a single worker |
 
