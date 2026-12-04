@@ -2567,6 +2567,32 @@ def test_resolve_tpu_model_kernels(monkeypatch):
         resolve("qwen3_5", "bogus")
 
 
+def test_override_imports_gdn_fused_chunk_size(monkeypatch):
+    """``engine_kwargs.tpu.gdn_fused_chunk_size`` swaps the KDA override for torchtitan's fused conv1d + GDN one."""
+    from verl_hardware_plugin.accelerators.tpu.engines import tpu_model_kernels as kernels_mod
+
+    fake_reg = SimpleNamespace(TOKAMAX_GATED_DELTA_OVERRIDE="kda_override")
+    monkeypatch.setattr(kernels_mod, "_qwen3_5_config_registry", lambda: fake_reg)
+    with_kda = frozenset({"moe", "kda", "lce"})
+    fused = "torchtitan.experiments.tpu.qwen3_5.tokamax_gated_delta.tokamax_fused_gdn_kernel"
+
+    # Default is unchanged: the Mosaic KDA override with kda, nothing without.
+    assert kernels_mod.override_imports(with_kda) == ["kda_override"]
+    assert kernels_mod.override_imports(with_kda, gdn_fused_chunk_size=None) == ["kda_override"]
+    assert kernels_mod.override_imports(frozenset({"moe", "lce"})) == []
+
+    assert kernels_mod.override_imports(with_kda, gdn_fused_chunk_size=64) == [fused]
+    assert kernels_mod.override_imports(with_kda, gdn_fused_chunk_size=128) == [f"{fused}_128"]
+
+    # Set without kda (e.g. model_kernels excludes it): fail instead of silently ignoring the option.
+    for kernels in (frozenset({"moe", "lce"}), frozenset()):
+        with pytest.raises(ValueError, match="gdn_fused_chunk_size=128 replaces the kda kernel"):
+            kernels_mod.override_imports(kernels, gdn_fused_chunk_size=128)
+    for bad in (32, True):
+        with pytest.raises(ValueError, match="gdn_fused_chunk_size must be one of"):
+            kernels_mod.override_imports(with_kda, gdn_fused_chunk_size=bad)
+
+
 def _fake_torchtitan_moe_modules() -> dict[str, types.ModuleType]:
     """Stand-ins for torchtitan's MoE config classes and TPU MoE converters (fields as in torchtitan ``ea7fec0f``)."""
 

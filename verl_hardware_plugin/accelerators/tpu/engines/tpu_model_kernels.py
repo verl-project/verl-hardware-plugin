@@ -467,8 +467,36 @@ def model_setup(torchtitan_name: str, hf_config: Any) -> Optional[ModelSetup]:
     return next((setup for setup in _MODEL_SETUPS if setup.matches(torchtitan_name, hf_config)), None)
 
 
-def override_imports(kernels: frozenset[str]) -> list[str]:
-    """torchtitan ``override.imports`` of ``kernels``: Tokamax's GatedDeltaNet kernel for ``kda``."""
+# TorchTitan's fused conv1d + GatedDeltaNet overrides (``tokamax.ops.gated_delta_net``,
+# google-pytorch/torchtitan#272) by chunk size, selected by ``engine_kwargs.tpu.gdn_fused_chunk_size``.
+_FUSED_GDN_OVERRIDES = {
+    64: "torchtitan.experiments.tpu.qwen3_5.tokamax_gated_delta.tokamax_fused_gdn_kernel",
+    128: "torchtitan.experiments.tpu.qwen3_5.tokamax_gated_delta.tokamax_fused_gdn_kernel_128",
+}
+
+
+def override_imports(kernels: frozenset[str], gdn_fused_chunk_size: Optional[int] = None) -> list[str]:
+    """torchtitan ``override.imports`` of ``kernels``: Tokamax's GatedDeltaNet kernel for ``kda``.
+
+    ``gdn_fused_chunk_size`` (``engine_kwargs.tpu.gdn_fused_chunk_size``, 64 or 128) selects TorchTitan's fused
+    conv1d + GatedDeltaNet override with that chunk size instead of the Mosaic KDA kernels.
+
+    Raises:
+        ValueError: if ``gdn_fused_chunk_size`` is set but ``kernels`` has no ``kda`` (it would be ignored), or is
+            not a supported chunk size.
+    """
+    if gdn_fused_chunk_size is not None:
+        if "kda" not in kernels:
+            raise ValueError(
+                f"engine_kwargs.tpu.gdn_fused_chunk_size={gdn_fused_chunk_size!r} replaces the kda kernel, but the "
+                f"model's TPU kernels {sorted(kernels)} do not include kda (check engine_kwargs.tpu.model_kernels)"
+            )
+        if isinstance(gdn_fused_chunk_size, bool) or gdn_fused_chunk_size not in _FUSED_GDN_OVERRIDES:
+            raise ValueError(
+                f"engine_kwargs.tpu.gdn_fused_chunk_size must be one of {sorted(_FUSED_GDN_OVERRIDES)}, "
+                f"got {gdn_fused_chunk_size!r}"
+            )
+        return [_FUSED_GDN_OVERRIDES[gdn_fused_chunk_size]]
     if "kda" not in kernels:
         return []
     return [_qwen3_5_config_registry().TOKAMAX_GATED_DELTA_OVERRIDE]

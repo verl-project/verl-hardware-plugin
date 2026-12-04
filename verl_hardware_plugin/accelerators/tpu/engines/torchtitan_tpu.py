@@ -1479,7 +1479,9 @@ class TorchTitanTPUEngine(BaseEngine):
             if parallelism.tensor_parallel_degree > 1:
                 raise ValueError("fuse_gdn_projections does not support tensor parallelism")
             gdn_slot_schedule.enable_fused_gdn_projections(self.config.model_spec.model)
-        for override_import in tpu_model_kernels.override_imports(self._tpu_kernels):
+        for override_import in tpu_model_kernels.override_imports(
+            self._tpu_kernels, gdn_fused_chunk_size=tpu_options.gdn_fused_chunk_size
+        ):
             if override_import not in self.config.override.imports:
                 self.config.override.imports.append(override_import)
         self._bin_slot_len = int(os.environ.get("VERL_TPU_BIN_SLOT_LEN", "0") or 0)

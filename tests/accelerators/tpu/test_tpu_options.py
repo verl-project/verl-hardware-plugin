@@ -140,6 +140,21 @@ def test_loss_row_bucketing_and_static_micro_batch_num_seqs_options():
             TPUEngineOptions(static_micro_batch_num_seqs=bad_direct)  # type: ignore[arg-type]
 
 
+def test_gdn_fused_chunk_size_option():
+    assert get_tpu_engine_options(_cfg()).gdn_fused_chunk_size is None
+    assert get_tpu_engine_options(_cfg({"gdn_fused_chunk_size": 64})).gdn_fused_chunk_size == 64
+    assert get_tpu_engine_options(_cfg({"gdn_fused_chunk_size": "128"})).gdn_fused_chunk_size == 128
+    assert TPUEngineOptions(gdn_fused_chunk_size=128).gdn_fused_chunk_size == 128
+
+    for bad in (32, 256, 0, -64, "abc", "64.0", True, False):
+        with pytest.raises(ValueError, match="gdn_fused_chunk_size"):
+            get_tpu_engine_options(_cfg({"gdn_fused_chunk_size": bad}))
+
+    for bad_direct in (32, 100, True):
+        with pytest.raises(ValueError, match=r"engine_kwargs\.tpu\.gdn_fused_chunk_size must be one of \(64, 128\)"):
+            TPUEngineOptions(gdn_fused_chunk_size=bad_direct)  # type: ignore[arg-type]
+
+
 def test_legacy_field_and_env_still_work_with_a_warning(monkeypatch, caplog):
     legacy = _cfg(use_torch_compile=True, use_splash_attention=None, use_simple_fsdp=False, tpu_eager_mode=None)
     with caplog.at_level(logging.WARNING, logger=tpu_options.__name__):

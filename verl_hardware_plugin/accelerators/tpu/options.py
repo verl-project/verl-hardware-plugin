@@ -51,6 +51,8 @@ TPU_ENGINE_KWARGS_KEY = "tpu"
 TPU_SYNC_DEFAULT_PARALLELISM = 8
 # Consecutive tensors per transfer stage of the controller, unless engine_kwargs.tpu-sync.group_size overrides it.
 TPU_SYNC_DEFAULT_GROUP_SIZE = 16
+# Chunk sizes of TorchTitan's fused conv1d + GatedDeltaNet override (engine_kwargs.tpu.gdn_fused_chunk_size).
+GDN_FUSED_CHUNK_SIZES = (64, 128)
 
 _warned: set[str] = set()
 
@@ -276,6 +278,11 @@ class TPUEngineOptions:
             ``tensor_parallel_size == 1``, contiguous CP layout (no ``headtail`` balancer), and any configured
             ``static_micro_batch_len`` / ``static_log_prob_micro_batch_len`` to be ``>= gdn_auto_row_slot_len`` and
             divisible by ``gdn_auto_row_slot_len``.
+        gdn_fused_chunk_size: With the ``kda`` model kernel, use TorchTitan's fused conv1d + GatedDeltaNet override
+            (``tokamax.ops.gated_delta_net``, ``google-pytorch/torchtitan#272``) with this chunk size (``64`` or
+            ``128``) instead of the Mosaic KDA kernels (default: unset, Mosaic KDA kernels). Fails loudly if the model
+            has no ``kda`` kernel. The fused op keeps more forward residuals per GatedDeltaNet layer, so lower
+            ``graph_trainer.save_last_n_layers.gated_delta`` (e.g. ``1``) to keep peak HBM in check.
         fuse_gdn_projections: Set ``fuse_input_projections=True`` on every GatedDeltaNet config in ``model_spec.model``
             before build (``google-pytorch/torchtitan#216``), fusing the six bias-free input projections into one
             matmul (default: unset, off). Requires ``tensor_parallel_size == 1`` (``TP == 1``) and fails loudly if TP is
@@ -347,6 +354,7 @@ class TPUEngineOptions:
     moe_native_weight_layout: Optional[bool] = None
     cp_full_positions: Optional[bool] = None
     gdn_auto_row_slot_len: Optional[int] = None
+    gdn_fused_chunk_size: Optional[int] = None
     fuse_gdn_projections: Optional[bool] = None
     sort_micro_batches_by_slot: Optional[bool] = None
     static_log_prob_micro_batch_len: Optional[int] = None
@@ -364,6 +372,13 @@ class TPUEngineOptions:
             raise ValueError(
                 f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.static_micro_batch_num_seqs must be >= 1, "
                 f"got {self.static_micro_batch_num_seqs!r}"
+            )
+        if self.gdn_fused_chunk_size is not None and (
+            isinstance(self.gdn_fused_chunk_size, bool) or self.gdn_fused_chunk_size not in GDN_FUSED_CHUNK_SIZES
+        ):
+            raise ValueError(
+                f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.gdn_fused_chunk_size must be one of {GDN_FUSED_CHUNK_SIZES}, "
+                f"got {self.gdn_fused_chunk_size!r}"
             )
 
 
@@ -404,6 +419,7 @@ _ENGINE_KINDS: dict[str, Any] = {
     "moe_native_weight_layout": bool,
     "cp_full_positions": bool,
     "gdn_auto_row_slot_len": int,
+    "gdn_fused_chunk_size": int,
     "fuse_gdn_projections": bool,
     "sort_micro_batches_by_slot": bool,
     "static_log_prob_micro_batch_len": int,
