@@ -1,0 +1,70 @@
+name: Extras
+
+# Guards `pip install "verl-hardware-plugin[<backend>]"`: the built wheel carries one extra per backend, and the XPU pins
+# still resolve against the real indexes. Runs only when something that feeds the extras changes.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - pyproject.toml
+      - requirements-dev.txt
+      - requirements-inproc-test.txt
+      - scripts/check_extras_metadata.py
+      - "docs/accelerators/*/requirements*.txt"
+      - .github/workflows/extras.yml
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 1" # weekly: catches an index that dropped a pinned wheel
+
+permissions:
+  contents: read
+
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install build twine
+          python -m build
+          twine check dist/*
+
+      - name: Wheel metadata matches each backend's requirements file
+        # Generic: every backend has an extra, and each extra lists exactly what its own file says. No backend's pins
+        # are written here, so a backend changes its pins without touching this workflow.
+        run: |
+          python -m pip install packaging
+          python scripts/check_extras_metadata.py dist/*.whl
+
+  resolve-xpu:
+    # Resolves the XPU pins (torch, vllm, kernels, dpctl) against download.pytorch.org and wheels.vllm.ai without
+    # installing them, so a pin that no index serves any more fails here and not on a user's machine.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # verl 0.9.x on PyPI pins transformers<5.11 while vLLM 0.34.0 needs >=5.16.1; verl 0.10.0 (2026-12-03) allows both.
+      VERL_SPEC: verl[verl-core]>=0.10.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve .[xpu,vllm-xpu]
+        run: |
+          python -m pip install --upgrade pip
+          pip install --dry-run --ignore-installed \
+            "${VERL_SPEC}" ".[xpu,vllm-xpu]" \
+            --extra-index-url https://download.pytorch.org/whl/xpu \
+            --extra-index-url https://wheels.vllm.ai/0.34.0/xpu \
+            --extra-index-url https://wheels.vllm.ai/xpu \
+            --extra-index-url https://vllm-project.github.io/vllm-xpu-kernels/whl

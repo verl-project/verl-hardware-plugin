@@ -12,21 +12,27 @@ license = {text = "Apache-2.0"}
 dependencies = [
     "verl>=0.9.0",
 ]
-
-[project.optional-dependencies]
-dev = [
-    "orjson>=3.9",
-    "pytest>=8.2",  # importorskip(exc_type=...)
-    "pyzmq",  # ROCm MoRI checkpoint engine tests
-]
-# The in-process (colocated) TPU rollout's CPU tests (tests/accelerators/tpu/inproc/); without them the tests that
-# need them are skipped. They run vLLM on its CPU platform (VLLM_TARGET_DEVICE=cpu).
-inproc-test = [
-    "vllm==0.32.0",
-]
+# Extras are read from one requirements file per backend, kept next to that backend's install guide in
+# docs/accelerators/<backend>/, so each backend owns its own dependencies.
+dynamic = ["optional-dependencies"]
 
 [project.entry-points."verl.plugins"]
 hardware = "verl_hardware_plugin"
+
+[tool.setuptools.dynamic.optional-dependencies]
+xpu = {file = ["docs/accelerators/xpu/requirements.txt"]}
+enflame = {file = ["docs/accelerators/enflame/requirements.txt"]}
+iluvatar = {file = ["docs/accelerators/iluvatar/requirements.txt"]}
+metax = {file = ["docs/accelerators/metax/requirements.txt"]}
+mlu = {file = ["docs/accelerators/mlu/requirements_mlu.txt"]}
+musa = {file = ["docs/accelerators/musa/requirements.txt"]}
+supa = {file = ["docs/accelerators/supa/requirements.txt"]}
+tpu = {file = ["docs/accelerators/tpu/requirements.txt"]}
+rocm = {file = ["docs/accelerators/rocm/requirements.txt"]}
+neuron = {file = ["docs/accelerators/neuron/requirements.txt"]}
+vllm-xpu = {file = ["docs/accelerators/xpu/requirements-vllm.txt"]}
+dev = {file = ["requirements-dev.txt"]}
+inproc-test = {file = ["requirements-inproc-test.txt"]}
 
 [tool.setuptools.packages.find]
 include = ["verl_hardware_plugin*"]

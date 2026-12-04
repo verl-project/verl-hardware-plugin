@@ -1,0 +1,3 @@
+# The in-process (colocated) TPU rollout's CPU tests (tests/accelerators/tpu/inproc/); without them the tests that
+# need them are skipped. They run vLLM on its CPU platform (VLLM_TARGET_DEVICE=cpu).
+vllm==0.32.0
