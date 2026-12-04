@@ -263,6 +263,21 @@ def test_policy_loss_spec_reads_and_checks_the_actor_config():
         )
 
 
+def test_graph_policy_loss_passes_lce_fwd_block_sizes():
+    """``engine_kwargs.tpu.lce_fwd_block_sizes`` reaches the fused log-prob kernel as ``fwd_block_sizes``."""
+    hidden_states, weight_t, target_ids = torch.randn(8, 2048), torch.randn(2048, 1280), torch.randint(0, 1280, (8,))
+    loss_config = graph_trainer_mode.GraphPolicyLossConfig(0.2, 0.28, 3.0, temperature=1.0)
+    for fwd_block_sizes, expected in ((None, None), ((1024, 2048, 2560), (1024, 2048, 2560))):
+        loss_fn = graph_trainer_mode.GraphPolicyLoss(
+            loss_config, frozenset({"lce"}), lce_fwd_block_sizes=fwd_block_sizes
+        )
+        with mock.patch.object(fused_logprob, "fused_linear_logprobs_tpu", return_value=torch.zeros(8)) as fused:
+            loss_fn.log_probs((hidden_states, weight_t), target_ids)
+        kwargs = fused.call_args.kwargs
+        assert kwargs.get("fwd_block_sizes") == expected
+        assert (kwargs["b_block_size"], kwargs["h_block_size"], kwargs["v_block_size"]) == (1024, 2048, 640)
+
+
 def test_graph_policy_loss_matches_verl_vanilla_ppo():
     """Traced loss x dp_size == verl's token-mean vanilla PPO loss, and so are its gradients."""
     torch.manual_seed(0)

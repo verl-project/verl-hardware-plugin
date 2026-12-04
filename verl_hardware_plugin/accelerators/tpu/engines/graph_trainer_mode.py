@@ -37,7 +37,7 @@ import inspect
 import logging
 import math
 import os
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 import torch
 from tensordict import TensorDict
@@ -585,11 +585,17 @@ class GraphPolicyLoss:
     """
 
     def __init__(
-        self, config: GraphPolicyLossConfig, tpu_kernels: frozenset[str] = frozenset(), cp_group: Any = None
+        self,
+        config: GraphPolicyLossConfig,
+        tpu_kernels: frozenset[str] = frozenset(),
+        cp_group: Any = None,
+        lce_fwd_block_sizes: Optional[tuple[int, int, int]] = None,
     ) -> None:
         self.config = config
         self.tpu_kernels = tpu_kernels
         self.cp_group = cp_group
+        # engine_kwargs.tpu.lce_fwd_block_sizes: forward tiles of the fused log-prob kernel.
+        self.lce_fwd_block_sizes = lce_fwd_block_sizes
 
     def log_probs(self, pred: Any, target_ids: torch.Tensor) -> torch.Tensor:
         if not (isinstance(pred, tuple) and len(pred) == 2):
@@ -610,6 +616,7 @@ class GraphPolicyLoss:
                 self.tpu_kernels,
                 hidden_size=int(lm_head_weight_t.shape[0]),
                 vocab_size=int(lm_head_weight_t.shape[1]),
+                fwd_block_sizes=self.lce_fwd_block_sizes,
             ),
         )
 

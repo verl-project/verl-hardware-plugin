@@ -147,6 +147,26 @@ def _apply_legacy_env(
 # ---------------------------------------------------------------------------------------------------------------
 
 
+class BlockSizeTriple:
+    """Values of ``engine_kwargs.tpu.lce_fwd_block_sizes``: three positive ints ``(b, h, v)``.
+
+    Accepts a list / tuple of three ints or a ``"b,h,v"`` string (e.g. from an environment variable in a recipe).
+    """
+
+    @classmethod
+    def parse(cls, value: Any) -> tuple[int, int, int]:
+        parts = value.split(",") if isinstance(value, str) else list(value)
+        if len(parts) != 3:
+            raise ValueError(value)
+        sizes: list[int] = []
+        for part in parts:
+            size = int(part.strip()) if isinstance(part, str) else part
+            if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+                raise ValueError(value)
+            sizes.append(size)
+        return (sizes[0], sizes[1], sizes[2])
+
+
 @dataclasses.dataclass(frozen=True)
 class TPUEngineOptions:
     """TPU options of the TorchTitan engine. ``None`` means "use the default derived from the rest of the config".
@@ -258,12 +278,33 @@ class TPUEngineOptions:
             (default: unset, the power-of-two bucket only).
         splash_max_block_size: Largest Splash attention block size, a power of two >= 128 (default: ``512``,
             torchtitan's). Long packed micro-batches run faster with ``1024``.
+        splash_attention: Fields of TorchTitan's ``SplashAttentionKernelConfig`` (``tpu_job_config.py``) that tune the
+            ``SplashAttention`` modules the engine installs, e.g. ``{sa_use_tokamax: true, sa_max_block: 2048}``
+            (default: unset, TorchTitan's defaults). The engine builds ``SplashAttentionKernelConfig(**cfg)`` and
+            passes ``workarounds.splash_knobs_from_config(...)`` as ``SplashAttention(knobs=...)``. Only the fields
+            ``splash_knobs_from_config`` reads are accepted (``engines.tpu_utils.SPLASH_KNOB_FIELDS``); unknown
+            fields and fields the engine's ``SplashAttention`` would ignore raise. Needs ``use_splash_attention``
+            and a TorchTitan whose ``SplashAttention`` takes ``knobs`` (``google-pytorch/torchtitan#281``).
         mixed_precision_reduce: dtype of the FSDP gradient reduce-scatter, ``float32`` (default, torchtitan's) or
             ``bfloat16`` (half the traffic; a performance A/B option).
         moe_paired_grouped_mm: Qwen3 MoE: run the W1/W3 expert projections with torchtitan's paired Pallas grouped
             matmul, sharing the routed-token loads (default: ``False``).
         moe_native_weight_layout: Qwen3 MoE: store the expert weights in the kernel-native ``(E, K, N)`` layout;
             ``state_dict()`` / ``load_state_dict()`` still use the canonical layout and names (default: ``False``).
+        moe_reuse_inverse_perm: TPU MoE (EP=1 combine): carry the dispatch's inverse permutation to the combine
+            instead of recomputing it (``reuse_inverse_perm`` of TorchTitan's ``tpu_moe_dispatch_options`` override,
+            ``google-pytorch/torchtitan#282``; default: unset, off).
+        moe_bf16_combine: TPU MoE (EP=1 combine): sum the top-k routes in BF16 (``bf16_combine`` of the same
+            override; default: unset, off).
+        moe_router_vpu_gather_bwd: TPU MoE router: scatter-free VPU backward for the router's gather (TorchTitan's
+            ``tpu_moe_router_vpu_gather_bwd`` override, ``google-pytorch/torchtitan#282``; default: unset, off).
+        moe_paired_fused_dinput: TPU MoE with the paired Pallas grouped matmul: fuse the W1/W3 input gradients into
+            one kernel (TorchTitan's ``paired_grouped_mm_fused_dinput`` override, ``google-pytorch/torchtitan#283``;
+            default: unset, off).
+        lce_fwd_block_sizes: Forward ``(b, h, v)`` tiles of the fused linear cross-entropy log-prob kernel, as a list
+            of three positive ints or ``"b,h,v"`` (default: unset, the backward tiles). Passed as ``fwd_block_sizes``
+            to TorchTitan's ``linear_softmax_cross_entropy_loss`` (``google-pytorch/torchtitan#283``); raises with an
+            older TorchTitan.
         cp_full_positions: Under context parallelism, pass the pre-``cp_shard`` unsharded 1-D ``positions`` to
             ``model.forward`` as ``cp_full_positions`` (``google-pytorch/torchtitan#216``), eliminating per-layer
             ``all_gather(positions)`` across both Ulysses and KV all-gather CP (default: unset, off). Fails loudly if
@@ -349,9 +390,15 @@ class TPUEngineOptions:
     loss_row_bucketing: Optional[bool] = None
     static_micro_batch_num_seqs: Optional[int] = None
     splash_max_block_size: Optional[int] = None
+    splash_attention: Optional[dict[str, Any]] = None
     mixed_precision_reduce: Optional[str] = None
     moe_paired_grouped_mm: Optional[bool] = None
     moe_native_weight_layout: Optional[bool] = None
+    moe_reuse_inverse_perm: Optional[bool] = None
+    moe_bf16_combine: Optional[bool] = None
+    moe_router_vpu_gather_bwd: Optional[bool] = None
+    moe_paired_fused_dinput: Optional[bool] = None
+    lce_fwd_block_sizes: Optional[tuple[int, int, int]] = None
     cp_full_positions: Optional[bool] = None
     gdn_auto_row_slot_len: Optional[int] = None
     gdn_fused_chunk_size: Optional[int] = None
@@ -379,6 +426,23 @@ class TPUEngineOptions:
             raise ValueError(
                 f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.gdn_fused_chunk_size must be one of {GDN_FUSED_CHUNK_SIZES}, "
                 f"got {self.gdn_fused_chunk_size!r}"
+            )
+        if self.lce_fwd_block_sizes is not None:
+            try:
+                valid = BlockSizeTriple.parse(self.lce_fwd_block_sizes) == tuple(self.lce_fwd_block_sizes)
+            except (TypeError, ValueError):
+                valid = False
+            if not valid:
+                raise ValueError(
+                    f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.lce_fwd_block_sizes must be three positive ints (b, h, v), "
+                    f"got {self.lce_fwd_block_sizes!r}"
+                )
+        if self.splash_attention is not None and not (
+            isinstance(self.splash_attention, Mapping) and all(isinstance(k, str) for k in self.splash_attention)
+        ):
+            raise ValueError(
+                f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.splash_attention must map SplashAttentionKernelConfig field "
+                f"names to values, got {self.splash_attention!r}"
             )
 
 
@@ -414,9 +478,15 @@ _ENGINE_KINDS: dict[str, Any] = {
     "loss_row_bucketing": bool,
     "static_micro_batch_num_seqs": int,
     "splash_max_block_size": int,
+    "splash_attention": dict,
     "mixed_precision_reduce": str,
     "moe_paired_grouped_mm": bool,
     "moe_native_weight_layout": bool,
+    "moe_reuse_inverse_perm": bool,
+    "moe_bf16_combine": bool,
+    "moe_router_vpu_gather_bwd": bool,
+    "moe_paired_fused_dinput": bool,
+    "lce_fwd_block_sizes": BlockSizeTriple,
     "cp_full_positions": bool,
     "gdn_auto_row_slot_len": int,
     "gdn_fused_chunk_size": int,
