@@ -18,7 +18,8 @@ patch to span several hosts. Each remaining patch fills a gap in vLLM (v0.29.0 -
   with other engines (``tpu_vllm.subhost_engine_env``): per-worker MegaScale ports and libtpu log dir, and the
   GKE webhook's container-level TPU variables and ``TORCH_TPU_DEVICES_PER_HOST`` dropped. Upstream fix: a
   per-engine port base in vllm-torchtpu.
-* ``vllm.v1.worker.gpu_model_runner.GPUModelRunner._update_states``: guard against missing
+* ``vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner.GPUModelRunner._update_states`` and
+  ``vllm.v1.worker.gpu_model_runner.GPUModelRunner._update_states``: guard against missing
   ``req_data.all_token_ids[req_id]`` keys under ``VLLM_ASYNC_SCHEDULING=True`` during in-flight ``tpu-sync``
   abort/pause/resume weight updates (``KeyError`` -> ``EngineDeadError``).
 * ``vllm_torchtpu.worker.tpu_worker.TPUWorker.init_device``, only in an engine that shares its TPU 7x host with
@@ -456,18 +457,21 @@ def patch_tpu_fp8_moe_rollout() -> None:
 # indexes req_data.all_token_ids[req_id] even when resumed_from_preemption is
 # False (raising KeyError -> EngineDeadError during in-flight tpu-sync weight
 # updates in multi-epoch runs).
-def patch_tpu_async_scheduling_update_states() -> None:
-    """Guard GPUModelRunner._update_states against missing req_data.all_token_ids keys under async scheduling."""
-    try:
-        from vllm.v1.worker.gpu_model_runner import GPUModelRunner
-    except ImportError:
-        return
+#
+# vllm-torchtpu moved the V1 runner base in-tree (vllm-project/vllm-torchtpu#3631),
+# so on newer vllm-torchtpu TPUModelRunner subclasses the vendored GPUModelRunner
+# instead of vLLM's. Guard both; whichever one is not importable is skipped.
+_GPU_MODEL_RUNNER_MODULES = (
+    "vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner",
+    "vllm.v1.worker.gpu_model_runner",
+)
 
-    orig_update_states = GPUModelRunner.__dict__.get("_update_states") or getattr(
-        GPUModelRunner, "_update_states", None
-    )
+
+def _install_async_scheduling_update_states_guard(runner_cls) -> bool:
+    """Wrap runner_cls._update_states with the all_token_ids guard. Returns False if already guarded."""
+    orig_update_states = runner_cls.__dict__.get("_update_states") or getattr(runner_cls, "_update_states", None)
     if orig_update_states is None or getattr(orig_update_states, "_verl_async_all_token_ids_patched", False):
-        return
+        return False
 
     @functools.wraps(orig_update_states)
     def _update_states_with_all_token_ids_guard(self, scheduler_output):
@@ -495,8 +499,22 @@ def patch_tpu_async_scheduling_update_states() -> None:
         return orig_update_states(self, scheduler_output)
 
     _update_states_with_all_token_ids_guard._verl_async_all_token_ids_patched = True  # type: ignore[attr-defined]
-    GPUModelRunner._update_states = _update_states_with_all_token_ids_guard
-    logger.info("Installed async-scheduling all_token_ids KeyError guard on GPUModelRunner._update_states.")
+    runner_cls._update_states = _update_states_with_all_token_ids_guard
+    return True
+
+
+def patch_tpu_async_scheduling_update_states() -> None:
+    """Guard GPUModelRunner._update_states against missing req_data.all_token_ids keys under async scheduling."""
+    for module_name in _GPU_MODEL_RUNNER_MODULES:
+        try:
+            runner_cls = importlib.import_module(module_name).GPUModelRunner
+        except (ImportError, AttributeError):
+            continue
+        if _install_async_scheduling_update_states_guard(runner_cls):
+            logger.info(
+                "Installed async-scheduling all_token_ids KeyError guard on %s.GPUModelRunner._update_states.",
+                module_name,
+            )
 
 
 def patch_vllm_for_tpu() -> None:

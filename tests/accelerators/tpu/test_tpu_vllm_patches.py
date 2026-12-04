@@ -314,8 +314,8 @@ def test_patch_tpu_fp8_moe_rollout_installs_pr2967_routed_experts_shim():
             )
 
 
-def _fake_gpu_model_runner_modules():
-    runner_mod = types.ModuleType("vllm.v1.worker.gpu_model_runner")
+def _fake_gpu_model_runner_modules(module_name="vllm.v1.worker.gpu_model_runner"):
+    runner_mod = types.ModuleType(module_name)
 
     class GPUModelRunner:
         def __init__(self, *, use_async_scheduling: bool = True):
@@ -335,12 +335,9 @@ def _fake_gpu_model_runner_modules():
             return "updated"
 
     runner_mod.GPUModelRunner = GPUModelRunner
-    modules = {
-        "vllm": types.ModuleType("vllm"),
-        "vllm.v1": types.ModuleType("vllm.v1"),
-        "vllm.v1.worker": types.ModuleType("vllm.v1.worker"),
-        "vllm.v1.worker.gpu_model_runner": runner_mod,
-    }
+    parts = module_name.split(".")
+    modules = {".".join(parts[:i]): types.ModuleType(".".join(parts[:i])) for i in range(1, len(parts))}
+    modules[module_name] = runner_mod
     return modules, runner_mod
 
 
@@ -375,6 +372,25 @@ def test_patch_tpu_async_scheduling_update_states_backfills_missing_all_token_id
         # Requests upstream does not index are left alone.
         assert "req-in-batch" not in req_data.all_token_ids
         assert "req-no-output" not in req_data.all_token_ids
+
+
+def test_patch_tpu_async_scheduling_update_states_guards_vendored_vllm_torchtpu_runner():
+    # vllm-torchtpu#3631 moved GPUModelRunner in-tree: TPUModelRunner subclasses the vendored copy.
+    upstream_modules, upstream_mod = _fake_gpu_model_runner_modules()
+    vendored_modules, vendored_mod = _fake_gpu_model_runner_modules(
+        "vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner"
+    )
+    with mock.patch.dict("sys.modules", {**upstream_modules, **vendored_modules}):
+        tpu_vllm_patches.patch_tpu_async_scheduling_update_states()
+        tpu_vllm_patches.patch_tpu_async_scheduling_update_states()  # idempotent
+
+        for runner_mod in (vendored_mod, upstream_mod):
+            runner = runner_mod.GPUModelRunner(use_async_scheduling=True)
+            runner.requests["req-missing"] = _req_state([1, 2], [11, 22, 33])
+            req_data = types.SimpleNamespace(req_ids=["req-missing"], all_token_ids={}, num_output_tokens=[3])
+            assert runner._update_states(types.SimpleNamespace(scheduled_cached_reqs=req_data)) == "updated"
+            assert req_data.all_token_ids["req-missing"] == [1, 2, 11, 22, 33]
+            assert runner.requests["req-missing"].output_token_ids == [11, 22, 33]
 
 
 def test_patch_tpu_async_scheduling_update_states_noop_when_sync_scheduling():
