@@ -437,8 +437,10 @@ def test_plan_expert_parallel():
     del non_pers.experts.w2_weight
     non_pers.experts.register_buffer("w2_weight", w2_buf, persistent=False)
     assert "has no w2_weight" in qwen3_5_layout.plan_direct_install(non_pers, EP_SHAPES, CONFIG, 1, 0)[1]
-    no_ep = ep_model(1, use_ep=False)
-    assert "does not use expert parallelism" in qwen3_5_layout.plan_direct_install(no_ep, EP_SHAPES, CONFIG, 1, 0)[1]
+    no_ep_plan, _ = qwen3_5_layout.plan_direct_install(ep_model(1, use_ep=False), EP_SHAPES, CONFIG, 1, 0)
+    assert no_ep_plan.moe_layout == moe_weights.MOE_LAYOUT_TPU_EP
+    no_ep_tp2 = qwen3_5_layout.plan_direct_install(ep_model(2, use_ep=False), EP_SHAPES, CONFIG, 2, 0)
+    assert "does not use expert parallelism" in no_ep_tp2[1]
     quant = ep_model(1, method=Fp8MoEMethod)
     assert "unquantized" in qwen3_5_layout.plan_direct_install(quant, EP_SHAPES, CONFIG, 1, 0)[1]
     # 3 experts over 2 ranks.
@@ -1164,6 +1166,9 @@ def test_describe_moe_quant_eligibility_and_global_dtypes_verification():
         "block_size": 2,
         "activation": "silu",
     }
+
+    no_ep_tp1 = _vllm_model(gdn=_GDN(tp_size=1), experts=_Fp8Experts(E, INTER, HID, use_ep=False))
+    assert moe_weights.moe_quant_ineligible_reason(no_ep_tp1, tp_size=1) is None
 
     # 2. Ineligible rollout configurations return None from describe_moe_quant and explain why.
     no_ep = _vllm_model(gdn=_GDN(tp_size=2), experts=_Fp8Experts(E, INTER // 2, HID, use_ep=False))

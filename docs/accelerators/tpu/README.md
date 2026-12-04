@@ -177,8 +177,8 @@ to eight independent TP=1 engines across both cores of every chip), `1,1,1,2` (o
 `TPU_V7X_SUBHOST_TOPOLOGY_MAP`. Because a TP=1 engine holds a full copy of the model on a single `94.74 GiB` (96 GB)
 TensorCore, small models (e.g., `Qwen3.5-0.8B`) fit in BF16 including `tpu-sync` staging, whereas larger models such as
 `Qwen3.5-35B-A3B` (~64.6 GiB in BF16, leaving only ~2 GiB for KV cache at `gpu_memory_utilization=0.70`) practically
-require FP8 weights for serving (~1.65M KV tokens/core at `0.70`) and additionally require chunked staging or `EP=1`
-FP8 direct receive for full RL weight sync with `tpu-sync`. See
+require FP8 weights for serving (~1.65M KV tokens/core at `0.70`) and, for full RL weight sync with `tpu-sync`, the
+trainer's zero-copy expert layout (`rollout_expert_parallel=True`, `rollout_fp8_moe=True`). See
 [vLLM & SGLang Rollout](./rollout.md#several-engines-per-host-tpu-7x) for sub-host port, startup-ordering, and
 weight-sync considerations.
 
