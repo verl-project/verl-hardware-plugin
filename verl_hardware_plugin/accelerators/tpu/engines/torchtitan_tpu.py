@@ -94,6 +94,7 @@ from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (
     apply_fp32_logits_tpu,
     apply_tpu_precision_patches,
     bucket_length,
+    build_splash_knobs,
     chunked_entropy_from_hidden_tpu,
     compute_global_batch_num_tokens,
     compute_tpu_logprobs_chunked,
@@ -1479,9 +1480,24 @@ class TorchTitanTPUEngine(BaseEngine):
             if parallelism.tensor_parallel_degree > 1:
                 raise ValueError("fuse_gdn_projections does not support tensor parallelism")
             gdn_slot_schedule.enable_fused_gdn_projections(self.config.model_spec.model)
-        for override_import in tpu_model_kernels.override_imports(self._tpu_kernels):
+        for override_import in tpu_model_kernels.override_imports(
+            self._tpu_kernels, gdn_fused_chunk_size=tpu_options.gdn_fused_chunk_size
+        ):
             if override_import not in self.config.override.imports:
                 self.config.override.imports.append(override_import)
+        # engine_kwargs.tpu.moe_*: torchtitan's TPU MoE config overrides (google-pytorch/torchtitan#282, #283).
+        for moe_override in tpu_model_kernels.moe_override_imports(
+            reuse_inverse_perm=tpu_options.moe_reuse_inverse_perm,
+            bf16_combine=tpu_options.moe_bf16_combine,
+            router_vpu_gather_bwd=tpu_options.moe_router_vpu_gather_bwd,
+            paired_fused_dinput=tpu_options.moe_paired_fused_dinput,
+        ):
+            if moe_override not in self.config.override.imports:
+                self.config.override.imports.append(moe_override)
+        # engine_kwargs.tpu.splash_attention: torchtitan SplashKnobs for the SplashAttention modules installed below.
+        if tpu_options.splash_attention and not self._use_splash_attention:
+            raise ValueError("engine_kwargs.tpu.splash_attention needs use_splash_attention")
+        self._splash_knobs = build_splash_knobs(tpu_options.splash_attention)
         self._bin_slot_len = int(os.environ.get("VERL_TPU_BIN_SLOT_LEN", "0") or 0)
         if self._graph_trainer_mode:
             init_slot = self._gdn_row_slot_len or self._bin_slot_len
@@ -1517,7 +1533,7 @@ class TorchTitanTPUEngine(BaseEngine):
             apply_fp32_logits_tpu(model_parts)
         if self._use_splash_attention:
             set_splash_max_block_size(resolve_tpu_splash_max_block_size(engine_config))
-        install_tpu_attention(model_parts, use_splash=self._use_splash_attention)
+        install_tpu_attention(model_parts, use_splash=self._use_splash_attention, splash_knobs=self._splash_knobs)
 
         if self._graph_trainer_mode:
             # After every module swap above: annotate the final module tree for the graph passes.
@@ -2010,7 +2026,8 @@ class TorchTitanTPUEngine(BaseEngine):
             if global_max_docs > 0:
                 if graph_mode:
                     # The traced graph freezes max_num_segments: set it on the first step, then only check later
-                    # steps against it.
+                    # steps against it. The fused GatedDeltaNet override (gdn_fused_chunk_size) ignores the budget
+                    # and keeps every document apart, so there a later step may pack more documents.
                     updated = 0
                     if self._kda_pinned_budget is None:
                         self._kda_pinned_budget = graph_trainer_mode.initial_kda_document_budget(
@@ -2018,7 +2035,8 @@ class TorchTitanTPUEngine(BaseEngine):
                         )
                         updated = tpu_model_kernels.set_packed_document_budget(self.module, self._kda_pinned_budget)
                     budget = self._kda_pinned_budget
-                    graph_trainer_mode.check_kda_document_budget(budget, global_max_docs)
+                    if graph_trainer_mode.kda_document_budget_applies(tpu_options, self._tpu_kernels):
+                        graph_trainer_mode.check_kda_document_budget(budget, global_max_docs)
                 else:
                     budget = tpu_model_kernels.packed_document_budget(global_max_docs)
                     updated = tpu_model_kernels.set_packed_document_budget(self.module, budget)
@@ -2408,7 +2426,12 @@ class TorchTitanTPUEngine(BaseEngine):
             cp_group = (
                 self.get_context_parallel_group() if (parallel_dims is not None and parallel_dims.cp_enabled) else None
             )
-            self.trainer.loss_fn = graph_trainer_mode.GraphPolicyLoss(loss_config, self._tpu_kernels, cp_group=cp_group)
+            self.trainer.loss_fn = graph_trainer_mode.GraphPolicyLoss(
+                loss_config,
+                self._tpu_kernels,
+                cp_group=cp_group,
+                lce_fwd_block_sizes=getattr(getattr(self, "_tpu_options", None), "lce_fwd_block_sizes", None),
+            )
             self._graph_policy_loss_config = loss_config
         elif loss_config != self._graph_policy_loss_config:
             raise RuntimeError(
@@ -3371,6 +3394,7 @@ class TorchTitanTPUEngineWithLMHead(TorchTitanTPUEngine):
                         getattr(self, "_tpu_kernels", frozenset()),
                         hidden_size=int(lm_head_weight_t.shape[0]),
                         vocab_size=int(lm_head_weight_t.shape[1]),
+                        fwd_block_sizes=getattr(getattr(self, "_tpu_options", None), "lce_fwd_block_sizes", None),
                     ),
                 )
                 post_gather_src = output_args.get(gdn_slot_schedule.POST_GATHER_CONTIG_SRC_KEY)

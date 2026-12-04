@@ -195,6 +195,25 @@ def test_check_kda_document_budget_raises_only_when_the_documents_do_not_fit():
         graph_trainer_mode.check_kda_document_budget(17, 17)
 
 
+def test_kda_document_budget_does_not_apply_to_the_fused_gated_delta_net():
+    kernels = frozenset({"moe", "kda", "lce"})
+    assert graph_trainer_mode.kda_document_budget_applies(_options(trainer_mode="graph_trainer"), kernels)
+    assert not graph_trainer_mode.kda_document_budget_applies(_options(trainer_mode="graph_trainer"), frozenset())
+    fused = _options(trainer_mode="graph_trainer", gdn_fused_chunk_size=128)
+    assert not graph_trainer_mode.kda_document_budget_applies(fused, kernels)
+
+    # precompile_train_step needs a pinned budget only for the Mosaic KDA kernels.
+    good = SimpleNamespace(forward_only=False, param_offload=False, data_parallel_shard_size=8)
+    precompile = {"trainer_mode": "graph_trainer", "static_micro_batch_len": 32768, "precompile_train_step": True}
+    with pytest.raises(ValueError, match="needs kda_document_budget"):
+        graph_trainer_mode.validate_graph_trainer_engine(
+            good, _options(**precompile), use_simple_fsdp=True, tpu_kernels=kernels
+        )
+    graph_trainer_mode.validate_graph_trainer_engine(
+        good, _options(**precompile, gdn_fused_chunk_size=128), use_simple_fsdp=True, tpu_kernels=kernels
+    )
+
+
 def test_memory_policy_defaults_follow_activation_checkpoint():
     options = _options(trainer_mode="graph_trainer")
     assert graph_trainer_mode.resolve_memory_policy(options, "full") == "full"
@@ -261,6 +280,21 @@ def test_policy_loss_spec_reads_and_checks_the_actor_config():
         graph_trainer_mode.GraphPolicyLossConfig.from_loss_function(
             lambda **_: None, temperature=1.0, calculate_entropy=False, has_rollout_is_weights=False
         )
+
+
+def test_graph_policy_loss_passes_lce_fwd_block_sizes():
+    """``engine_kwargs.tpu.lce_fwd_block_sizes`` reaches the fused log-prob kernel as ``fwd_block_sizes``."""
+    hidden_states, weight_t, target_ids = torch.randn(8, 2048), torch.randn(2048, 1280), torch.randint(0, 1280, (8,))
+    loss_config = graph_trainer_mode.GraphPolicyLossConfig(0.2, 0.28, 3.0, temperature=1.0)
+    for fwd_block_sizes, expected in ((None, None), ((1024, 2048, 2560), (1024, 2048, 2560))):
+        loss_fn = graph_trainer_mode.GraphPolicyLoss(
+            loss_config, frozenset({"lce"}), lce_fwd_block_sizes=fwd_block_sizes
+        )
+        with mock.patch.object(fused_logprob, "fused_linear_logprobs_tpu", return_value=torch.zeros(8)) as fused:
+            loss_fn.log_probs((hidden_states, weight_t), target_ids)
+        kwargs = fused.call_args.kwargs
+        assert kwargs.get("fwd_block_sizes") == expected
+        assert (kwargs["b_block_size"], kwargs["h_block_size"], kwargs["v_block_size"]) == (1024, 2048, 640)
 
 
 def test_graph_policy_loss_matches_verl_vanilla_ppo():

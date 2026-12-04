@@ -4,7 +4,8 @@
 """Per-token LM-head log-probs on TPU without materializing the ``[T, V]`` logits."""
 
 import importlib
-from typing import Any
+import inspect
+from typing import Any, Optional
 
 import torch
 import torch.nn.functional as F
@@ -35,13 +36,25 @@ def fused_linear_logprobs_tpu(
     b_block_size: int = 1024,
     h_block_size: int = 512,
     v_block_size: int = 2048,
+    fwd_block_sizes: Optional[tuple[int, int, int]] = None,
 ) -> torch.Tensor:
     """Per-token ``log_softmax(hidden_states @ weight_t / temperature)[labels]`` in FP32, shape ``(T,)``.
 
     ``hidden_states`` ``(..., H)`` and ``labels`` ``(...)`` are flattened to ``T`` tokens; ``weight_t`` is the
     ``(H, V)`` transposed LM-head weight (BF16), passed as is. ``T`` is zero-padded to whole ``b_block_size`` row
-    blocks for the kernel; padded rows get no gradient.
+    blocks for the kernel; padded rows get no gradient. ``fwd_block_sizes`` gives the forward ``(b, h, v)`` tiles
+    when they differ from the backward ones (default: the same); it needs a torchtitan whose
+    ``linear_softmax_cross_entropy_loss`` takes ``fwd_block_sizes`` (google-pytorch/torchtitan#283).
     """
+    loss_fn = _loss_module().linear_softmax_cross_entropy_loss
+    fwd_kwargs: dict[str, Any] = {}
+    if fwd_block_sizes is not None:
+        if "fwd_block_sizes" not in inspect.signature(loss_fn).parameters:
+            raise RuntimeError(
+                "engine_kwargs.tpu.lce_fwd_block_sizes needs a torchtitan whose linear_softmax_cross_entropy_loss "
+                "takes fwd_block_sizes (google-pytorch/torchtitan#283)"
+            )
+        fwd_kwargs["fwd_block_sizes"] = tuple(int(b) for b in fwd_block_sizes)
     x = hidden_states.reshape(-1, hidden_states.shape[-1])
     if temperature != 1.0:
         x = x * (1.0 / float(temperature))  # logits / t == (x / t) @ W
@@ -54,7 +67,7 @@ def fused_linear_logprobs_tpu(
         x_in, w_in = x.to(torch.bfloat16), weight_t.to(torch.bfloat16)
     else:
         x_in, w_in = x, weight_t
-    loss = _loss_module().linear_softmax_cross_entropy_loss(
+    loss = loss_fn(
         x_in.contiguous(),
         labels.contiguous(),
         w_in,
@@ -63,5 +76,6 @@ def fused_linear_logprobs_tpu(
         b_block_size=b_block_size,
         h_block_size=h_block_size,
         v_block_size=v_block_size,
+        **fwd_kwargs,
     )
     return -loss[:num_tokens]
