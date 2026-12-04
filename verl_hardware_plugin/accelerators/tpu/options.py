@@ -303,6 +303,13 @@ class TPUEngineOptions:
         graph_trainer: Settings passed straight to TorchTitan's ``TpuGraphTrainerCompileConfig(**cfg)``
             (e.g. ``memory_policy``, ``save_regions``, ``fsdp_barrier_policy``, ``graph_split``).
             Ignored when ``trainer_mode`` is not ``graph_trainer``.
+        embed_head_accum: With SimpleFSDP, accumulate the input embedding and LM head gradients of a training step's
+            micro-batches locally and reduce-scatter them once per step, instead of one all-gather and one
+            reduce-scatter per micro-batch (default: ``False``). These two modules run eagerly outside the compiled
+            TransformerBlocks, so their collectives do not overlap with compute. Their gradients then match the
+            default path to rounding (different summation order); the gathered weights and full-size gradient
+            buffers stay allocated during the micro-batch loop. Tied embeddings are supported. See
+            ``engines/embed_head_grad_accum.py``.
         kda_document_budget: ``trainer_mode=graph_trainer`` with ``kda``: the Tokamax KDA ``max_num_segments`` (packed
             documents per micro-batch + 1) pinned for the run (default: the first step's count + 1).
         precompile_train_step: ``trainer_mode=graph_trainer`` with standalone rollout replicas (``separate_async``):
@@ -354,6 +361,7 @@ class TPUEngineOptions:
     frozen_param_regex: Optional[str] = None
     trainer_mode: Optional[str] = None
     graph_trainer: Optional[dict[str, Any]] = None
+    embed_head_accum: Optional[bool] = None
     kda_document_budget: Optional[int] = None
     precompile_train_step: Optional[bool] = None
 
@@ -411,6 +419,7 @@ _ENGINE_KINDS: dict[str, Any] = {
     "frozen_param_regex": str,
     "trainer_mode": str,
     "graph_trainer": dict,
+    "embed_head_accum": bool,
     "kda_document_budget": int,
     "precompile_train_step": bool,
 }
