@@ -2026,7 +2026,8 @@ class TorchTitanTPUEngine(BaseEngine):
             if global_max_docs > 0:
                 if graph_mode:
                     # The traced graph freezes max_num_segments: set it on the first step, then only check later
-                    # steps against it.
+                    # steps against it. The fused GatedDeltaNet override (gdn_fused_chunk_size) ignores the budget
+                    # and keeps every document apart, so there a later step may pack more documents.
                     updated = 0
                     if self._kda_pinned_budget is None:
                         self._kda_pinned_budget = graph_trainer_mode.initial_kda_document_budget(
@@ -2034,7 +2035,8 @@ class TorchTitanTPUEngine(BaseEngine):
                         )
                         updated = tpu_model_kernels.set_packed_document_budget(self.module, self._kda_pinned_budget)
                     budget = self._kda_pinned_budget
-                    graph_trainer_mode.check_kda_document_budget(budget, global_max_docs)
+                    if graph_trainer_mode.kda_document_budget_applies(tpu_options, self._tpu_kernels):
+                        graph_trainer_mode.check_kda_document_budget(budget, global_max_docs)
                 else:
                     budget = tpu_model_kernels.packed_document_budget(global_max_docs)
                     updated = tpu_model_kernels.set_packed_document_budget(self.module, budget)

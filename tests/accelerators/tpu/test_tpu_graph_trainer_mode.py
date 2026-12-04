@@ -195,6 +195,25 @@ def test_check_kda_document_budget_raises_only_when_the_documents_do_not_fit():
         graph_trainer_mode.check_kda_document_budget(17, 17)
 
 
+def test_kda_document_budget_does_not_apply_to_the_fused_gated_delta_net():
+    kernels = frozenset({"moe", "kda", "lce"})
+    assert graph_trainer_mode.kda_document_budget_applies(_options(trainer_mode="graph_trainer"), kernels)
+    assert not graph_trainer_mode.kda_document_budget_applies(_options(trainer_mode="graph_trainer"), frozenset())
+    fused = _options(trainer_mode="graph_trainer", gdn_fused_chunk_size=128)
+    assert not graph_trainer_mode.kda_document_budget_applies(fused, kernels)
+
+    # precompile_train_step needs a pinned budget only for the Mosaic KDA kernels.
+    good = SimpleNamespace(forward_only=False, param_offload=False, data_parallel_shard_size=8)
+    precompile = {"trainer_mode": "graph_trainer", "static_micro_batch_len": 32768, "precompile_train_step": True}
+    with pytest.raises(ValueError, match="needs kda_document_budget"):
+        graph_trainer_mode.validate_graph_trainer_engine(
+            good, _options(**precompile), use_simple_fsdp=True, tpu_kernels=kernels
+        )
+    graph_trainer_mode.validate_graph_trainer_engine(
+        good, _options(**precompile, gdn_fused_chunk_size=128), use_simple_fsdp=True, tpu_kernels=kernels
+    )
+
+
 def test_memory_policy_defaults_follow_activation_checkpoint():
     options = _options(trainer_mode="graph_trainer")
     assert graph_trainer_mode.resolve_memory_policy(options, "full") == "full"

@@ -352,7 +352,10 @@ class TPUEngineOptions:
             (e.g. ``memory_policy``, ``save_regions``, ``fsdp_barrier_policy``, ``graph_split``).
             Ignored when ``trainer_mode`` is not ``graph_trainer``.
         kda_document_budget: ``trainer_mode=graph_trainer`` with ``kda``: the Tokamax KDA ``max_num_segments`` (packed
-            documents per micro-batch + 1) pinned for the run (default: the first step's count + 1).
+            documents per micro-batch + 1) pinned for the run (default: the first step's count + 1). With
+            ``gdn_fused_chunk_size`` the fused op keeps every document apart: the budget then only applies to inputs
+            that fall back to the Mosaic KDA kernels, is not needed by ``precompile_train_step``, and later steps may
+            pack more documents than it.
         precompile_train_step: ``trainer_mode=graph_trainer`` with standalone rollout replicas (``separate_async``):
             trace and compile the training step on a synthetic micro-batch right after the initial weight sync, while
             the first rollout batch is generated, instead of in the first ``update_actor`` (default: ``False``; see
