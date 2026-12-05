@@ -84,9 +84,10 @@ replicas launch as before.
   `gpu_memory_utilization` budget (~66.3 GiB), so serving practically requires FP8 weights (~35 GiB, leaving ~1.65M KV
   tokens/core on `Qwen3.5-35B-A3B` at `0.70`; with vllm-torchtpu's unified GDN block pool enabled, all 32 GDN value
   heads sit on one core at TP=1, raising the minimum block size—and thus `max_model_len`—to 1088 tokens). Moreover,
-  under `tpu-sync`'s current whole-model BF16 staging (`EP=1` cannot yet enable `rollout_fp8_moe` zero-copy receive),
-  binding 35B's 853 BF16 staging tensors (~64.6 GiB) alongside ~35 GiB FP8 rollout weights exceeds a single v7x core's
-  `94.74 GiB` HBM, so 35B TP=1 full RL weight sync requires chunked staging or `EP=1` FP8 direct receive. Each host
+  under `tpu-sync`'s default whole-model BF16 staging, binding 35B's 853 BF16 staging tensors (~64.6 GiB) alongside
+  ~35 GiB FP8 rollout weights exceeds a single v7x core's `94.74 GiB` HBM, so 35B TP=1 full RL weight sync needs the
+  trainer's zero-copy expert layout (`engine_kwargs.tpu.rollout_expert_parallel=True`, `rollout_fp8_moe=True`); no vLLM
+  expert-parallel flag is needed at TP=1. Each host
   running 8 x TP=1 also receives 8 full weight copies per `update_weights` sync (4x the per-host volume of 2 x TP=4 and
   2x that of 4 x TP=2) and compiles each slot independently on cold start due to per-slot cache directories.
 

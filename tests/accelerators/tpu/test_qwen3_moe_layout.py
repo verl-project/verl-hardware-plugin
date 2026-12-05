@@ -399,7 +399,8 @@ def test_fp8_plan_refusals(fake_vllm_torchtpu_fp8):
     assert plan is None and "model.layers.1.mlp.experts.w2_weight is (2, 128, 9)" in why
 
 
-def test_qwen3_moe_trainer_quantized_ep_zero_copy():
+@pytest.mark.parametrize("tp_size,use_ep", [(2, True), (1, False)])
+def test_qwen3_moe_trainer_quantized_ep_zero_copy(tp_size, use_ep):
     """Qwen3 MoE shares the same trainer-quantized zero-copy EP path via TrainerWeights + moe_weights."""
     from verl_hardware_plugin.accelerators.tpu.engines.weight_export import TrainerWeights
 
@@ -424,9 +425,8 @@ def test_qwen3_moe_trainer_quantized_ep_zero_copy():
     sent = {n: t for n, t, _ in tw.local_shards()}
     shapes = {n: list(t.shape) for n, t in sent.items()}
 
-    tp_size = 2
     for tp_rank in range(tp_size):
-        model = _fp8_vllm_model(tp_size, tp_rank, use_ep=True)
+        model = _fp8_vllm_model(tp_size, tp_rank, use_ep=use_ep)
         plan, why = qwen3_moe_layout.plan_direct_install(model, shapes, CONFIG, tp_size, tp_rank)
         assert why == "" and plan is not None and plan.moe_layout == moe_weights.MOE_LAYOUT_TPU_EP_QUANT
         model_sd = {
