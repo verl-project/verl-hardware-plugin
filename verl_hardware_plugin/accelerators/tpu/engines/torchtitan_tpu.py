@@ -1111,6 +1111,33 @@ def _resolve_checkpoint_async_mode(
     return "disabled"
 
 
+def _wait_for_checkpoint_staging(engine: Any) -> None:
+    """Wait for in-flight zero-overhead DCP staging before mutating or offloading weights / optimizer state.
+
+    A module function on ``engine`` (not a method) so it is a no-op on engines without a TorchTitan checkpointer,
+    e.g. the lightweight stand-ins the unit tests pass to ``optimizer_step`` / ``to``.
+    """
+    checkpointer = getattr(engine, "checkpointer", None)
+    wait_fn = getattr(checkpointer, "maybe_wait_for_staging", None)
+    if wait_fn is None:
+        return
+    if getattr(checkpointer, "staging_future", None) is not None:
+        with timeline.span("wait_checkpoint_staging", group=timeline.TRAINER_WORKERS, lane=timeline.trainer_lane()):
+            wait_fn()
+    else:
+        wait_fn()
+
+
+def _wait_for_checkpoint_saving(engine: Any) -> None:
+    """Wait for any in-flight async DCP checkpoint write (and staging) to complete."""
+    checkpointer = getattr(engine, "checkpointer", None)
+    wait_fn = getattr(checkpointer, "maybe_wait_for_saving", None)
+    if wait_fn is not None:
+        wait_fn()
+    else:
+        _wait_for_checkpoint_staging(engine)
+
+
 def _validate_cp_gdn_options_for_degree(context_parallel_size: int, tpu_options: Any) -> None:
     """Rejects ``context_parallel_gdn_*`` options when ``context_parallel_size <= 1``."""
     if int(context_parallel_size or 1) > 1:
@@ -2537,7 +2564,7 @@ class TorchTitanTPUEngine(BaseEngine):
                     if grad_norm.device.type == "tpu":
                         tpu_synchronize(wait=True)
                     return grad_norm_val
-                self._wait_for_checkpoint_staging()
+                _wait_for_checkpoint_staging(self)
                 self.trainer.optimizers.step()
                 self.optimizer.zero_grad()
                 if grad_norm.device.type == "tpu":
@@ -2553,7 +2580,7 @@ class TorchTitanTPUEngine(BaseEngine):
                 if grad_norm.device.type == "tpu":
                     tpu_synchronize(wait=True)
                 return grad_norm_val
-            self._wait_for_checkpoint_staging()
+            _wait_for_checkpoint_staging(self)
             self._chunked_clip_and_step(param_chunks, grad_norm)
             return grad_norm_val
 
@@ -2693,7 +2720,7 @@ class TorchTitanTPUEngine(BaseEngine):
                     load_fsdp_optimizer(self.optimizer, target_device)
             elif device == "cpu":
                 if model or optimizer:
-                    self._wait_for_checkpoint_staging()
+                    _wait_for_checkpoint_staging(self)
                 if model:
                     for module in self.module:
                         move_tpu_params_(
@@ -2898,27 +2925,6 @@ class TorchTitanTPUEngine(BaseEngine):
         contents = getattr(checkpoint_config, "save_contents", None)
         return set(contents) if contents is not None else set(_DCP_CHECKPOINT_CONTENTS)
 
-    def _wait_for_checkpoint_staging(self) -> None:
-        """Wait for any in-flight zero-overhead DCP staging before mutating or offloading weights/optimizer state."""
-        checkpointer = getattr(self, "checkpointer", None)
-        wait_fn = getattr(checkpointer, "maybe_wait_for_staging", None)
-        if wait_fn is None:
-            return
-        if getattr(checkpointer, "staging_future", None) is not None:
-            with timeline.span("wait_checkpoint_staging", group=timeline.TRAINER_WORKERS, lane=timeline.trainer_lane()):
-                wait_fn()
-        else:
-            wait_fn()
-
-    def _wait_for_checkpoint_saving(self) -> None:
-        """Wait for any in-flight async DCP checkpoint write (and staging) to complete."""
-        checkpointer = getattr(self, "checkpointer", None)
-        wait_fn = getattr(checkpointer, "maybe_wait_for_saving", None)
-        if wait_fn is not None:
-            wait_fn()
-        else:
-            self._wait_for_checkpoint_staging()
-
     def _save_dcp_checkpoint(self, local_path: str, global_step: int, max_ckpt_to_keep: Optional[int]) -> None:
         """Save the TorchTitan DCP checkpoint (or FP32 master shards when ``fp32_master=True``)."""
         masters = _fp32_masters_of(self)
@@ -2989,7 +2995,7 @@ class TorchTitanTPUEngine(BaseEngine):
     ) -> None:
         """Load checkpoint."""
         with timeline.span("load_checkpoint", group=timeline.TRAINER_WORKERS, lane=timeline.trainer_lane()):
-            self._wait_for_checkpoint_saving()
+            _wait_for_checkpoint_saving(self)
             masters = _fp32_masters_of(self)
             if masters is not None:
                 if self._is_offload_param:
