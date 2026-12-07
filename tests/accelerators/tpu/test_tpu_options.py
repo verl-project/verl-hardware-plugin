@@ -157,7 +157,7 @@ def test_gdn_fused_chunk_size_option():
 
 def test_splash_attention_option():
     assert get_tpu_engine_options(_cfg()).splash_attention is None
-    splash = {"sa_use_tokamax": True, "sa_max_block": 2048, "sa_fused_bwd_max_gib": 18.0}
+    splash = {"sa_use_tokamax": True, "sa_max_block": 2048, "sa_max_doc_len": 4096}
     assert get_tpu_engine_options(_cfg({"splash_attention": splash})).splash_attention == splash
     assert get_tpu_engine_options(_cfg({"splash_attention": OmegaConf.create(splash)})).splash_attention == splash
 

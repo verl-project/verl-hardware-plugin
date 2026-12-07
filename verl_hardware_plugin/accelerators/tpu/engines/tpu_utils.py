@@ -1487,8 +1487,6 @@ SPLASH_KNOB_FIELDS = frozenset(
         "sa_block_kv_dkv_override",
         "sa_block_kv_dkv_compute_override",
         "sa_max_doc_len",
-        "sa_fused_bwd_max_gib",
-        "sa_long_ctx_opt",
         "sa_tokamax_num_stacked_q_heads",
         "use_batch_loop_fwd",
         "use_transposed_bwd",
