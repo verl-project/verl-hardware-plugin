@@ -33,7 +33,9 @@ class NeuronTorchtitanEngineConfig(TorchtitanEngineConfig):
             raise ValueError("Trainium requires strategy=torchtitan, attn_type=sdpa, spmd_backend=default")
         if not isinstance(self.tensor_parallel_size, int) or self.tensor_parallel_size < 1:
             raise ValueError("Trainium tensor_parallel_size must be a positive integer")
-        dimensions = ("context_parallel_size", "expert_parallel_size", "pipeline_parallel_size")
+        if not isinstance(self.context_parallel_size, int) or self.context_parallel_size < 1:
+            raise ValueError("Trainium context_parallel_size must be a positive integer")
+        dimensions = ("expert_parallel_size", "pipeline_parallel_size")
         for field in dimensions:
             if getattr(self, field) != 1:
                 raise ValueError(f"Trainium v1 requires {field}=1")

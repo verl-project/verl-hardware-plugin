@@ -35,6 +35,12 @@ def test_grid_is_the_lcm_of_the_applicable_constraints():
     assert seq_grid(config(max_seq_len=8192, log_prob_chunk_size=1000)) == 512
 
 
+def test_cp_bucket_splits_evenly_across_context_and_sequence_parallel_ranks():
+    assert seq_grid(config(max_seq_len=6144, context_parallel_size=3)) == 1536
+    with pytest.raises(ValueError, match="multiple of the grid"):
+        resolve_seq_ladder(config(max_seq_len=6144, context_parallel_size=3, seq_buckets="512,3072"))
+
+
 def test_auto_derives_powers_of_two_up_to_the_frame():
     # The 8192-frame recipe's shape.
     assert resolve_seq_ladder(config(max_seq_len=8192, seq_buckets="auto")) == (4096, 8192)

@@ -30,6 +30,9 @@ def _grid_terms(config):
     if config.enable_sequence_parallel:
         terms["tensor_parallel_size (sequence parallel slice)"] = config.tensor_parallel_size
     terms["2 x tensor_parallel_size (parallelize_qwen3)"] = 2 * config.tensor_parallel_size
+    if config.context_parallel_size > 1:
+        sp = config.tensor_parallel_size if config.enable_sequence_parallel else 1
+        terms["2 x context_parallel_size x sequence-parallel degree"] = 2 * config.context_parallel_size * sp
     return terms
 
 

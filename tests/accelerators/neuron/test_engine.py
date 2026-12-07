@@ -34,6 +34,7 @@ def test_forward_preserves_loss_autograd_and_row_boundaries(monkeypatch):
     engine = SimpleNamespace(
         engine_config=SimpleNamespace(max_seq_len=8, log_prob_chunk_size=0),
         seq_ladder=(8,),
+        parallel_dims=SimpleNamespace(get_optional_mesh=lambda name: None),
         trainer=SimpleNamespace(device="cpu"),
         model_forward_step=forward,
         get_data_parallel_group=lambda: None,
@@ -103,6 +104,7 @@ def _offload_engine(offload):
     module = torch.nn.Linear(4, 2)
     module(torch.ones(3, 4)).sum().backward()
     engine.module = [module]
+    engine.parallel_dims = SimpleNamespace(tp=1)
     engine.optimizer = _Container(torch.optim.Adam(module.parameters()))
     engine.engine_config = SimpleNamespace(optimizer_offload=offload, forward_only=False)
     engine.config = SimpleNamespace(training=SimpleNamespace(max_norm=1.0))
@@ -173,32 +175,35 @@ def test_forward_does_not_gather_vocabulary_logits():
     model.assert_called_once_with(inputs, positions=positions, attention_masks=None)
 
 
-def test_mesh_is_reused_and_loss_group_is_not_fake_batch_group():
-    dimensions = SimpleNamespace(world_mesh=object(), get_optional_mesh=lambda name: name, tp=1)
+def test_mesh_is_reused_and_dp_rank_follows_batch_axis():
+    dimensions = SimpleNamespace(world_mesh=object(), get_optional_mesh=lambda name: name, tp=1, cp=1)
     engine = SimpleNamespace(trainer=SimpleNamespace(parallel_dims=dimensions))
     TorchTitanNeuronEngineWithLMHead._init_device_mesh(engine)
     assert engine.parallel_dims is dimensions
     assert engine.device_mesh is dimensions.world_mesh
-    assert TorchTitanNeuronEngineWithLMHead._get_data_parallel_mesh(engine) == "loss"
+    assert TorchTitanNeuronEngineWithLMHead._get_data_parallel_mesh(engine) == "batch"
 
 
-@pytest.mark.parametrize("world_size,tp_size,rank,expected", [(4, 2, 3, [1, 3]), (4, 4, 2, [2])])
-def test_data_parallel_groups_exclude_tp_peers(monkeypatch, world_size, tp_size, rank, expected):
+@pytest.mark.parametrize(
+    "world_size,tp_size,cp_size,rank,expected",
+    [(4, 2, 1, 3, [1, 3]), (4, 4, 1, 2, [2]), (8, 2, 2, 5, [1, 5]), (4, 1, 2, 2, [0, 2])],
+)
+def test_data_parallel_groups_exclude_model_peers(monkeypatch, world_size, tp_size, cp_size, rank, expected):
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: world_size)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
     created = []
 
     def new_group(ranks, backend):
-        assert backend == "cpu:gloo,neuron:neuron"
+        assert backend == ("neuron_batch_gloo" if cp_size > 1 else "cpu:gloo,neuron:neuron")
         created.append(ranks)
         return ranks
 
     monkeypatch.setattr(torch.distributed, "new_group", new_group)
-    dimensions = SimpleNamespace(world_mesh=object(), tp=tp_size)
+    dimensions = SimpleNamespace(world_mesh=object(), tp=tp_size, cp=cp_size)
     engine = SimpleNamespace(trainer=SimpleNamespace(parallel_dims=dimensions))
     TorchTitanNeuronEngineWithLMHead._init_device_mesh(engine)
     assert TorchTitanNeuronEngineWithLMHead.get_data_parallel_group(engine) == expected
-    assert len(created) == tp_size
+    assert len(created) == tp_size * cp_size
 
 
 def test_checkpoint_retention_across_verl_step_directories(tmp_path, monkeypatch):
