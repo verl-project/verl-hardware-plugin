@@ -39,7 +39,7 @@ import dataclasses
 import logging
 import math
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -145,6 +145,52 @@ def _apply_legacy_env(
 # ---------------------------------------------------------------------------------------------------------------
 
 
+class StaticMicroBatchLens:
+    """Parser for ``engine_kwargs.tpu.static_micro_batch_lens``.
+
+    Accepts a non-empty sequence of positive integers (e.g. ``[20480, 32768]`` or ``(20480, 32768)``) or a
+    comma-separated string of positive integers (e.g. ``"20480,32768"``) and returns a sorted, deduplicated
+    ``tuple[int, ...]``.
+    """
+
+    @classmethod
+    def parse(cls, value: Any) -> tuple[int, ...]:
+        if isinstance(value, str):
+            parts = [part.strip() for part in value.split(",")]
+            if not parts or any(not part for part in parts):
+                raise ValueError(
+                    f"static_micro_batch_lens must be a non-empty sequence of positive integers, got {value!r}"
+                )
+            raw_items: Sequence[Any] = parts
+        elif isinstance(value, Sequence) and not isinstance(value, bytes | bytearray):
+            if len(value) == 0:
+                raise ValueError(
+                    f"static_micro_batch_lens must be a non-empty sequence of positive integers, got {value!r}"
+                )
+            raw_items = value
+        else:
+            raise ValueError(
+                f"static_micro_batch_lens must be a non-empty sequence of positive integers, got {value!r}"
+            )
+        parsed: list[int] = []
+        for item in raw_items:
+            if isinstance(item, bool):
+                raise ValueError(f"static_micro_batch_lens entries must be positive integers, got {value!r}")
+            if isinstance(item, str):
+                stripped = item.strip()
+                if not stripped:
+                    raise ValueError(f"static_micro_batch_lens entries must be positive integers, got {value!r}")
+                n = int(stripped)
+            elif isinstance(item, int):
+                n = int(item)
+            else:
+                raise ValueError(f"static_micro_batch_lens entries must be positive integers, got {value!r}")
+            if n <= 0:
+                raise ValueError(f"static_micro_batch_lens entries must be positive integers, got {value!r}")
+            parsed.append(n)
+        return tuple(sorted(set(parsed)))
+
+
 @dataclasses.dataclass(frozen=True)
 class TPUEngineOptions:
     """TPU options of the TorchTitan engine. ``None`` means "use the default derived from the rest of the config".
@@ -241,8 +287,27 @@ class TPUEngineOptions:
             "attention.inner_attention")`` benchmark memory policy).
         static_micro_batch_len: Pad every packed micro-batch to at least this many tokens (rounded up to the
             sequence bucket), e.g. the ``use_dynamic_bsz`` token budget, so the trainer compiles one sequence shape
-            instead of one per length bucket it meets (default: unset, off). When ``gdn_auto_row_slot_len`` is set,
-            must be ``>= gdn_auto_row_slot_len`` and divisible by ``gdn_auto_row_slot_len``.
+            instead of one per length bucket it meets (default: unset, off). Mutually exclusive with
+            ``static_micro_batch_lens``. When ``gdn_auto_row_slot_len`` is set, must be ``>= gdn_auto_row_slot_len``
+            and divisible by ``gdn_auto_row_slot_len``.
+        static_micro_batch_lens: Sorted tuple of positive token tiers (e.g. ``[20480, 32768]`` or ``"20480,32768"``).
+            Each packed micro-batch snaps to the smallest tier ``>= resolved`` (each tier rounded up to the sequence
+            bucket), or keeps ``resolved`` when it exceeds the highest tier, avoiding the single-bucket overflow
+            cliff on multi-micro-batch spill steps while bounding XLA compilations to one shape per tier (default:
+            unset, off). Mutually exclusive with ``static_micro_batch_len``. When ``gdn_auto_row_slot_len`` is set,
+            every tier must be ``>= gdn_auto_row_slot_len`` and divisible by ``gdn_auto_row_slot_len``.
+        compile_warmup: Opt-in startup XLA compile warmup during ``TorchTitanTPUEngine.initialize()`` (default:
+            ``False``). When ``True``, runs minimal synthetic packed passes for every configured bucket in
+            ``static_micro_batch_lens`` (or ``static_micro_batch_len`` / ``static_log_prob_micro_batch_len``):
+            forward + backward and forward-only log-prob passes for actor engines (using
+            ``static_log_prob_micro_batch_len`` for forward-only when set, otherwise every configured bucket), and
+            forward-only passes for reference engines. With ``gdn_auto_row_slot_len``, warms every reachable GDN
+            layout (``row_slot``, ``single_doc``, ``segmented``) per bucket. Clears gradients and restores module
+            buffers, KDA document budgets, ``.training`` flags, and CPU/TPU RNG states without stepping the
+            optimizer. Eliminates step-1 and mid-run bucket-transition ``fwd_bwd`` / ``fwd_only`` XLA compile stalls
+            (one-time Step 1 AdamW optimizer compilation, ``calculate_entropy=True`` entropy graphs, and custom PPO
+            loss row-bucketing graphs are not warmed; post-warmup Dynamo compiles emit a warning on early steps).
+            Rejected under ``trainer_mode=graph_trainer`` (use ``precompile_train_step=True`` there).
         static_max_response_len: Pad every micro-batch's response-length bucket to at least this many tokens (e.g.
             ``max_response_length``), so response-shaped tensors also keep one shape (default: unset, off).
         loss_row_bucketing: Pad the PPO loss inputs of every micro-batch with fully masked rows up to a common row
@@ -274,8 +339,8 @@ class TPUEngineOptions:
             micro-batches run segmented. Ranks agree via bitwise-AND all-reduce so SPMD collectives share one compiled
             shape. Mutually exclusive with ``gdn_row_slot_len``; requires ``use_fused_linear_cross_entropy``,
             ``tensor_parallel_size == 1``, contiguous CP layout (no ``headtail`` balancer), and any configured
-            ``static_micro_batch_len`` / ``static_log_prob_micro_batch_len`` to be ``>= gdn_auto_row_slot_len`` and
-            divisible by ``gdn_auto_row_slot_len``.
+            ``static_micro_batch_len`` / ``static_micro_batch_lens`` tier / ``static_log_prob_micro_batch_len`` to be
+            ``>= gdn_auto_row_slot_len`` and divisible by ``gdn_auto_row_slot_len``.
         fuse_gdn_projections: Set ``fuse_input_projections=True`` on every GatedDeltaNet config in ``model_spec.model``
             before build (``google-pytorch/torchtitan#216``), fusing the six bias-free input projections into one
             matmul (default: unset, off). Requires ``tensor_parallel_size == 1`` (``TP == 1``) and fails loudly if TP is
@@ -284,9 +349,9 @@ class TPUEngineOptions:
             using the shared slot classifier so micro-batches compiling to the same slot / segmentation program run
             back to back (default: unset, off).
         static_log_prob_micro_batch_len: Static packed micro-batch length in tokens for forward-only
-            (old / reference log-prob) passes, overriding ``static_micro_batch_len`` when ``forward_only=True``
-            (default: unset, off). When ``gdn_auto_row_slot_len`` is set, must be ``>= gdn_auto_row_slot_len`` and
-            divisible by ``gdn_auto_row_slot_len``.
+            (old / reference log-prob) passes, overriding ``static_micro_batch_len`` / ``static_micro_batch_lens`` when
+            ``forward_only=True`` (default: unset, off). When ``gdn_auto_row_slot_len`` is set, must be
+            ``>= gdn_auto_row_slot_len`` and divisible by ``gdn_auto_row_slot_len``.
         gdn_row_slot_len: Qwen3.5: start every sequence of a packed micro-batch at a multiple of this many tokens
             and run the GatedDeltaNet over rows of this length (one sequence per row) instead of restarting it at
             packed documents through Tokamax ``segment_ids`` (default: unset, off). Needs every sequence <= this
@@ -338,6 +403,8 @@ class TPUEngineOptions:
     ep_paired_grouped_mm: Optional[bool] = None
     ac_save_splash_and_routing: Optional[bool] = None
     static_micro_batch_len: Optional[int] = None
+    static_micro_batch_lens: Optional[tuple[int, ...]] = None
+    compile_warmup: bool = False
     static_max_response_len: Optional[int] = None
     loss_row_bucketing: Optional[bool] = None
     static_micro_batch_num_seqs: Optional[int] = None
@@ -358,12 +425,24 @@ class TPUEngineOptions:
     precompile_train_step: Optional[bool] = None
 
     def __post_init__(self) -> None:
+        if self.static_micro_batch_lens is not None:
+            parsed_lens = StaticMicroBatchLens.parse(self.static_micro_batch_lens)
+            object.__setattr__(self, "static_micro_batch_lens", parsed_lens)
+        if self.static_micro_batch_len is not None and self.static_micro_batch_lens is not None:
+            raise ValueError(
+                f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.static_micro_batch_len and static_micro_batch_lens "
+                "are mutually exclusive"
+            )
         if self.static_micro_batch_num_seqs is not None and (
             isinstance(self.static_micro_batch_num_seqs, bool) or self.static_micro_batch_num_seqs < 1
         ):
             raise ValueError(
                 f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.static_micro_batch_num_seqs must be >= 1, "
                 f"got {self.static_micro_batch_num_seqs!r}"
+            )
+        if not isinstance(self.compile_warmup, bool):
+            raise ValueError(
+                f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.compile_warmup must be a bool, got {self.compile_warmup!r}"
             )
 
 
@@ -395,6 +474,8 @@ _ENGINE_KINDS: dict[str, Any] = {
     "ep_paired_grouped_mm": bool,
     "ac_save_splash_and_routing": bool,
     "static_micro_batch_len": int,
+    "static_micro_batch_lens": StaticMicroBatchLens,
+    "compile_warmup": bool,
     "static_max_response_len": int,
     "loss_row_bucketing": bool,
     "static_micro_batch_num_seqs": int,
@@ -517,6 +598,11 @@ def get_tpu_engine_options(engine_config: Any) -> TPUEngineOptions:
             raise ValueError(
                 f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.{pos_int_key} must be >= 1, got {values[pos_int_key]!r}"
             )
+    if values.get("static_micro_batch_len") is not None and values.get("static_micro_batch_lens") is not None:
+        raise ValueError(
+            f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.static_micro_batch_len and static_micro_batch_lens "
+            "are mutually exclusive"
+        )
     if values.get("gdn_auto_row_slot_len") and values.get("gdn_row_slot_len"):
         raise ValueError(
             f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.gdn_auto_row_slot_len and gdn_row_slot_len are mutually exclusive"
@@ -530,6 +616,15 @@ def get_tpu_engine_options(engine_config: Any) -> TPUEngineOptions:
                     f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.{static_key} ({static_val}) must be >= "
                     f"gdn_auto_row_slot_len ({auto_slot_len}) and divisible by gdn_auto_row_slot_len"
                 )
+        static_lens = values.get("static_micro_batch_lens")
+        if static_lens is not None:
+            bad_tiers = [tier for tier in static_lens if tier < auto_slot_len or tier % auto_slot_len != 0]
+            if bad_tiers:
+                raise ValueError(
+                    f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.static_micro_batch_lens tier(s) {bad_tiers} "
+                    f"(from {list(static_lens)}) must each be >= gdn_auto_row_slot_len ({auto_slot_len}) "
+                    "and divisible by gdn_auto_row_slot_len"
+                )
     if values.get("ep_token_chunks") is not None and values["ep_token_chunks"] < 1:
         raise ValueError(
             f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.ep_token_chunks must be >= 1, got {values['ep_token_chunks']!r}"
@@ -540,10 +635,17 @@ def get_tpu_engine_options(engine_config: Any) -> TPUEngineOptions:
             f"got {values['static_micro_batch_num_seqs']!r}"
         )
     _normalize_trainer_mode(values)
+    if values.get("compile_warmup") is None:
+        values.pop("compile_warmup", None)
     if values.get("precompile_train_step") and values.get("trainer_mode") != TRAINER_MODE_GRAPH_TRAINER:
         raise ValueError(
             f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.precompile_train_step needs "
             f"trainer_mode={TRAINER_MODE_GRAPH_TRAINER}"
+        )
+    if values.get("compile_warmup") and values.get("trainer_mode") == TRAINER_MODE_GRAPH_TRAINER:
+        raise ValueError(
+            f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.compile_warmup is not supported with "
+            f"trainer_mode={TRAINER_MODE_GRAPH_TRAINER}; use precompile_train_step=True instead"
         )
     return TPUEngineOptions(**values)
 
