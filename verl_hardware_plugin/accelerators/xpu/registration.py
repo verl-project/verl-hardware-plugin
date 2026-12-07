@@ -35,3 +35,10 @@ try:
     xpu_nixl_checkpoint_engine.register()
 except Exception as exc:
     logger.debug("XPU NIXL checkpoint engine registration failed: %s", exc)
+
+try:
+    from verl_hardware_plugin.accelerators.xpu.engines import xpu_mooncake_checkpoint_engine
+
+    xpu_mooncake_checkpoint_engine.register()
+except Exception as exc:
+    logger.debug("XPU Mooncake checkpoint engine registration failed: %s", exc)
