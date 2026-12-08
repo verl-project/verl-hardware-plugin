@@ -40,8 +40,14 @@ def model_config(**overrides):
     return SimpleNamespace(**fields)
 
 
+# verl's ppo_trainer defaults fill model.lora with the Megatron LoRA fields.
+VERL_DEFAULT_MEGATRON_LORA = {"type": "lora", "rank": 0, "alpha": 32, "a2a_experimental": False}
+
+
 def test_lora_spec_maps_hf_projections_to_native_linears():
     assert lora_spec(model_config(lora_rank=0)) is None
+    assert lora_spec(model_config(lora_rank=0, lora=VERL_DEFAULT_MEGATRON_LORA)) is None
+    assert lora_spec(model_config(lora=VERL_DEFAULT_MEGATRON_LORA)).rank == 8
     spec = lora_spec(model_config())
     assert (spec.rank, spec.alpha, spec.target_modules) == (8, 16.0, ("w1", "w2", "w3", "wo", "wqkv"))
     spec = lora_spec(model_config(target_modules=["v_proj", "q_proj", "k_proj", "down_proj"]))
@@ -59,7 +65,7 @@ def test_lora_spec_maps_hf_projections_to_native_linears():
         (dict(lora_adapter_path="/adapters/run-1"), "lora_adapter_path"),
         (dict(lora_rank=0, lora_adapter_path="/adapters/run-1"), "lora_adapter_path"),
         (dict(target_parameters=["experts"]), "target_parameters"),
-        (dict(lora={"rank": 8}), "unset model.lora"),
+        (dict(lora={**VERL_DEFAULT_MEGATRON_LORA, "rank": 8}), "not model.lora"),
     ],
 )
 def test_lora_spec_rejects_configurations_the_native_path_cannot_honor(overrides, message):

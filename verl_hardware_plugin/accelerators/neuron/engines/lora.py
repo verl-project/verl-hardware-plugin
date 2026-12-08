@@ -34,9 +34,15 @@ class LoraSpec:
 
 def lora_spec(model_config):
     """Translate verl's LoRA fields to TorchTitan targets, or None without LoRA."""
-    if getattr(model_config, "lora", None):
+    # verl fills model.lora with Megatron defaults; like verl, treat it as requested only with a rank.
+    megatron_rank = int((getattr(model_config, "lora", None) or {}).get("rank", 0) or 0)
+    adapter_path = getattr(model_config, "lora_adapter_path", None)
+    rank = int(model_config.lora_rank)
+    if rank <= 0 and megatron_rank <= 0 and not adapter_path:
+        return None
+    if megatron_rank > 0:
         raise ValueError(
-            "Trainium LoRA uses model.lora_rank, model.lora_alpha and model.target_modules; unset model.lora"
+            "Trainium LoRA uses model.lora_rank, model.lora_alpha and model.target_modules, not model.lora"
         )
     unsupported = [
         name
@@ -45,9 +51,6 @@ def lora_spec(model_config):
     ]
     if unsupported:
         raise ValueError(f"Trainium LoRA does not support model.{', model.'.join(unsupported)}")
-    rank = int(model_config.lora_rank)
-    if rank <= 0:
-        return None
     targets = model_config.target_modules
     if targets == "all-linear":
         names = set(_NATIVE_TARGETS)
