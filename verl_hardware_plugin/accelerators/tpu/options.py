@@ -389,6 +389,11 @@ class TPUEngineOptions:
     enable_tpu_topo_mesh: bool = False
     ep_token_chunks: Optional[int] = None
     ep_paired_grouped_mm: Optional[bool] = None
+    ep_overflow_mode: Optional[str] = None
+    ep_chunk_dw_fp32: Optional[bool] = None
+    ep_max_inflight_chunks: Optional[int] = None
+    ep_roe_reduce_block_size: Optional[int] = None
+    ep_roe_3d_tokens: Optional[bool] = None
     ac_save_splash_and_routing: Optional[bool] = None
     static_micro_batch_len: Optional[int] = None
     static_max_response_len: Optional[int] = None
@@ -477,6 +482,11 @@ _ENGINE_KINDS: dict[str, Any] = {
     "enable_tpu_topo_mesh": bool,
     "ep_token_chunks": int,
     "ep_paired_grouped_mm": bool,
+    "ep_overflow_mode": str,
+    "ep_chunk_dw_fp32": bool,
+    "ep_max_inflight_chunks": int,
+    "ep_roe_reduce_block_size": int,
+    "ep_roe_3d_tokens": bool,
     "ac_save_splash_and_routing": bool,
     "static_micro_batch_len": int,
     "static_max_response_len": int,
@@ -513,6 +523,7 @@ _ENGINE_CHOICES: dict[str, tuple[str, ...]] = {
     "context_parallel_gdn_strategy": ("all_to_all", "allgather_reducescatter"),
     "context_parallel_gdn_reduce_dtype": ("float32", "bfloat16"),
     "ep_transport": ("auto", "ring_of_experts", "ragged_all_to_all"),
+    "ep_overflow_mode": ("drop", "chunked"),
 }
 
 # engine_kwargs.tpu.trainer_mode values.
@@ -531,6 +542,10 @@ _ENGINE_LEGACY_ENV_VARS = {
     "qwen3_pallas_experts": "VERL_TPU_QWEN3_PALLAS_EXPERTS",
     "moe_paired_gemm": "VERL_MOE_PAIRED_GEMM",
     "fp32_logits": "VERL_TPU_FP32_LOGITS",
+    "ep_overflow_mode": "VERL_TPU_EP_OVERFLOW_MODE",
+    "ep_chunk_dw_fp32": "VERL_TPU_EP_CHUNK_DW_FP32",
+    "ep_max_inflight_chunks": "VERL_TPU_EP_MAX_INFLIGHT_CHUNKS",
+    "ep_roe_reduce_block_size": "VERL_TPU_EP_ROE_REDUCE_BLOCK_SIZE",
 }
 _ENGINE_LEGACY_CONFIG_FIELDS = (
     "use_splash_attention",
@@ -621,10 +636,11 @@ def get_tpu_engine_options(engine_config: Any) -> TPUEngineOptions:
                     f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.{static_key} ({static_val}) must be >= "
                     f"gdn_auto_row_slot_len ({auto_slot_len}) and divisible by gdn_auto_row_slot_len"
                 )
-    if values.get("ep_token_chunks") is not None and values["ep_token_chunks"] < 1:
-        raise ValueError(
-            f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.ep_token_chunks must be >= 1, got {values['ep_token_chunks']!r}"
-        )
+    for positive_key in ("ep_token_chunks", "ep_max_inflight_chunks", "ep_roe_reduce_block_size"):
+        if values.get(positive_key) is not None and values[positive_key] < 1:
+            raise ValueError(
+                f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.{positive_key} must be >= 1, got {values[positive_key]!r}"
+            )
     if values.get("static_micro_batch_num_seqs") is not None and values["static_micro_batch_num_seqs"] < 1:
         raise ValueError(
             f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.static_micro_batch_num_seqs must be >= 1, "

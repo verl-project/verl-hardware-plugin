@@ -14,7 +14,9 @@ per-backend options (`rollout.engine_kwargs.vllm`), e.g.
 `moe_reuse_inverse_perm`, `moe_bf16_combine`, `moe_router_vpu_gather_bwd`, `moe_paired_fused_dinput`, `lce_fwd_block_sizes`,
 `cp_full_positions`, `gdn_auto_row_slot_len`, `gdn_fused_chunk_size`, `fuse_gdn_projections`, `sort_micro_batches_by_slot`,
 `gdn_row_slot_len`, `trainer_mode`, `graph_trainer`, `precompile_train_step`, `model_kernels`,
-`ep_capacity_factor`, `ep_transport`, `qwen3_pallas_experts`, `moe_paired_gemm`,
+`ep_capacity_factor`, `ep_transport`, `ep_overflow_mode`, `ep_token_chunks`, `ep_max_inflight_chunks`,
+`ep_chunk_dw_fp32`, `ep_paired_grouped_mm`, `ep_roe_3d_tokens`, `ep_roe_reduce_block_size`,
+`qwen3_pallas_experts`, `moe_paired_gemm`,
 `context_parallel_strategy`, `context_parallel_gdn_strategy` and `context_parallel_gdn_reduce_dtype` (see
 `TPUEngineOptions` in `options.py`); an unknown key is an error. The older `torchtitan.<option>` fields and `VERL_TPU_*` environment variables still work but are
 deprecated and log a warning.

@@ -10,7 +10,7 @@ import torch
 from tensordict import TensorDict
 from tensordict.tensorclass import NonTensorData
 
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import log_micro_batch_fill
 
 

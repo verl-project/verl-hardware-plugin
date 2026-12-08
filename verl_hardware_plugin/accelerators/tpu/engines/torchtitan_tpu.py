@@ -1275,8 +1275,13 @@ class TorchTitanTPUEngine(BaseEngine):
             expert_parallel_degree=self.engine_config.expert_parallel_size,
             ep_transport=tpu_options.ep_transport,
             ep_capacity_factor=tpu_options.ep_capacity_factor,
+            ep_overflow_mode=tpu_options.ep_overflow_mode,
             ep_token_chunks=tpu_options.ep_token_chunks,
+            ep_max_inflight_chunks=tpu_options.ep_max_inflight_chunks,
+            ep_chunk_dw_fp32=tpu_options.ep_chunk_dw_fp32,
             ep_paired_grouped_mm=bool(tpu_options.ep_paired_grouped_mm),
+            ep_roe_3d_tokens=tpu_options.ep_roe_3d_tokens,
+            ep_roe_reduce_block_size=tpu_options.ep_roe_reduce_block_size,
         )
         if setup is not None and setup.configure is not None:
             setup.configure(
