@@ -94,6 +94,7 @@ from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (
     apply_fp32_logits_tpu,
     apply_tpu_precision_patches,
     bucket_length,
+    build_splash_knobs,
     chunked_entropy_from_hidden_tpu,
     compute_global_batch_num_tokens,
     compute_tpu_logprobs_chunked,
@@ -1479,9 +1480,24 @@ class TorchTitanTPUEngine(BaseEngine):
             if parallelism.tensor_parallel_degree > 1:
                 raise ValueError("fuse_gdn_projections does not support tensor parallelism")
             gdn_slot_schedule.enable_fused_gdn_projections(self.config.model_spec.model)
-        for override_import in tpu_model_kernels.override_imports(self._tpu_kernels):
+        for override_import in tpu_model_kernels.override_imports(
+            self._tpu_kernels, gdn_fused_chunk_size=tpu_options.gdn_fused_chunk_size
+        ):
             if override_import not in self.config.override.imports:
                 self.config.override.imports.append(override_import)
+        # engine_kwargs.tpu.moe_*: torchtitan's TPU MoE config overrides (google-pytorch/torchtitan#282, #283).
+        for moe_override in tpu_model_kernels.moe_override_imports(
+            reuse_inverse_perm=tpu_options.moe_reuse_inverse_perm,
+            bf16_combine=tpu_options.moe_bf16_combine,
+            router_vpu_gather_bwd=tpu_options.moe_router_vpu_gather_bwd,
+            paired_fused_dinput=tpu_options.moe_paired_fused_dinput,
+        ):
+            if moe_override not in self.config.override.imports:
+                self.config.override.imports.append(moe_override)
+        # engine_kwargs.tpu.splash_attention: torchtitan SplashKnobs for the SplashAttention modules installed below.
+        if tpu_options.splash_attention and not self._use_splash_attention:
+            raise ValueError("engine_kwargs.tpu.splash_attention needs use_splash_attention")
+        self._splash_knobs = build_splash_knobs(tpu_options.splash_attention)
         self._bin_slot_len = int(os.environ.get("VERL_TPU_BIN_SLOT_LEN", "0") or 0)
         if self._graph_trainer_mode:
             init_slot = self._gdn_row_slot_len or self._bin_slot_len
@@ -1517,7 +1533,7 @@ class TorchTitanTPUEngine(BaseEngine):
             apply_fp32_logits_tpu(model_parts)
         if self._use_splash_attention:
             set_splash_max_block_size(resolve_tpu_splash_max_block_size(engine_config))
-        install_tpu_attention(model_parts, use_splash=self._use_splash_attention)
+        install_tpu_attention(model_parts, use_splash=self._use_splash_attention, splash_knobs=self._splash_knobs)
 
         if self._graph_trainer_mode:
             # After every module swap above: annotate the final module tree for the graph passes.
@@ -2010,7 +2026,8 @@ class TorchTitanTPUEngine(BaseEngine):
             if global_max_docs > 0:
                 if graph_mode:
                     # The traced graph freezes max_num_segments: set it on the first step, then only check later
-                    # steps against it.
+                    # steps against it. The fused GatedDeltaNet override (gdn_fused_chunk_size) ignores the budget
+                    # and keeps every document apart, so there a later step may pack more documents.
                     updated = 0
                     if self._kda_pinned_budget is None:
                         self._kda_pinned_budget = graph_trainer_mode.initial_kda_document_budget(
@@ -2018,7 +2035,8 @@ class TorchTitanTPUEngine(BaseEngine):
                         )
                         updated = tpu_model_kernels.set_packed_document_budget(self.module, self._kda_pinned_budget)
                     budget = self._kda_pinned_budget
-                    graph_trainer_mode.check_kda_document_budget(budget, global_max_docs)
+                    if graph_trainer_mode.kda_document_budget_applies(tpu_options, self._tpu_kernels):
+                        graph_trainer_mode.check_kda_document_budget(budget, global_max_docs)
                 else:
                     budget = tpu_model_kernels.packed_document_budget(global_max_docs)
                     updated = tpu_model_kernels.set_packed_document_budget(self.module, budget)
@@ -2140,17 +2158,18 @@ class TorchTitanTPUEngine(BaseEngine):
         from torchtitan.distributed.spmd_types import annotate_input_spmd_types
         from torchtitan.models.common.decoder_sharding import CP, DP, TP, SpmdType
 
-        if "token_mask" in input_dict:
-            annotate_input_spmd_types(
-                self.parallel_dims,
-                {"token_mask": input_dict["token_mask"]},
-                {
-                    "token_mask": SpmdType(
-                        {DP: spmd.V, CP: spmd.V, TP: spmd.R},
-                        partition_spec=spmd.PartitionSpec((DP, CP)),
-                    )
-                },
-            )
+        for mask_key in ("padding_mask", "token_mask"):
+            if mask_key in input_dict:
+                annotate_input_spmd_types(
+                    self.parallel_dims,
+                    {mask_key: input_dict[mask_key]},
+                    {
+                        mask_key: SpmdType(
+                            {DP: spmd.V, CP: spmd.V, TP: spmd.R},
+                            partition_spec=spmd.PartitionSpec((DP, CP)),
+                        )
+                    },
+                )
         if "cp_full_segment_ids" in input_dict:
             cs = input_dict["cp_full_segment_ids"]
             trailing = (None,) * (cs.ndim - 1)
@@ -2219,18 +2238,25 @@ class TorchTitanTPUEngine(BaseEngine):
                 target_ids = target_ids.index_select(0, output_args["gdn_slot_src"])
 
         mods = getattr(self, "module", None)
-        use_moe_skip_pad = (
-            os.getenv("VERL_TPU_MOE_SKIP_PAD", "1") != "0"
-            and mods is not None
-            and len(mods) > 0
-            and gdn_slot_schedule.forward_accepts_kwarg(mods[0], "token_mask")
-        )
-        token_mask_cpu: Optional[torch.Tensor] = None
-        if use_moe_skip_pad:
+        ep_enabled = bool(parallel_dims is not None and getattr(parallel_dims, "ep_enabled", False))
+        # Merged torchtitan (#282) takes ``padding_mask`` (True = padding); fall back to legacy ``token_mask``
+        # (True = real token) on older torchtitan builds.
+        moe_mask_key: Optional[str] = None
+        if os.getenv("VERL_TPU_MOE_SKIP_PAD", "1") != "0" and not ep_enabled and mods:
+            if gdn_slot_schedule.forward_accepts_kwarg(mods[0], "padding_mask"):
+                moe_mask_key = "padding_mask"
+            elif gdn_slot_schedule.forward_accepts_kwarg(mods[0], "token_mask"):
+                moe_mask_key = "token_mask"
+        moe_mask_cpu: Optional[torch.Tensor] = None
+        if moe_mask_key is not None:
             orig_seq_len = int(output_args["orig_seq_len"])
-            token_mask_cpu = torch.arange(full_padded_len, dtype=torch.int64) < orig_seq_len
+            positions_full = torch.arange(full_padded_len, dtype=torch.int64)
+            if moe_mask_key == "padding_mask":
+                moe_mask_cpu = positions_full >= orig_seq_len
+            else:
+                moe_mask_cpu = positions_full < orig_seq_len
             if slot_src_cpu is not None:
-                token_mask_cpu = token_mask_cpu.index_select(0, slot_src_cpu)
+                moe_mask_cpu = moe_mask_cpu.index_select(0, slot_src_cpu)
 
         assert self._graph_policy_loss_config is not None
         seq_ids_cpu: Optional[torch.Tensor] = None
@@ -2266,8 +2292,8 @@ class TorchTitanTPUEngine(BaseEngine):
             loss_mask = loss_mask.index_select(0, local_cp_idx).contiguous()
             if seq_ids_cpu is not None:
                 seq_ids_cpu = seq_ids_cpu.index_select(0, local_cp_idx).contiguous()
-            if token_mask_cpu is not None:
-                token_mask_cpu = token_mask_cpu.index_select(0, local_cp_idx).contiguous()
+            if moe_mask_cpu is not None:
+                moe_mask_cpu = moe_mask_cpu.index_select(0, local_cp_idx).contiguous()
 
         if seq_ids_cpu is not None:
             labels: tuple[torch.Tensor, ...] = (
@@ -2300,9 +2326,9 @@ class TorchTitanTPUEngine(BaseEngine):
         }
         if "cp_full_positions" in extra_inputs:
             input_dict["cp_full_positions"] = extra_inputs["cp_full_positions"]
-        if token_mask_cpu is not None:
-            input_dict["token_mask"] = token_mask_cpu.to(device=device, non_blocking=True).contiguous()
-        if "token_mask" in input_dict or "cp_full_segment_ids" in input_dict:
+        if moe_mask_key is not None and moe_mask_cpu is not None:
+            input_dict[moe_mask_key] = moe_mask_cpu.to(device=device, non_blocking=True).contiguous()
+        if "padding_mask" in input_dict or "token_mask" in input_dict or "cp_full_segment_ids" in input_dict:
             self._annotate_graph_extra_spmd_types(input_dict)
         if hasattr(self.trainer, "active_slot_len") and output_args.get("active_bin_slot"):
             self.trainer.active_slot_len = int(output_args["active_bin_slot"])
@@ -2408,7 +2434,12 @@ class TorchTitanTPUEngine(BaseEngine):
             cp_group = (
                 self.get_context_parallel_group() if (parallel_dims is not None and parallel_dims.cp_enabled) else None
             )
-            self.trainer.loss_fn = graph_trainer_mode.GraphPolicyLoss(loss_config, self._tpu_kernels, cp_group=cp_group)
+            self.trainer.loss_fn = graph_trainer_mode.GraphPolicyLoss(
+                loss_config,
+                self._tpu_kernels,
+                cp_group=cp_group,
+                lce_fwd_block_sizes=getattr(getattr(self, "_tpu_options", None), "lce_fwd_block_sizes", None),
+            )
             self._graph_policy_loss_config = loss_config
         elif loss_config != self._graph_policy_loss_config:
             raise RuntimeError(
@@ -3371,6 +3402,7 @@ class TorchTitanTPUEngineWithLMHead(TorchTitanTPUEngine):
                         getattr(self, "_tpu_kernels", frozenset()),
                         hidden_size=int(lm_head_weight_t.shape[0]),
                         vocab_size=int(lm_head_weight_t.shape[1]),
+                        fwd_block_sizes=getattr(getattr(self, "_tpu_options", None), "lce_fwd_block_sizes", None),
                     ),
                 )
                 post_gather_src = output_args.get(gdn_slot_schedule.POST_GATHER_CONTIG_SRC_KEY)

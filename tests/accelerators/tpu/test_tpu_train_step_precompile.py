@@ -5,6 +5,7 @@
 
 import asyncio
 import contextlib
+import dataclasses
 import functools
 from types import SimpleNamespace
 from unittest import mock
@@ -212,6 +213,14 @@ def test_precompile_skips_when_not_applicable():
     engine.trainer._optimizer_in_graph = True
     assert "in_graph" in reason()
     engine.trainer._optimizer_in_graph = False
+    # The Mosaic KDA kernels pin the first step's document count; the fused GatedDeltaNet has no such cap.
+    engine._tpu_kernels = frozenset({"kda"})
+    assert "kda_document_budget" in reason()
+    # Past the budget check, the next check (the loss) decides.
+    engine._tpu_options = dataclasses.replace(options, gdn_fused_chunk_size=128)
+    assert "entropy" in reason(loss_fn=_loss_fn(entropy_coeff=0.01))
+    engine._tpu_options = options
+    engine._tpu_kernels = frozenset()
     engine._graph_trainer_traced_len = 48
     assert reason() == "graph step already traced"
 

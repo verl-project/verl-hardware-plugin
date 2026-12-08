@@ -51,6 +51,8 @@ TPU_ENGINE_KWARGS_KEY = "tpu"
 TPU_SYNC_DEFAULT_PARALLELISM = 8
 # Consecutive tensors per transfer stage of the controller, unless engine_kwargs.tpu-sync.group_size overrides it.
 TPU_SYNC_DEFAULT_GROUP_SIZE = 16
+# Chunk sizes of TorchTitan's fused conv1d + GatedDeltaNet override (engine_kwargs.tpu.gdn_fused_chunk_size).
+GDN_FUSED_CHUNK_SIZES = (64, 128)
 
 _warned: set[str] = set()
 
@@ -143,6 +145,28 @@ def _apply_legacy_env(
 # ---------------------------------------------------------------------------------------------------------------
 # TorchTitan engine: actor_rollout_ref.{actor,ref}.torchtitan.engine_kwargs.tpu
 # ---------------------------------------------------------------------------------------------------------------
+
+
+class BlockSizeTriple:
+    """Values of ``engine_kwargs.tpu.lce_fwd_block_sizes``: three positive ints ``(b, h, v)``.
+
+    Accepts a list / tuple of three ints or a ``"b,h,v"`` string (e.g. from an environment variable in a recipe).
+    """
+
+    @classmethod
+    def parse(cls, value: Any) -> tuple[int, int, int]:
+        if isinstance(value, Mapping):
+            raise ValueError(value)
+        parts = value.split(",") if isinstance(value, str) else list(value)
+        if len(parts) != 3:
+            raise ValueError(value)
+        sizes: list[int] = []
+        for part in parts:
+            size = int(part.strip()) if isinstance(part, str) else part
+            if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+                raise ValueError(value)
+            sizes.append(size)
+        return (sizes[0], sizes[1], sizes[2])
 
 
 @dataclasses.dataclass(frozen=True)
@@ -256,12 +280,33 @@ class TPUEngineOptions:
             (default: unset, the power-of-two bucket only).
         splash_max_block_size: Largest Splash attention block size, a power of two >= 128 (default: ``512``,
             torchtitan's). Long packed micro-batches run faster with ``1024``.
+        splash_attention: Fields of TorchTitan's ``SplashAttentionKernelConfig`` (``tpu_job_config.py``) that tune the
+            ``SplashAttention`` modules the engine installs, e.g. ``{sa_use_tokamax: true, sa_max_block: 2048}``
+            (default: unset, TorchTitan's defaults). The engine builds ``SplashAttentionKernelConfig(**cfg)`` and
+            passes ``workarounds.splash_knobs_from_config(...)`` as ``SplashAttention(knobs=...)``. Only the fields
+            ``splash_knobs_from_config`` reads are accepted (``engines.tpu_utils.SPLASH_KNOB_FIELDS``); unknown
+            fields and fields the engine's ``SplashAttention`` would ignore raise. Needs ``use_splash_attention``
+            and a TorchTitan whose ``SplashAttention`` takes ``knobs`` (``google-pytorch/torchtitan#281``).
         mixed_precision_reduce: dtype of the FSDP gradient reduce-scatter, ``float32`` (default, torchtitan's) or
             ``bfloat16`` (half the traffic; a performance A/B option).
         moe_paired_grouped_mm: Qwen3 MoE: run the W1/W3 expert projections with torchtitan's paired Pallas grouped
             matmul, sharing the routed-token loads (default: ``False``).
         moe_native_weight_layout: Qwen3 MoE: store the expert weights in the kernel-native ``(E, K, N)`` layout;
             ``state_dict()`` / ``load_state_dict()`` still use the canonical layout and names (default: ``False``).
+        moe_reuse_inverse_perm: TPU MoE (EP=1 combine): carry the dispatch's inverse permutation to the combine
+            instead of recomputing it (``reuse_inverse_perm`` of TorchTitan's ``tpu_moe_dispatch_options`` override,
+            ``google-pytorch/torchtitan#282``; default: unset, off).
+        moe_bf16_combine: TPU MoE (EP=1 combine): sum the top-k routes in BF16 (``bf16_combine`` of the same
+            override; default: unset, off).
+        moe_router_vpu_gather_bwd: TPU MoE router: scatter-free VPU backward for the router's gather (TorchTitan's
+            ``tpu_moe_router_vpu_gather_bwd`` override, ``google-pytorch/torchtitan#282``; default: unset, off).
+        moe_paired_fused_dinput: TPU MoE with the paired Pallas grouped matmul: fuse the W1/W3 input gradients into
+            one kernel (TorchTitan's ``paired_grouped_mm_fused_dinput`` override, ``google-pytorch/torchtitan#283``;
+            default: unset, off).
+        lce_fwd_block_sizes: Forward ``(b, h, v)`` tiles of the fused linear cross-entropy log-prob kernel, as a list
+            of three positive ints or ``"b,h,v"`` (default: unset, the backward tiles). Passed as ``fwd_block_sizes``
+            to TorchTitan's ``linear_softmax_cross_entropy_loss`` (``google-pytorch/torchtitan#283``); raises with an
+            older TorchTitan.
         cp_full_positions: Under context parallelism, pass the pre-``cp_shard`` unsharded 1-D ``positions`` to
             ``model.forward`` as ``cp_full_positions`` (``google-pytorch/torchtitan#216``), eliminating per-layer
             ``all_gather(positions)`` across both Ulysses and KV all-gather CP (default: unset, off). Fails loudly if
@@ -276,6 +321,11 @@ class TPUEngineOptions:
             ``tensor_parallel_size == 1``, contiguous CP layout (no ``headtail`` balancer), and any configured
             ``static_micro_batch_len`` / ``static_log_prob_micro_batch_len`` to be ``>= gdn_auto_row_slot_len`` and
             divisible by ``gdn_auto_row_slot_len``.
+        gdn_fused_chunk_size: With the ``kda`` model kernel, use TorchTitan's fused conv1d + GatedDeltaNet override
+            (``tokamax.ops.gated_delta_net``, ``google-pytorch/torchtitan#272``) with this chunk size (``64`` or
+            ``128``) instead of the Mosaic KDA kernels (default: unset, Mosaic KDA kernels). Fails loudly if the model
+            has no ``kda`` kernel. The fused op keeps more forward residuals per GatedDeltaNet layer, so lower
+            ``graph_trainer.save_last_n_layers.gated_delta`` (e.g. ``1``) to keep peak HBM in check.
         fuse_gdn_projections: Set ``fuse_input_projections=True`` on every GatedDeltaNet config in ``model_spec.model``
             before build (``google-pytorch/torchtitan#216``), fusing the six bias-free input projections into one
             matmul (default: unset, off). Requires ``tensor_parallel_size == 1`` (``TP == 1``) and fails loudly if TP is
@@ -304,7 +354,10 @@ class TPUEngineOptions:
             (e.g. ``memory_policy``, ``save_regions``, ``fsdp_barrier_policy``, ``graph_split``).
             Ignored when ``trainer_mode`` is not ``graph_trainer``.
         kda_document_budget: ``trainer_mode=graph_trainer`` with ``kda``: the Tokamax KDA ``max_num_segments`` (packed
-            documents per micro-batch + 1) pinned for the run (default: the first step's count + 1).
+            documents per micro-batch + 1) pinned for the run (default: the first step's count + 1). With
+            ``gdn_fused_chunk_size`` the fused op keeps every document apart: the budget then only applies to inputs
+            that fall back to the Mosaic KDA kernels, is not needed by ``precompile_train_step``, and later steps may
+            pack more documents than it.
         precompile_train_step: ``trainer_mode=graph_trainer`` with standalone rollout replicas (``separate_async``):
             trace and compile the training step on a synthetic micro-batch right after the initial weight sync, while
             the first rollout batch is generated, instead of in the first ``update_actor`` (default: ``False``; see
@@ -342,11 +395,18 @@ class TPUEngineOptions:
     loss_row_bucketing: Optional[bool] = None
     static_micro_batch_num_seqs: Optional[int] = None
     splash_max_block_size: Optional[int] = None
+    splash_attention: Optional[dict[str, Any]] = None
     mixed_precision_reduce: Optional[str] = None
     moe_paired_grouped_mm: Optional[bool] = None
     moe_native_weight_layout: Optional[bool] = None
+    moe_reuse_inverse_perm: Optional[bool] = None
+    moe_bf16_combine: Optional[bool] = None
+    moe_router_vpu_gather_bwd: Optional[bool] = None
+    moe_paired_fused_dinput: Optional[bool] = None
+    lce_fwd_block_sizes: Optional[tuple[int, int, int]] = None
     cp_full_positions: Optional[bool] = None
     gdn_auto_row_slot_len: Optional[int] = None
+    gdn_fused_chunk_size: Optional[int] = None
     fuse_gdn_projections: Optional[bool] = None
     sort_micro_batches_by_slot: Optional[bool] = None
     static_log_prob_micro_batch_len: Optional[int] = None
@@ -364,6 +424,30 @@ class TPUEngineOptions:
             raise ValueError(
                 f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.static_micro_batch_num_seqs must be >= 1, "
                 f"got {self.static_micro_batch_num_seqs!r}"
+            )
+        if self.gdn_fused_chunk_size is not None and (
+            isinstance(self.gdn_fused_chunk_size, bool) or self.gdn_fused_chunk_size not in GDN_FUSED_CHUNK_SIZES
+        ):
+            raise ValueError(
+                f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.gdn_fused_chunk_size must be one of {GDN_FUSED_CHUNK_SIZES}, "
+                f"got {self.gdn_fused_chunk_size!r}"
+            )
+        if self.lce_fwd_block_sizes is not None:
+            try:
+                valid = BlockSizeTriple.parse(self.lce_fwd_block_sizes) == tuple(self.lce_fwd_block_sizes)
+            except (TypeError, ValueError):
+                valid = False
+            if not valid:
+                raise ValueError(
+                    f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.lce_fwd_block_sizes must be three positive ints (b, h, v), "
+                    f"got {self.lce_fwd_block_sizes!r}"
+                )
+        if self.splash_attention is not None and not (
+            isinstance(self.splash_attention, Mapping) and all(isinstance(k, str) for k in self.splash_attention)
+        ):
+            raise ValueError(
+                f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.splash_attention must map SplashAttentionKernelConfig field "
+                f"names to values, got {self.splash_attention!r}"
             )
 
 
@@ -399,11 +483,18 @@ _ENGINE_KINDS: dict[str, Any] = {
     "loss_row_bucketing": bool,
     "static_micro_batch_num_seqs": int,
     "splash_max_block_size": int,
+    "splash_attention": dict,
     "mixed_precision_reduce": str,
     "moe_paired_grouped_mm": bool,
     "moe_native_weight_layout": bool,
+    "moe_reuse_inverse_perm": bool,
+    "moe_bf16_combine": bool,
+    "moe_router_vpu_gather_bwd": bool,
+    "moe_paired_fused_dinput": bool,
+    "lce_fwd_block_sizes": BlockSizeTriple,
     "cp_full_positions": bool,
     "gdn_auto_row_slot_len": int,
+    "gdn_fused_chunk_size": int,
     "fuse_gdn_projections": bool,
     "sort_micro_batches_by_slot": bool,
     "static_log_prob_micro_batch_len": int,
