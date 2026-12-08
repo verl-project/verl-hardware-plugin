@@ -72,10 +72,15 @@ on B60. It applies only when all of these hold; otherwise verl's kernels run unc
 
 `VERL_XPU_FUSED_LOGPROB_TILE="BM,BN,BK,num_warps,num_stages"` overrides the tile, for example to try an unlisted device.
 
-verl's dispatcher for this backend (`_get_backend_kernels` in `verl/utils/kernel/linear_cross_entropy/triton/lce_kernel.py`)
+verl's dispatcher for this backend (`_get_backend_kernels` in `verl/workers/kernel/linear_cross_entropy/triton/lce_kernel.py`)
 lists only `cuda` and `npu` and raises `Unsupported device type: xpu` otherwise. The patch `fused_logprob_dispatch_patch`
 makes `xpu` use the same kernels as `cuda`. It does nothing if verl already accepts `xpu`; switch it off with
 `VERL_XPU_FUSED_LOGPROB_DISPATCH_PATCH=0`.
+
+The same patch also switches those kernels from `triton.language.extra.cuda.libdevice` to Intel's libdevice. The
+CUDA one compiles softcap (`libdevice.tanh`) to an NVIDIA function Intel's Triton cannot link, and the kernel then
+fails to load with `ZE_RESULT_ERROR_INVALID_MODULE_UNLINKED`. A verl that already imports the backend-dispatching
+`triton.language.extra.libdevice` is left alone.
 
 ## Docker
 

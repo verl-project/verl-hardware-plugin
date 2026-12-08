@@ -89,6 +89,69 @@ def test_idempotent(monkeypatch):
     assert getattr(mod, patch_mod._DISPATCH_FUNCTION) is first
 
 
+def _fake_kernels(libdevice_name):
+    kernels = types.ModuleType("fake_lce_cuda")
+    kernels.libdevice = types.ModuleType(libdevice_name)
+    return kernels
+
+
+def _dispatch_module_returning(kernels, accepts_xpu=False):
+    mod = types.ModuleType(patch_mod._DISPATCH_MODULE)
+
+    def get_backend_kernels(device_type):
+        if device_type == "cuda" or (device_type == "xpu" and accepts_xpu):
+            return kernels
+        raise ValueError(f"Unsupported device type: {device_type}")
+
+    setattr(mod, patch_mod._DISPATCH_FUNCTION, get_backend_kernels)
+    return mod
+
+
+INTEL_LIBDEVICE = types.ModuleType("triton.language.extra.intel.libdevice")
+
+
+@pytest.mark.parametrize("accepts_xpu", [False, True])
+def test_cuda_libdevice_is_swapped_for_intel_on_xpu(monkeypatch, accepts_xpu):
+    monkeypatch.setattr(patch_mod, "_intel_libdevice", lambda: INTEL_LIBDEVICE)
+    kernels = _fake_kernels("triton.language.extra.cuda.libdevice")
+    mod = _dispatch_module_returning(kernels, accepts_xpu=accepts_xpu)
+    _load(monkeypatch, mod)
+    assert getattr(mod, patch_mod._DISPATCH_FUNCTION)("xpu") is kernels
+    assert kernels.libdevice is INTEL_LIBDEVICE
+
+
+def test_backend_neutral_libdevice_is_left_alone(monkeypatch):
+    monkeypatch.setattr(patch_mod, "_intel_libdevice", lambda: INTEL_LIBDEVICE)
+    kernels = _fake_kernels("triton.language.extra.libdevice")
+    neutral = kernels.libdevice
+    _load(monkeypatch, _dispatch_module_returning(kernels))
+    getattr(sys.modules[patch_mod._DISPATCH_MODULE], patch_mod._DISPATCH_FUNCTION)("xpu")
+    assert kernels.libdevice is neutral
+
+
+def test_cuda_device_type_keeps_cuda_libdevice(monkeypatch):
+    monkeypatch.setattr(patch_mod, "_intel_libdevice", lambda: INTEL_LIBDEVICE)
+    kernels = _fake_kernels("triton.language.extra.cuda.libdevice")
+    cuda_libdevice = kernels.libdevice
+    mod = _dispatch_module_returning(kernels)
+    _load(monkeypatch, mod)
+    getattr(mod, patch_mod._DISPATCH_FUNCTION)("cuda")
+    assert kernels.libdevice is cuda_libdevice
+
+
+def test_missing_intel_libdevice_keeps_cuda_one(monkeypatch):
+    def no_intel():
+        raise ImportError("no intel libdevice")
+
+    monkeypatch.setattr(patch_mod, "_intel_libdevice", no_intel)
+    kernels = _fake_kernels("triton.language.extra.cuda.libdevice")
+    cuda_libdevice = kernels.libdevice
+    mod = _dispatch_module_returning(kernels)
+    _load(monkeypatch, mod)
+    assert getattr(mod, patch_mod._DISPATCH_FUNCTION)("xpu") is kernels
+    assert kernels.libdevice is cuda_libdevice
+
+
 def test_half_imported_module_is_not_claimed_and_can_be_retried(monkeypatch):
     partial = types.ModuleType(patch_mod._DISPATCH_MODULE)  # dispatcher not defined yet
     _load(monkeypatch, partial)
