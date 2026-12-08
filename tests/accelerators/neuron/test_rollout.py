@@ -21,6 +21,9 @@ class _FakeHttpServer:
     def _preprocess_engine_kwargs(self, engine_kwargs):
         pass
 
+    def _init_model_config(self, model_config):
+        return model_config
+
 
 @pytest.fixture
 def neuron_vllm():
@@ -181,3 +184,11 @@ def test_lora_connect_requires_the_loaded_base_checkpoint(neuron_vllm, load_form
         return
     asyncio.run(call)
     instance.collective_rpc.assert_awaited_once_with("weight_sync_connect", timeout=30, args=({"replica": 0}, schedule))
+
+
+@pytest.mark.parametrize("lora_rank,merged", [(0, False), (16, True)])
+def test_lora_rollout_serves_the_merged_model(neuron_vllm, lora_rank, merged):
+    model_config = SimpleNamespace(lora_rank=lora_rank, lora={"type": "lora", "rank": 0})
+    server = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
+    config = server._init_model_config(model_config)
+    assert config.lora.get("merge", False) is merged
