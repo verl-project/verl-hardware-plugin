@@ -40,7 +40,16 @@ class _MaxTextEngine(BaseEngine):
 
         self._own_group = _single_rank_group()
         self.session = MaxTextSession(self.engine_config, self.model_config)
-        install_detach_handlers()
+
+    def save_model_to_cpu(self):
+        """Separate-async snapshots pi_old every step; MaxText keeps one live copy."""
+        return None
+
+    def restore_model_from_cpu(self, saved_state):
+        del saved_state
+        raise NotImplementedError(
+            "The maxtext strategy keeps one policy copy; set trainer.v1.separate_async.parameter_sync_step=1."
+        )
 
     @property
     def module(self):
@@ -215,38 +224,6 @@ def _paths(tree, prefix=""):
             yield from _paths(value, f"{prefix}/{key}" if prefix else str(key))
     else:
         yield prefix
-
-
-def install_detach_handlers() -> None:
-    """Give the separated actor worker CPU-snapshot handlers for ``maxtext``.
-
-    Separate-async snapshots pi_old every step, and restores it only when
-    ``parameter_sync_step > 1``. With one sync per step pi_old is the live state, so the
-    snapshot keeps nothing.
-    """
-    try:
-        from verl.experimental.separation.engine_workers import DetachActorWorker
-    except ImportError:
-        return
-    original = DetachActorWorker._get_strategy_handlers
-    if getattr(original, "_maxtext_aware", False):
-        return
-
-    def save_nothing(_module):
-        return None
-
-    def restore_unsupported(_module, _saved):
-        raise NotImplementedError(
-            "The maxtext strategy keeps one policy copy; set trainer.v1.separate_async.parameter_sync_step=1."
-        )
-
-    def _get_strategy_handlers(self):
-        if getattr(self, "_strategy_handlers", None) is None and self.config.actor.strategy == "maxtext":
-            self._strategy_handlers = (save_nothing, restore_unsupported)
-        return original(self)
-
-    _get_strategy_handlers._maxtext_aware = True  # type: ignore[attr-defined]
-    DetachActorWorker._get_strategy_handlers = _get_strategy_handlers
 
 
 @EngineRegistry.register(model_type="language_model", backend="maxtext", device="cuda", vendor="amd")

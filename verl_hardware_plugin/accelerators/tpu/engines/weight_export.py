@@ -21,8 +21,8 @@ import torch
 from torch.distributed.tensor import DTensor, Shard
 from torch.distributed.tensor.placement_types import _StridedShard
 
-from verl.utils.debug import log_gpu_memory_usage
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
+from verl.utils.profiler.performance import log_gpu_memory_usage
 from verl_hardware_plugin.accelerators.tpu.rollout.moe_weights import (
     EP_EXPERT_TENSORS,
     FP8_MOE_DTYPE,
@@ -281,7 +281,10 @@ class TrainerWeights:
         self, prefix: str, ep: Any, raw: torch.Tensor, shard: Optional[tuple[int, int]]
     ) -> Iterator[tuple[str, torch.Tensor, Optional[tuple[int, int]]]]:
         quant = self._moe_wire_quant
-        base = raw if quant is not None else raw.to(torch.bfloat16)
+        # Always round to bf16 before FP8 quantization so rollout matches the trainer's bf16 forward pass.
+        # Under FP32 master weights, bf16-initialized values sitting on or near FP8 rounding midpoints can be
+        # flipped coherently in the gradient direction by sub-bf16 Adam steps (~5e-7) if quantized from raw FP32.
+        base = raw.to(torch.bfloat16)
         formatted, scale = format_ep_expert_weight(base, ep.kind, quant)
         del base
         yield prefix + ep.ep, formatted, shard

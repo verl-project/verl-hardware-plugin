@@ -32,7 +32,7 @@ def test_shim_builds_communicator_and_all_reduces_across_two_xpus():
         def run(self):
             import torch.distributed as dist
 
-            from verl.utils.rendezvous.ray_backend import create_nccl_communicator_in_ray
+            from verl.utils.distributed.ray_utils import create_nccl_communicator_in_ray
 
             comm = create_nccl_communicator_in_ray(self.rank, self.world_size, "xccl_shim_hw_test")
             device_tensor = torch.ones(4, device="xpu") * (self.rank + 1)

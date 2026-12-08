@@ -23,7 +23,7 @@ import torch
 from tensordict import TensorDict
 
 from verl.trainer.ppo.core_algos import compute_policy_loss_vanilla
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.utils.losses import ppo_loss
 from verl_hardware_plugin.accelerators.tpu.engines import fused_logprob, graph_trainer_mode
 from verl_hardware_plugin.accelerators.tpu.losses.loss_inputs import _response_gather_index
@@ -154,6 +154,21 @@ def test_validate_graph_trainer_engine():
             tpu_kernels=frozenset(),
         )
 
+    # fp32_logits=True is satisfied by the fused FP32 log-prob kernel; fp32_logits=False is rejected.
+    graph_trainer_mode.validate_graph_trainer_engine(
+        good,
+        _options(trainer_mode="graph_trainer", static_micro_batch_len=8192, fp32_logits=True),
+        use_simple_fsdp=True,
+        tpu_kernels=frozenset(),
+    )
+    with pytest.raises(ValueError, match="fp32_logits=False"):
+        graph_trainer_mode.validate_graph_trainer_engine(
+            good,
+            _options(trainer_mode="graph_trainer", static_micro_batch_len=8192, fp32_logits=False),
+            use_simple_fsdp=True,
+            tpu_kernels=frozenset(),
+        )
+
 
 def test_validate_graph_trainer_engine_accepts_kda():
     good = SimpleNamespace(forward_only=False, param_offload=False, data_parallel_shard_size=8)
@@ -180,6 +195,25 @@ def test_check_kda_document_budget_raises_only_when_the_documents_do_not_fit():
         graph_trainer_mode.check_kda_document_budget(17, 17)
 
 
+def test_kda_document_budget_does_not_apply_to_the_fused_gated_delta_net():
+    kernels = frozenset({"moe", "kda", "lce"})
+    assert graph_trainer_mode.kda_document_budget_applies(_options(trainer_mode="graph_trainer"), kernels)
+    assert not graph_trainer_mode.kda_document_budget_applies(_options(trainer_mode="graph_trainer"), frozenset())
+    fused = _options(trainer_mode="graph_trainer", gdn_fused_chunk_size=128)
+    assert not graph_trainer_mode.kda_document_budget_applies(fused, kernels)
+
+    # precompile_train_step needs a pinned budget only for the Mosaic KDA kernels.
+    good = SimpleNamespace(forward_only=False, param_offload=False, data_parallel_shard_size=8)
+    precompile = {"trainer_mode": "graph_trainer", "static_micro_batch_len": 32768, "precompile_train_step": True}
+    with pytest.raises(ValueError, match="needs kda_document_budget"):
+        graph_trainer_mode.validate_graph_trainer_engine(
+            good, _options(**precompile), use_simple_fsdp=True, tpu_kernels=kernels
+        )
+    graph_trainer_mode.validate_graph_trainer_engine(
+        good, _options(**precompile, gdn_fused_chunk_size=128), use_simple_fsdp=True, tpu_kernels=kernels
+    )
+
+
 def test_memory_policy_defaults_follow_activation_checkpoint():
     options = _options(trainer_mode="graph_trainer")
     assert graph_trainer_mode.resolve_memory_policy(options, "full") == "full"
@@ -191,18 +225,18 @@ def test_memory_policy_defaults_follow_activation_checkpoint():
 
 def test_policy_loss_spec_reads_and_checks_the_actor_config():
     loss_fn = functools.partial(ppo_loss, config=_actor_config())
-    spec = graph_trainer_mode.GraphPolicyLossSpec.from_loss_function(
+    config = graph_trainer_mode.GraphPolicyLossConfig.from_loss_function(
         loss_fn, temperature=0.7, calculate_entropy=False, has_rollout_is_weights=True
     )
-    assert spec == graph_trainer_mode.GraphPolicyLossSpec(0.2, 0.28, 3.0, 0.7)
+    assert config == graph_trainer_mode.GraphPolicyLossConfig(0.2, 0.28, 3.0, 0.7)
     # clip_ratio_low / high fall back to clip_ratio.
-    spec = graph_trainer_mode.GraphPolicyLossSpec.from_loss_function(
+    config = graph_trainer_mode.GraphPolicyLossConfig.from_loss_function(
         functools.partial(ppo_loss, config=_actor_config(clip_ratio_low=None, clip_ratio_high=None, clip_ratio=0.1)),
         temperature=1.0,
         calculate_entropy=False,
         has_rollout_is_weights=False,
     )
-    assert (spec.clip_ratio_low, spec.clip_ratio_high) == (0.1, 0.1)
+    assert (config.clip_ratio_low, config.clip_ratio_high) == (0.1, 0.1)
 
     unsupported = [
         (dict(use_kl_loss=True), "use_kl_loss"),
@@ -229,23 +263,38 @@ def test_policy_loss_spec_reads_and_checks_the_actor_config():
     ]
     for overrides, match in unsupported:
         with pytest.raises(ValueError, match=match):
-            graph_trainer_mode.GraphPolicyLossSpec.from_loss_function(
+            graph_trainer_mode.GraphPolicyLossConfig.from_loss_function(
                 functools.partial(ppo_loss, config=_actor_config(**overrides)),
                 temperature=1.0,
                 calculate_entropy=False,
                 has_rollout_is_weights=False,
             )
     with pytest.raises(ValueError, match="rollout_is_weights"):
-        graph_trainer_mode.GraphPolicyLossSpec.from_loss_function(
+        graph_trainer_mode.GraphPolicyLossConfig.from_loss_function(
             functools.partial(ppo_loss, config=_actor_config(policy_loss=_ActorConfig(loss_mode="vanilla"))),
             temperature=1.0,
             calculate_entropy=False,
             has_rollout_is_weights=True,
         )
     with pytest.raises(ValueError, match="ppo_loss"):
-        graph_trainer_mode.GraphPolicyLossSpec.from_loss_function(
+        graph_trainer_mode.GraphPolicyLossConfig.from_loss_function(
             lambda **_: None, temperature=1.0, calculate_entropy=False, has_rollout_is_weights=False
         )
+
+
+def test_graph_policy_loss_passes_lce_fwd_block_sizes():
+    """``engine_kwargs.tpu.lce_fwd_block_sizes`` reaches the fused log-prob kernel as ``fwd_block_sizes``."""
+    hidden_states, weight_t, target_ids = torch.randn(8, 2048), torch.randn(2048, 1280), torch.randint(0, 1280, (8,))
+    loss_config = graph_trainer_mode.GraphPolicyLossConfig(0.2, 0.28, 3.0, temperature=1.0)
+    for fwd_block_sizes, expected in ((None, None), ((1024, 2048, 2560), (1024, 2048, 2560))):
+        loss_fn = graph_trainer_mode.GraphPolicyLoss(
+            loss_config, frozenset({"lce"}), lce_fwd_block_sizes=fwd_block_sizes
+        )
+        with mock.patch.object(fused_logprob, "fused_linear_logprobs_tpu", return_value=torch.zeros(8)) as fused:
+            loss_fn.log_probs((hidden_states, weight_t), target_ids)
+        kwargs = fused.call_args.kwargs
+        assert kwargs.get("fwd_block_sizes") == expected
+        assert (kwargs["b_block_size"], kwargs["h_block_size"], kwargs["v_block_size"]) == (1024, 2048, 640)
 
 
 def test_graph_policy_loss_matches_verl_vanilla_ppo():
@@ -253,8 +302,8 @@ def test_graph_policy_loss_matches_verl_vanilla_ppo():
     torch.manual_seed(0)
     num_tokens, hidden, vocab, dp_size, global_tokens = 64, 16, 50, 4, 100.0
     config = _actor_config()
-    spec = graph_trainer_mode.GraphPolicyLossSpec(0.2, 0.28, 3.0, temperature=0.9)
-    loss_fn = graph_trainer_mode.GraphPolicyLoss(spec)
+    loss_config = graph_trainer_mode.GraphPolicyLossConfig(0.2, 0.28, 3.0, temperature=0.9)
+    loss_fn = graph_trainer_mode.GraphPolicyLoss(loss_config)
 
     # Fused LM-head output (FusedLossLinearWrapper): (hidden_states, lm_head_weight_t), no logits.
     hidden_states = torch.randn(num_tokens, hidden, requires_grad=True)
@@ -366,8 +415,8 @@ def test_packed_graph_loss_matches_verl_ppo_loss_on_the_same_log_probs():
     global_tokens = float(micro_batch["response_mask"].sum()) * dp_size
     log_probs = -torch.rand(padded_len)
 
-    spec = graph_trainer_mode.GraphPolicyLossSpec(0.2, 0.28, 3.0, temperature=1.0)
-    loss_fn = graph_trainer_mode.GraphPolicyLoss(spec)
+    loss_config = graph_trainer_mode.GraphPolicyLossConfig(0.2, 0.28, 3.0, temperature=1.0)
+    loss_fn = graph_trainer_mode.GraphPolicyLoss(loss_config)
     with mock.patch.object(loss_fn, "log_probs", return_value=log_probs):
         graph_loss, _ = loss_fn(
             None, (None, old_log_probs, advantages, loss_mask), global_valid_tokens=torch.tensor(global_tokens)
@@ -486,7 +535,7 @@ def _graph_engine(model, padded_len):
     engine._tpu_eager_mode = None
     engine._tpu_options = _options(trainer_mode="graph_trainer", static_micro_batch_len=padded_len)
     engine._tpu_kernels = frozenset()
-    engine._graph_policy_loss_spec = None
+    engine._graph_policy_loss_config = None
     engine._graph_trainer_traced_len = None
     engine.trainer = _FakeGraphTrainer(model)
     engine.get_data_parallel_size = lambda: 1
@@ -818,8 +867,8 @@ def test_build_rl_graph_trainer_runs_the_step_as_one_packed_row():
     }
     with mock.patch.dict("sys.modules", modules), _patch_fused_logprobs():
         trainer = graph_trainer_mode.build_rl_graph_trainer(SimpleNamespace(model=model))
-        spec = graph_trainer_mode.GraphPolicyLossSpec(0.2, 0.28, 3.0, temperature=1.0)
-        trainer.loss_fn = graph_trainer_mode.GraphPolicyLoss(spec)
+        loss_config = graph_trainer_mode.GraphPolicyLossConfig(0.2, 0.28, 3.0, temperature=1.0)
+        trainer.loss_fn = graph_trainer_mode.GraphPolicyLoss(loss_config)
 
         gen = torch.Generator().manual_seed(1)
         tokens = torch.randint(0, 32, (12,), generator=gen)
@@ -866,15 +915,15 @@ def test_graph_policy_loss_bypass_reinforce_is_and_rollout_rs():
             ),
         )
     )
-    spec = graph_trainer_mode.GraphPolicyLossSpec.from_loss_function(
+    loss_config = graph_trainer_mode.GraphPolicyLossConfig.from_loss_function(
         functools.partial(ppo_loss, config=cfg),
         temperature=1.0,
         calculate_entropy=False,
         has_rollout_is_weights=False,
     )
-    assert spec.loss_type == "reinforce"
-    assert spec.rollout_is == "token" and spec.rollout_is_upper == 5.0
-    assert spec.needs_seq_ids
+    assert loss_config.loss_type == "reinforce"
+    assert loss_config.rollout_is == "token" and loss_config.rollout_is_upper == 5.0
+    assert loss_config.needs_seq_ids
 
     # Sequence 0 matches rollout closely (kept); sequence 1 drifts far (rejected by seq_mean_k1/k2).
     log_p = old_lp.clone()
@@ -882,7 +931,7 @@ def test_graph_policy_loss_bypass_reinforce_is_and_rollout_rs():
     log_p[seq_ids == 1] += 1.2
     log_p.requires_grad_(True)
 
-    loss_fn = graph_trainer_mode.GraphPolicyLoss(spec)
+    loss_fn = graph_trainer_mode.GraphPolicyLoss(loss_config)
     global_tokens = torch.tensor(float(mask.sum()))
     with mock.patch.object(loss_fn, "log_probs", return_value=log_p):
         loss, metrics = loss_fn(
@@ -1043,3 +1092,79 @@ def test_zero_loss_keeping_graph_is_finite_and_backpropagates_zeros():
 
     jagged = torch.nested.nested_tensor_from_jagged(torch.tensor([1.0, 2.0, 3.0]), torch.tensor([0, 1, 3]))
     assert float(torchtitan_tpu._zero_loss_keeping_graph(jagged)) == 0.0
+
+
+def test_graph_trainer_moe_padding_mask_polarity_and_ep_guard(monkeypatch):
+    """Merged torchtitan (#282) expects ``padding_mask`` (True = padding) at EP=1; legacy ``token_mask`` falls back."""
+    from verl_hardware_plugin.accelerators.tpu.engines import torchtitan_tpu
+
+    class _PaddingMaskModel(torch.nn.Module):
+        def forward(self, tokens, positions=None, padding_mask=None):
+            return tokens
+
+    class _LegacyTokenMaskModel(torch.nn.Module):
+        def forward(self, tokens, positions=None, token_mask=None):
+            return tokens
+
+    def _run_launch(model, *, ep_enabled: bool = False):
+        captured: dict[str, object] = {}
+
+        class _FakeTrainer:
+            last_loss_metrics = {graph_trainer_mode.LOG_PROBS_METRIC: torch.zeros(6)}
+
+            def forward_backward_step(self, *, input_dict, global_valid_tokens):
+                captured["input_dict"] = input_dict
+                return torch.tensor(0.0)
+
+        engine = object.__new__(torchtitan_tpu.TorchTitanTPUEngine)
+        engine.module = [model]
+        engine.parallel_dims = SimpleNamespace(cp_enabled=False, ep_enabled=ep_enabled, world_mesh=None)
+        engine.trainer = _FakeTrainer()
+        engine._graph_trainer_traced_len = None
+        engine._graph_policy_loss_config = SimpleNamespace(needs_seq_ids=False)
+        engine._tpu_options = SimpleNamespace(cp_full_positions=False)
+
+        micro_batch = {}
+        output_args = {
+            "orig_seq_len": 4,
+            "labels": torch.zeros(6, dtype=torch.long),
+        }
+        extra_inputs = {"positions": torch.arange(6, dtype=torch.long)}
+        engine.prepare_model_inputs = lambda **kw: (
+            torch.zeros(1, 6, dtype=torch.long),
+            extra_inputs,
+            {},
+            output_args,
+        )
+        with (
+            mock.patch.object(
+                graph_trainer_mode,
+                "pack_rl_loss_targets",
+                return_value=(torch.zeros(6), torch.zeros(6), torch.ones(6)),
+            ),
+            mock.patch.object(torchtitan_tpu, "get_device_name", return_value="cpu"),
+        ):
+            engine._graph_trainer_micro_batch_enqueue(
+                micro_batch=micro_batch,
+                micro_batch_idx=0,
+                batch_num_tokens=4,
+                loss_scalars=None,
+            )
+        return captured["input_dict"]
+
+    monkeypatch.setenv("VERL_TPU_MOE_SKIP_PAD", "1")
+    # Merged #282: padding_mask is True on padded tail (>= orig_seq_len).
+    d_pad = _run_launch(_PaddingMaskModel(), ep_enabled=False)
+    assert "padding_mask" in d_pad and "token_mask" not in d_pad
+    assert d_pad["padding_mask"].dtype == torch.bool
+    assert d_pad["padding_mask"].tolist() == [False, False, False, False, True, True]
+
+    # EP > 1: skipped so MoE.forward does not raise NotImplementedError.
+    d_ep = _run_launch(_PaddingMaskModel(), ep_enabled=True)
+    assert "padding_mask" not in d_ep and "token_mask" not in d_ep
+
+    # Legacy torchtitan fallback: token_mask is True on real tokens (< orig_seq_len).
+    d_legacy = _run_launch(_LegacyTokenMaskModel(), ep_enabled=False)
+    assert "token_mask" in d_legacy and "padding_mask" not in d_legacy
+    assert d_legacy["token_mask"].dtype == torch.bool
+    assert d_legacy["token_mask"].tolist() == [True, True, True, True, False, False]

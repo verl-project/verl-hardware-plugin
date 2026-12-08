@@ -54,31 +54,32 @@ from torch.distributed.tensor.experimental._context_parallel._load_balancer impo
 
 from verl.trainer.config import CheckpointConfig
 from verl.trainer.ppo.core_algos import agg_loss
-from verl.utils import tensordict_utils as tu
-from verl.utils import torch_functional as verl_F
 from verl.utils.dataset.dataset_utils import DatasetPadMode
-from verl.utils.debug import log_gpu_memory_usage
-from verl.utils.device import get_device_id, get_device_name
-from verl.utils.fsdp_utils import (
+from verl.utils.distributed.determinism import enable_full_determinism
+from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.logger.metric import AggregationType, Metric
+from verl.utils.profiler.performance import log_gpu_memory_usage
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor import torch_functional as verl_F
+from verl.utils.tensor.model import extract_multi_modal_inputs
+from verl.utils.tensor.padding import no_padding_2_padding
+from verl.utils.tensor.torch_functional import logprobs_from_logits_naive
+from verl.workers.config import HFModelConfig, TorchtitanEngineConfig, TorchtitanOptimizerConfig
+from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
+from verl.workers.engine.fsdp.utils.fsdp_utils import (
     load_fsdp_optimizer,
     offload_fsdp_optimizer,
 )
-from verl.utils.metric import AggregationType, Metric
-from verl.utils.model import extract_multi_modal_inputs
-from verl.utils.torch_functional import logprobs_from_logits_naive
-from verl.workers.config import HFModelConfig, TorchtitanEngineConfig, TorchtitanOptimizerConfig
-from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
 from verl.workers.engine.utils import (
     detach_tree,
-    enable_full_determinism,
     postprocess_batch_func,
     prepare_micro_batches,
 )
-from verl.workers.utils.padding import no_padding_2_padding
 from verl_hardware_plugin.accelerators.tpu.engines import (
     gdn_slot_schedule,
     graph_trainer_mode,
     tpu_model_kernels,
+    train_step_precompile,
 )
 from verl_hardware_plugin.accelerators.tpu.engines.cp_layer_transforms import (
     context_parallel_layer_transforms,
@@ -93,6 +94,7 @@ from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (
     apply_fp32_logits_tpu,
     apply_tpu_precision_patches,
     bucket_length,
+    build_splash_knobs,
     chunked_entropy_from_hidden_tpu,
     compute_global_batch_num_tokens,
     compute_tpu_logprobs_chunked,
@@ -100,6 +102,7 @@ from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (
     create_noop_dataloader_config,
     derive_torchtitan_name_and_flavor,
     enable_fsdp_gradient_division,
+    fp32_logits_matmul_tpu,
     get_text_config,
     get_torchtitan_model_module_name,
     get_tpu_seq_bucket_size,
@@ -1212,7 +1215,7 @@ class TorchTitanTPUEngine(BaseEngine):
                     "VERL_TPU_COMPILED_OPT_STEP=1 ignores engine_kwargs.tpu.fp32_master / optimizer_host_offload: the "
                     "optimizer steps the device bf16 parameters (bf16 AdamW moments)"
                 )
-        self._graph_policy_loss_spec: Optional[graph_trainer_mode.GraphPolicyLossSpec] = None
+        self._graph_policy_loss_config: Optional[graph_trainer_mode.GraphPolicyLossConfig] = None
         self._graph_trainer_traced_len: Optional[int] = None
         # trainer_mode=graph_trainer with kda: the Tokamax KDA document budget pinned on the first step.
         self._kda_pinned_budget: Optional[int] = None
@@ -1485,9 +1488,24 @@ class TorchTitanTPUEngine(BaseEngine):
             if parallelism.tensor_parallel_degree > 1:
                 raise ValueError("fuse_gdn_projections does not support tensor parallelism")
             gdn_slot_schedule.enable_fused_gdn_projections(self.config.model_spec.model)
-        for override_import in tpu_model_kernels.override_imports(self._tpu_kernels):
+        for override_import in tpu_model_kernels.override_imports(
+            self._tpu_kernels, gdn_fused_chunk_size=tpu_options.gdn_fused_chunk_size
+        ):
             if override_import not in self.config.override.imports:
                 self.config.override.imports.append(override_import)
+        # engine_kwargs.tpu.moe_*: torchtitan's TPU MoE config overrides (google-pytorch/torchtitan#282, #283).
+        for moe_override in tpu_model_kernels.moe_override_imports(
+            reuse_inverse_perm=tpu_options.moe_reuse_inverse_perm,
+            bf16_combine=tpu_options.moe_bf16_combine,
+            router_vpu_gather_bwd=tpu_options.moe_router_vpu_gather_bwd,
+            paired_fused_dinput=tpu_options.moe_paired_fused_dinput,
+        ):
+            if moe_override not in self.config.override.imports:
+                self.config.override.imports.append(moe_override)
+        # engine_kwargs.tpu.splash_attention: torchtitan SplashKnobs for the SplashAttention modules installed below.
+        if tpu_options.splash_attention and not self._use_splash_attention:
+            raise ValueError("engine_kwargs.tpu.splash_attention needs use_splash_attention")
+        self._splash_knobs = build_splash_knobs(tpu_options.splash_attention)
         self._bin_slot_len = int(os.environ.get("VERL_TPU_BIN_SLOT_LEN", "0") or 0)
         if self._graph_trainer_mode:
             init_slot = self._gdn_row_slot_len or self._bin_slot_len
@@ -1523,7 +1541,7 @@ class TorchTitanTPUEngine(BaseEngine):
             apply_fp32_logits_tpu(model_parts)
         if self._use_splash_attention:
             set_splash_max_block_size(resolve_tpu_splash_max_block_size(engine_config))
-        install_tpu_attention(model_parts, use_splash=self._use_splash_attention)
+        install_tpu_attention(model_parts, use_splash=self._use_splash_attention, splash_knobs=self._splash_knobs)
 
         if self._graph_trainer_mode:
             # After every module swap above: annotate the final module tree for the graph passes.
@@ -2027,7 +2045,8 @@ class TorchTitanTPUEngine(BaseEngine):
             if global_max_docs > 0:
                 if graph_mode:
                     # The traced graph freezes max_num_segments: set it on the first step, then only check later
-                    # steps against it.
+                    # steps against it. The fused GatedDeltaNet override (gdn_fused_chunk_size) ignores the budget
+                    # and keeps every document apart, so there a later step may pack more documents.
                     updated = 0
                     if self._kda_pinned_budget is None:
                         self._kda_pinned_budget = graph_trainer_mode.initial_kda_document_budget(
@@ -2035,7 +2054,8 @@ class TorchTitanTPUEngine(BaseEngine):
                         )
                         updated = tpu_model_kernels.set_packed_document_budget(self.module, self._kda_pinned_budget)
                     budget = self._kda_pinned_budget
-                    graph_trainer_mode.check_kda_document_budget(budget, global_max_docs)
+                    if graph_trainer_mode.kda_document_budget_applies(tpu_options, self._tpu_kernels):
+                        graph_trainer_mode.check_kda_document_budget(budget, global_max_docs)
                 else:
                     budget = tpu_model_kernels.packed_document_budget(global_max_docs)
                     updated = tpu_model_kernels.set_packed_document_budget(self.module, budget)
@@ -2119,6 +2139,7 @@ class TorchTitanTPUEngine(BaseEngine):
         accumulated gradient is the mini-batch's. verl's ``ppo_loss`` then runs eagerly under ``no_grad`` on the
         per-token log-probs the graph returns, so the reported loss and metrics are the eager engine's.
         """
+        self._graph_step_loss_function = loss_function
         self._ensure_graph_policy_loss(loss_function, micro_batches[0])
         timeline_ctx = timeline.span(
             "fwd_bwd",
@@ -2145,6 +2166,8 @@ class TorchTitanTPUEngine(BaseEngine):
                         )
                     )
         _backfill_empty_micro_batch_metrics(self, output_lst)
+        # A real step ran on the precompiled graph (or retraced it): the trace is no longer provisional.
+        setattr(self, train_step_precompile.PROVISIONAL_ATTR, False)
         return postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
 
     def _annotate_graph_extra_spmd_types(self, input_dict: dict[str, Any]) -> None:
@@ -2154,17 +2177,18 @@ class TorchTitanTPUEngine(BaseEngine):
         from torchtitan.distributed.spmd_types import annotate_input_spmd_types
         from torchtitan.models.common.decoder_sharding import CP, DP, TP, SpmdType
 
-        if "token_mask" in input_dict:
-            annotate_input_spmd_types(
-                self.parallel_dims,
-                {"token_mask": input_dict["token_mask"]},
-                {
-                    "token_mask": SpmdType(
-                        {DP: spmd.V, CP: spmd.V, TP: spmd.R},
-                        partition_spec=spmd.PartitionSpec((DP, CP)),
-                    )
-                },
-            )
+        for mask_key in ("padding_mask", "token_mask"):
+            if mask_key in input_dict:
+                annotate_input_spmd_types(
+                    self.parallel_dims,
+                    {mask_key: input_dict[mask_key]},
+                    {
+                        mask_key: SpmdType(
+                            {DP: spmd.V, CP: spmd.V, TP: spmd.R},
+                            partition_spec=spmd.PartitionSpec((DP, CP)),
+                        )
+                    },
+                )
         if "cp_full_segment_ids" in input_dict:
             cs = input_dict["cp_full_segment_ids"]
             trailing = (None,) * (cs.ndim - 1)
@@ -2206,6 +2230,14 @@ class TorchTitanTPUEngine(BaseEngine):
         cp_enabled = parallel_dims is not None and bool(getattr(parallel_dims, "cp_enabled", False))
         cp_size = int(parallel_dims.cp) if (parallel_dims is not None and cp_enabled) else 1
         full_padded_len = local_padded_len * cp_size
+        if (
+            self._graph_trainer_traced_len is not None
+            and local_padded_len != self._graph_trainer_traced_len
+            and train_step_precompile.reset_provisional_trace(
+                self, f"padded length {self._graph_trainer_traced_len} -> {local_padded_len}"
+            )
+        ):
+            self._ensure_graph_policy_loss(self._graph_step_loss_function, micro_batch)
         if self._graph_trainer_traced_len is None:
             self._graph_trainer_traced_len = local_padded_len
         elif local_padded_len != self._graph_trainer_traced_len:
@@ -2225,22 +2257,29 @@ class TorchTitanTPUEngine(BaseEngine):
                 target_ids = target_ids.index_select(0, output_args["gdn_slot_src"])
 
         mods = getattr(self, "module", None)
-        use_moe_skip_pad = (
-            os.getenv("VERL_TPU_MOE_SKIP_PAD", "1") != "0"
-            and mods is not None
-            and len(mods) > 0
-            and gdn_slot_schedule.forward_accepts_kwarg(mods[0], "token_mask")
-        )
-        token_mask_cpu: Optional[torch.Tensor] = None
-        if use_moe_skip_pad:
+        ep_enabled = bool(parallel_dims is not None and getattr(parallel_dims, "ep_enabled", False))
+        # Merged torchtitan (#282) takes ``padding_mask`` (True = padding); fall back to legacy ``token_mask``
+        # (True = real token) on older torchtitan builds.
+        moe_mask_key: Optional[str] = None
+        if os.getenv("VERL_TPU_MOE_SKIP_PAD", "1") != "0" and not ep_enabled and mods:
+            if gdn_slot_schedule.forward_accepts_kwarg(mods[0], "padding_mask"):
+                moe_mask_key = "padding_mask"
+            elif gdn_slot_schedule.forward_accepts_kwarg(mods[0], "token_mask"):
+                moe_mask_key = "token_mask"
+        moe_mask_cpu: Optional[torch.Tensor] = None
+        if moe_mask_key is not None:
             orig_seq_len = int(output_args["orig_seq_len"])
-            token_mask_cpu = torch.arange(full_padded_len, dtype=torch.int64) < orig_seq_len
+            positions_full = torch.arange(full_padded_len, dtype=torch.int64)
+            if moe_mask_key == "padding_mask":
+                moe_mask_cpu = positions_full >= orig_seq_len
+            else:
+                moe_mask_cpu = positions_full < orig_seq_len
             if slot_src_cpu is not None:
-                token_mask_cpu = token_mask_cpu.index_select(0, slot_src_cpu)
+                moe_mask_cpu = moe_mask_cpu.index_select(0, slot_src_cpu)
 
-        assert self._graph_policy_loss_spec is not None
+        assert self._graph_policy_loss_config is not None
         seq_ids_cpu: Optional[torch.Tensor] = None
-        if self._graph_policy_loss_spec.needs_seq_ids:
+        if self._graph_policy_loss_config.needs_seq_ids:
             seq_ids_cpu = graph_trainer_mode.pack_rl_seq_ids(micro_batch, full_padded_len)
             if slot_src_cpu is not None:
                 seq_ids_cpu = seq_ids_cpu.index_select(0, slot_src_cpu)
@@ -2272,8 +2311,8 @@ class TorchTitanTPUEngine(BaseEngine):
             loss_mask = loss_mask.index_select(0, local_cp_idx).contiguous()
             if seq_ids_cpu is not None:
                 seq_ids_cpu = seq_ids_cpu.index_select(0, local_cp_idx).contiguous()
-            if token_mask_cpu is not None:
-                token_mask_cpu = token_mask_cpu.index_select(0, local_cp_idx).contiguous()
+            if moe_mask_cpu is not None:
+                moe_mask_cpu = moe_mask_cpu.index_select(0, local_cp_idx).contiguous()
 
         if seq_ids_cpu is not None:
             labels: tuple[torch.Tensor, ...] = (
@@ -2306,9 +2345,9 @@ class TorchTitanTPUEngine(BaseEngine):
         }
         if "cp_full_positions" in extra_inputs:
             input_dict["cp_full_positions"] = extra_inputs["cp_full_positions"]
-        if token_mask_cpu is not None:
-            input_dict["token_mask"] = token_mask_cpu.to(device=device, non_blocking=True).contiguous()
-        if "token_mask" in input_dict or "cp_full_segment_ids" in input_dict:
+        if moe_mask_key is not None and moe_mask_cpu is not None:
+            input_dict[moe_mask_key] = moe_mask_cpu.to(device=device, non_blocking=True).contiguous()
+        if "padding_mask" in input_dict or "token_mask" in input_dict or "cp_full_segment_ids" in input_dict:
             self._annotate_graph_extra_spmd_types(input_dict)
         if hasattr(self.trainer, "active_slot_len") and output_args.get("active_bin_slot"):
             self.trainer.active_slot_len = int(output_args["active_bin_slot"])
@@ -2393,7 +2432,7 @@ class TorchTitanTPUEngine(BaseEngine):
 
         Its constants (clip ratios, temperature) are baked into the traced graph, so a change would be silently ignored.
         """
-        spec = graph_trainer_mode.GraphPolicyLossSpec.from_loss_function(
+        loss_config = graph_trainer_mode.GraphPolicyLossConfig.from_loss_function(
             loss_function,
             temperature=float(unwrap_metadata(micro_batch["temperature"])),
             calculate_entropy=bool(
@@ -2401,16 +2440,30 @@ class TorchTitanTPUEngine(BaseEngine):
             ),
             has_rollout_is_weights="rollout_is_weights" in micro_batch.keys(),
         )
-        if self._graph_policy_loss_spec is None:
+        if (
+            self._graph_policy_loss_config is not None
+            and loss_config != self._graph_policy_loss_config
+            and train_step_precompile.reset_provisional_trace(
+                self, f"policy loss {self._graph_policy_loss_config} -> {loss_config}"
+            )
+        ):
+            assert self._graph_policy_loss_config is None
+        if self._graph_policy_loss_config is None:
             parallel_dims = getattr(self, "parallel_dims", None)
             cp_group = (
                 self.get_context_parallel_group() if (parallel_dims is not None and parallel_dims.cp_enabled) else None
             )
-            self.trainer.loss_fn = graph_trainer_mode.GraphPolicyLoss(spec, self._tpu_kernels, cp_group=cp_group)
-            self._graph_policy_loss_spec = spec
-        elif spec != self._graph_policy_loss_spec:
+            self.trainer.loss_fn = graph_trainer_mode.GraphPolicyLoss(
+                loss_config,
+                self._tpu_kernels,
+                cp_group=cp_group,
+                lce_fwd_block_sizes=getattr(getattr(self, "_tpu_options", None), "lce_fwd_block_sizes", None),
+            )
+            self._graph_policy_loss_config = loss_config
+        elif loss_config != self._graph_policy_loss_config:
             raise RuntimeError(
-                f"trainer_mode=graph_trainer traced the policy loss with {self._graph_policy_loss_spec}, got {spec}"
+                f"trainer_mode=graph_trainer traced the policy loss with {self._graph_policy_loss_config}, got "
+                f"{loss_config}"
             )
 
     def model_forward_step(
@@ -2627,6 +2680,55 @@ class TorchTitanTPUEngine(BaseEngine):
         self.lr_scheduler.step()
         lr = self.lr_scheduler.schedulers[0].get_last_lr()[0]
         return lr
+
+    def _snapshot_parameters(self) -> list[dict[str, torch.nn.Parameter]]:
+        """Named parameters of every model part, with FSDP2 groups resharded so the local shards are read."""
+        parameters = []
+        for part in self.module:
+            # A forward-only pass can leave child FSDP2 groups unsharded even after the root resharded.
+            for submodule in part.modules():
+                if isinstance(submodule, FSDPModule):
+                    submodule.reshard()
+            parameters.append(dict(part.named_parameters()))
+        return parameters
+
+    def save_model_to_cpu(self) -> list[dict[str, tuple[torch.Tensor, Any]]]:
+        """Copy the local parameter shards of every model part to CPU.
+
+        ``DetachActorWorker`` (V1 ``separate_async`` decoupled PPO with ``parameter_sync_step > 1``) stashes the
+        policy with this and restores it with :meth:`restore_model_from_cpu`. FP32 masters and optimizer states are
+        not part of the snapshot: the swap only changes the weights used by forward passes.
+        """
+        snapshot = []
+        with tpu_eager_mode_context(self._tpu_eager_mode):
+            for parameters in self._snapshot_parameters():
+                part_snapshot = {}
+                for name, param in parameters.items():
+                    local = param._local_tensor if isinstance(param, DTensor) else param
+                    spec = param._spec if isinstance(param, DTensor) else None
+                    part_snapshot[name] = (local.detach().to("cpu", copy=True), spec)
+                snapshot.append(part_snapshot)
+        return snapshot
+
+    @torch.no_grad()
+    def restore_model_from_cpu(self, saved_state: list[dict[str, tuple[torch.Tensor, Any]]]) -> None:
+        """Copy a :meth:`save_model_to_cpu` snapshot back into the parameters in place.
+
+        In-place copies keep the parameter objects (and the programs compiled against them) valid.
+        """
+        with tpu_eager_mode_context(self._tpu_eager_mode):
+            for parameters, part_snapshot in zip(self._snapshot_parameters(), saved_state, strict=True):
+                if parameters.keys() != part_snapshot.keys():
+                    raise ValueError("CPU model snapshot does not match the model's parameter names")
+                for name, param in parameters.items():
+                    saved, spec = part_snapshot[name]
+                    current_spec = param._spec if isinstance(param, DTensor) else None
+                    if current_spec != spec:
+                        raise ValueError(f"CPU model snapshot sharding changed for {name}")
+                    local = param._local_tensor if isinstance(param, DTensor) else param
+                    if local.shape != saved.shape or local.dtype != saved.dtype:
+                        raise ValueError(f"CPU model snapshot shape or dtype changed for {name}")
+                    local.copy_(saved.to(local.device))
 
     def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True):
         """Move model and/or optimizer to CPU or accelerator."""
@@ -3301,6 +3403,7 @@ class TorchTitanTPUEngineWithLMHead(TorchTitanTPUEngine):
         fused_log_probs = None
         if isinstance(logits, tuple):
             hidden_states, lm_head_weight_t = logits
+            fp32_logits = bool(getattr(getattr(self, "_tpu_options", None), "fp32_logits", False))
             if "gdn_contig_src" in output_args:
                 # gdn_row_slot_len: back from one sequence per row to the packed token order.
                 hidden_states = hidden_states.index_select(-2, output_args["gdn_contig_src"])
@@ -3318,12 +3421,15 @@ class TorchTitanTPUEngineWithLMHead(TorchTitanTPUEngine):
                         getattr(self, "_tpu_kernels", frozenset()),
                         hidden_size=int(lm_head_weight_t.shape[0]),
                         vocab_size=int(lm_head_weight_t.shape[1]),
+                        fwd_block_sizes=getattr(getattr(self, "_tpu_options", None), "lce_fwd_block_sizes", None),
                     ),
                 )
                 post_gather_src = output_args.get(gdn_slot_schedule.POST_GATHER_CONTIG_SRC_KEY)
                 if calculate_entropy and not torch.is_grad_enabled():
                     # Entropy without gradient (old log-probs): one chunk of logits at a time, never all of them.
-                    entropy_rmpad = chunked_entropy_from_hidden_tpu(hidden_rmpad, lm_head_weight_t, temperature)
+                    entropy_rmpad = chunked_entropy_from_hidden_tpu(
+                        hidden_rmpad, lm_head_weight_t, temperature, fp32_logits=fp32_logits
+                    )
                     gathered_entropy = self._maybe_gather_context_parallel(entropy_rmpad, output_args)
                     if post_gather_src is not None:
                         gathered_entropy = gathered_entropy.index_select(0, post_gather_src)
@@ -3344,7 +3450,10 @@ class TorchTitanTPUEngineWithLMHead(TorchTitanTPUEngine):
             # A differentiated entropy (entropy loss) needs the logits. The log-probs still come from the fused kernel,
             # so the reference, old-log-prob and update passes all compute them the same way (an on-policy PPO ratio
             # is exactly 1).
-            logits = hidden_states @ lm_head_weight_t
+            if fp32_logits:
+                logits = fp32_logits_matmul_tpu(hidden_states, lm_head_weight_t)
+            else:
+                logits = hidden_states @ lm_head_weight_t
 
         if use_remove_padding:
             if labels.dim() > 1:

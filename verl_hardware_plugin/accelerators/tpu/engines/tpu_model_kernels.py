@@ -61,6 +61,8 @@ class LceBlockSizes(TypedDict, total=False):
     b_block_size: int
     h_block_size: int
     v_block_size: int
+    # Forward (b, h, v) tiles when they differ from the backward ones (google-pytorch/torchtitan#283).
+    fwd_block_sizes: tuple[int, int, int]
 
 
 # Fused linear cross-entropy block sizes of ``lce`` (google-pytorch/torchtitan#78).
@@ -489,20 +491,102 @@ def model_setup(torchtitan_name: str, hf_config: Any) -> Optional[ModelSetup]:
     return next((setup for setup in _MODEL_SETUPS if setup.matches(torchtitan_name, hf_config)), None)
 
 
-def override_imports(kernels: frozenset[str]) -> list[str]:
-    """torchtitan ``override.imports`` of ``kernels``: Tokamax's GatedDeltaNet kernel for ``kda``."""
+# TorchTitan's fused conv1d + GatedDeltaNet overrides (``tokamax.ops.gated_delta_net``,
+# google-pytorch/torchtitan#272) by chunk size, selected by ``engine_kwargs.tpu.gdn_fused_chunk_size``.
+_FUSED_GDN_OVERRIDES = {
+    64: "torchtitan.experiments.tpu.qwen3_5.tokamax_gated_delta.tokamax_fused_gdn_kernel",
+    128: "torchtitan.experiments.tpu.qwen3_5.tokamax_gated_delta.tokamax_fused_gdn_kernel_128",
+}
+
+
+def override_imports(kernels: frozenset[str], gdn_fused_chunk_size: Optional[int] = None) -> list[str]:
+    """torchtitan ``override.imports`` of ``kernels``: Tokamax's GatedDeltaNet kernel for ``kda``.
+
+    ``gdn_fused_chunk_size`` (``engine_kwargs.tpu.gdn_fused_chunk_size``, 64 or 128) selects TorchTitan's fused
+    conv1d + GatedDeltaNet override with that chunk size instead of the Mosaic KDA kernels.
+
+    Raises:
+        ValueError: if ``gdn_fused_chunk_size`` is set but ``kernels`` has no ``kda`` (it would be ignored), or is
+            not a supported chunk size.
+    """
+    if gdn_fused_chunk_size is not None:
+        if "kda" not in kernels:
+            raise ValueError(
+                f"engine_kwargs.tpu.gdn_fused_chunk_size={gdn_fused_chunk_size!r} replaces the kda kernel, but the "
+                f"model's TPU kernels {sorted(kernels)} do not include kda (check engine_kwargs.tpu.model_kernels)"
+            )
+        if isinstance(gdn_fused_chunk_size, bool) or gdn_fused_chunk_size not in _FUSED_GDN_OVERRIDES:
+            raise ValueError(
+                f"engine_kwargs.tpu.gdn_fused_chunk_size must be one of {sorted(_FUSED_GDN_OVERRIDES)}, "
+                f"got {gdn_fused_chunk_size!r}"
+            )
+        return [_FUSED_GDN_OVERRIDES[gdn_fused_chunk_size]]
     if "kda" not in kernels:
         return []
     return [_qwen3_5_config_registry().TOKAMAX_GATED_DELTA_OVERRIDE]
 
 
-def lce_block_sizes(kernels: frozenset[str], hidden_size: int, vocab_size: int) -> LceBlockSizes:
+# torchtitan ``override.imports`` targets of the TPU MoE options (google-pytorch/torchtitan#282, #283).
+_TOKEN_DISPATCHER = "torchtitan.experiments.tpu.components.token_dispatcher"
+MOE_DISPATCH_OPTIONS_OVERRIDE = f"{_TOKEN_DISPATCHER}.tpu_moe_dispatch_options"
+MOE_ROUTER_VPU_GATHER_BWD_OVERRIDE = f"{_TOKEN_DISPATCHER}.tpu_moe_router_vpu_gather_bwd"
+MOE_PAIRED_FUSED_DINPUT_OVERRIDE = (
+    "torchtitan.experiments.tpu.components.grouped_experts.paired_grouped_mm_fused_dinput"
+)
+
+
+def moe_override_imports(
+    *,
+    reuse_inverse_perm: Optional[bool] = None,
+    bf16_combine: Optional[bool] = None,
+    router_vpu_gather_bwd: Optional[bool] = None,
+    paired_fused_dinput: Optional[bool] = None,
+) -> list[tuple[str, dict[str, bool]]]:
+    """torchtitan ``override.imports`` entries of the TPU MoE options (``engine_kwargs.tpu.moe_*``).
+
+    Every option defaults to off in torchtitan, so unset / ``False`` adds no entry. ``reuse_inverse_perm`` and
+    ``bf16_combine`` share one ``tpu_moe_dispatch_options`` entry (``TpuAllToAllTokenDispatcher.Config``);
+    ``router_vpu_gather_bwd`` sets ``TokenChoiceTopKRouter.Config.vpu_gather_bwd`` and ``paired_fused_dinput``
+    ``TpuGroupedExperts.Config.pallas_paired_grouped_mm_fused_dinput``. A torchtitan without these overrides fails to
+    import them when the trainer config is built.
+    """
+    entries: list[tuple[str, dict[str, bool]]] = []
+    if reuse_inverse_perm or bf16_combine:
+        entries.append(
+            (
+                MOE_DISPATCH_OPTIONS_OVERRIDE,
+                {"reuse_inverse_perm": bool(reuse_inverse_perm), "bf16_combine": bool(bf16_combine)},
+            )
+        )
+    if router_vpu_gather_bwd:
+        entries.append((MOE_ROUTER_VPU_GATHER_BWD_OVERRIDE, {"enabled": True}))
+    if paired_fused_dinput:
+        entries.append((MOE_PAIRED_FUSED_DINPUT_OVERRIDE, {"enabled": True}))
+    return entries
+
+
+def lce_block_sizes(
+    kernels: frozenset[str],
+    hidden_size: int,
+    vocab_size: int,
+    fwd_block_sizes: Optional[tuple[int, int, int]] = None,
+) -> LceBlockSizes:
     """Fused linear cross-entropy block sizes of ``kernels`` (empty: the kernel's defaults).
 
     ``_LCE_BLOCK_SIZES`` ``(1024, 2048, 640)`` fits the entire hidden width of Qwen3.5-35B-A3B (``H=2048``) in a
     single H block; wider models such as Qwen3.5-397B-A17B (``H=4096``) keep Tokamax's ``(1024, 512, 2048)`` default
     (matching ``qwen35_moe_397b_split_tokamax_ep_benchmark`` in google-pytorch/torchtitan#142).
+
+    ``fwd_block_sizes`` (``engine_kwargs.tpu.lce_fwd_block_sizes``) adds separate forward ``(b, h, v)`` tiles, with
+    or without ``lce``.
     """
+    sizes = _lce_backward_block_sizes(kernels, hidden_size, vocab_size)
+    if fwd_block_sizes is not None:
+        sizes["fwd_block_sizes"] = tuple(int(b) for b in fwd_block_sizes)  # type: ignore[typeddict-item]
+    return sizes
+
+
+def _lce_backward_block_sizes(kernels: frozenset[str], hidden_size: int, vocab_size: int) -> LceBlockSizes:
     if "lce" not in kernels:
         return LceBlockSizes()
     env_blocks = os.environ.get("VERL_TPU_LCE_BLOCKS", "").strip()

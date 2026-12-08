@@ -15,9 +15,10 @@ and its multi-node layout, and changes only what TPU needs:
 * ``enable_sleep_mode=False``: vllm-torchtpu has no sleep mode.
 * With ``checkpoint_engine.backend=tpu-sync``, vLLM's workers load the tpu-sync worker extension
   (``tpu_sync_worker_extension.py``), which receives the trainer's weights over the network.
-* On TPU 7x, TP=2 and TP=4 replicas share their host with other replicas (e.g. 16 x TP=2 on four hosts):
-  each engine takes a slot of the host's devices and its own fixed ports (see ``subhost_engine_env``), and all
-  the engines of a host must come from one controller (``claim_host_for_subhost_engines``).
+* On TPU 7x, TP=2 and TP=4 replicas share their host with other replicas (e.g. 4 x TP=2 or 2 x TP=4 per host):
+  each engine takes a slot of the host's devices and its own fixed ports (see ``subhost_engine_env``), and all the
+  engines of a host must come from one controller (``claim_host_for_subhost_engines``). Standalone sub-chip TP=1
+  engines are unsupported on TPU 7x.
 
 The same logic previously lived behind ``get_resource_name() == "TPU"`` branches in verl's
 ``vllm_async_server.py`` and ``replica.py``.
@@ -34,8 +35,8 @@ import uuid
 import ray
 
 from verl.single_controller.ray import RayResourcePool, ResourcePoolManager
-from verl.utils.device import get_device_name
-from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer, vLLMReplica
+from verl.utils.distributed.device import get_device_name
+from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer, vLLMReplica
 from verl_hardware_plugin.accelerators.tpu.platform_tpu import (
     TPU_V7X_DEVICES_PER_HOST,
     TPU_V7X_SUBHOST_TOPOLOGY_MAP,
@@ -45,6 +46,7 @@ from verl_hardware_plugin.accelerators.tpu.platform_tpu import (
 )
 from verl_hardware_plugin.accelerators.tpu.profilers.tpu_vllm_timeline import vLLMServerTimelineMixin
 from verl_hardware_plugin.accelerators.tpu.rollout.tpu_vllm_patches import (
+    SUBHOST_ENGINE_ID_ENV,
     SUBHOST_MEGASCALE_PORT_ENV,
     patch_vllm_for_tpu,
 )
@@ -213,7 +215,7 @@ def claim_host_for_subhost_engines(owner: str, path: str = SUBHOST_CLAIM_FILE) -
 def subhost_engine_env(slot: int, devices_per_engine: int, replica_rank: int) -> dict[str, str]:
     """The environment of a vLLM engine in slot ``slot`` of a host it shares with other engines.
 
-    Everything here is per engine; the per-worker part (MegaScale ports, libtpu log dir) is set in each worker by
+    Everything here is per engine; the per-worker part (MegaScale ports and libtpu log dir) is set in each worker by
     ``tpu_vllm_patches.patch_tpu_worker_subhost_env``, which ``SUBHOST_MEGASCALE_PORT_ENV`` switches on.
     """
     offset = slot * devices_per_engine
@@ -233,13 +235,17 @@ def subhost_engine_env(slot: int, devices_per_engine: int, replica_rank: int) ->
         # pod, so every engine in the container would share it.
         "MEGASCALE_COORDINATOR_ADDRESS": f"127.0.0.1:{block}",
         SUBHOST_MEGASCALE_PORT_ENV: str(block),
-        # The server actor claims the host for this controller (see claim_host_for_subhost_engines).
+        # The server actor claims the host for this controller (see claim_host_for_subhost_engines), and this
+        # per-launch engine ID groups the engine's TP workers for StartSession serialization.
         SUBHOST_OWNER_ENV: _CONTROLLER_ID,
-        # Compile caches of their own: a cache keyed by the replica alone hands one TP size's executables to another
-        # ("local device count is 0" when a TP=8 engine loaded TP=4 executables).
-        "VLLM_CACHE_ROOT": f"/tmp/vllm_cache_tp{devices_per_engine}_r{replica_rank}",
-        "TORCHINDUCTOR_CACHE_DIR": f"/tmp/inductor_cache_tp{devices_per_engine}_r{replica_rank}",
-        "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": f"/tmp/tpu_tier3_tp{devices_per_engine}_r{replica_rank}",
+        SUBHOST_ENGINE_ID_ENV: f"{_CONTROLLER_ID}:slot{slot}:r{replica_rank}:{uuid.uuid4().hex[:8]}",
+        # Compile caches of their own: key by TP size and local host slot (not global replica_rank).
+        # Keying by replica alone handed one TP size's executables to another ("local device count is 0" when a TP=8
+        # engine loaded TP=4 executables), and keying by local host slot preserves per-slot cache alignment and reuse
+        # across warm restarts for TP=2 / TP=4 engines regardless of which global replica_rank Ray schedules there.
+        "VLLM_CACHE_ROOT": f"/tmp/vllm_cache_tp{devices_per_engine}_s{slot}",
+        "TORCHINDUCTOR_CACHE_DIR": f"/tmp/inductor_cache_tp{devices_per_engine}_s{slot}",
+        "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": f"/tmp/tpu_tier3_tp{devices_per_engine}_s{slot}",
     }
 
 
@@ -325,10 +331,19 @@ class TPUvLLMReplica(vLLMReplica):
             # A replica on one host (e.g. one of several replicas on a multi-host rollout slice) is its own mesh; it
             # must not inherit the slice's TORCH_TPU_TOPOLOGY. Multi-host replicas get theirs from vllm-torchtpu's
             # rendezvous. The TPU type comes from the replica's host, not from this process's environment, which
-            # may be a CPU Ray head without TPU_ACCELERATOR_TYPE. On TPU 7x a TP=2 / TP=4 replica gets the mesh of
-            # its one or two chips; sizes without a known mesh keep the inherited environment, as before.
+            # may be a CPU Ray head without TPU_ACCELERATOR_TYPE. On TPU 7x a TP=2 or TP=4 replica gets the mesh
+            # of its one chip or two chips; standalone sub-chip TP=1 is rejected explicitly, and other sizes without
+            # a known mesh keep the inherited environment, as before.
             chips_per_host = self.gpus_per_replica_node
             pod_type = ray_tpu_accelerator_name(node_ids=list(node_ids))
+            if is_tpu_v7x(pod_type) and chips_per_host == 1:
+                raise ValueError(
+                    "Standalone TP=1 (sub-chip 1,1,1,1) vLLM rollout replicas are not supported on TPU 7x. "
+                    "Each TPU 7x physical chip (2 TensorCores) is the atomic ownership unit because both TensorCores "
+                    "share chip-level interconnect/routing, HBM access, and failure domain, and the TPU HAL rejects "
+                    "4-D sub-chip slices where the core axis is not 2. Use tensor_model_parallel_size>=2 "
+                    "(e.g., TP=2 for 4 engines/host, TP=4 for 2 engines/host, or TP=8 per host)."
+                )
             topology = single_host_tpu_topology(chips_per_host, pod_type=pod_type)
             if topology:
                 env_vars["TORCH_TPU_TOPOLOGY"] = topology

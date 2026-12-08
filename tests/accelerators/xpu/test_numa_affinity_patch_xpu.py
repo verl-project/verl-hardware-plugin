@@ -70,18 +70,22 @@ def stub_verl(monkeypatch):
         utils.__path__ = []
         verl.utils = utils
 
-        distributed = mod("verl.utils.distributed")
+        distributed_pkg = mod("verl.utils.distributed")
+        distributed_pkg.__path__ = []
+        utils.distributed = distributed_pkg
+
+        distributed = mod("verl.utils.distributed.distributed")
 
         def set_numa_affinity():
             """Stand-in for verl-core's pynvml implementation."""
             recorder.original_calls += 1
 
         distributed.set_numa_affinity = set_numa_affinity
-        utils.distributed = distributed
+        distributed_pkg.distributed = distributed
 
-        device = mod("verl.utils.device")
+        device = mod("verl.utils.distributed.device")
         device.get_resource_name = lambda: "GPU"
-        utils.device = device
+        distributed_pkg.device = device
 
         plugin = mod("verl.plugin")
         plugin.__path__ = []
