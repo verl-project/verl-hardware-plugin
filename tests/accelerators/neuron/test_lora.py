@@ -249,6 +249,7 @@ def loopback(checkpoint_engine, schedule, inventory, tp_rank, tp_size):
         bucket_size=64,
         endpoints={(0, tp_rank): sender},
         inventories={(0, tp_rank): inventory},
+        peers={0: "localhost"},
         spec=SimpleNamespace(rollout_tp=tp_size, replicas=1),
         export_group=object(),
         device="cpu",
