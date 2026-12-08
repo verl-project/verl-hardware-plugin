@@ -110,9 +110,10 @@ _FP32_DONE_ATTR = "_verl_xpu_fp32_dhidden_checked"
 def _accumulate_dhidden_in_fp32(kernels) -> None:
     """Let XPU accumulate dHidden in fp32 across vocabulary chunks, as CUDA does.
 
-    In the default backward (`_Split_Dlogits_N`), verl adds the dHidden contribution of each 1024-column vocabulary
-    chunk into an fp32 buffer and rounds it to bf16/fp16 once at the end, but only when `hidden.is_cuda`. On XPU
-    `is_cuda` is False, so dHidden is rounded after every chunk (149 times for a 151936-token vocabulary). That flag
+    In the default backward (`_Split_Dlogits_N`), verl adds the dHidden contribution of each vocabulary chunk
+    (`vocab_per_split`, 9504 columns in that path) into an fp32 buffer and rounds it to bf16/fp16 once at the end,
+    but only when `hidden.is_cuda`. On XPU `is_cuda` is False, so dHidden is rounded after every chunk (16 times for a
+    151936-token vocabulary; vocabularies up to 9504 have one chunk and are not affected). That flag
     is a local variable of `efficient_entropy_backward`, so the function is recompiled from its own source with
     `hidden.is_cuda` replaced by `hidden.device.type != "cpu"`, and nothing else changed. verl looks the function up
     on the module at call time, so the replacement is what it runs.

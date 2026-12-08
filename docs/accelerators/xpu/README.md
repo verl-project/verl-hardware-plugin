@@ -84,8 +84,8 @@ the kernel then fails to load with `ZE_RESULT_ERROR_INVALID_MODULE_UNLINKED`. A 
 backend-dispatching module is left alone.
 
 On XPU it also makes the default backward accumulate dHidden in fp32 across vocabulary chunks, as it does on CUDA.
-verl enables that only when `hidden.is_cuda`, so on XPU dHidden was rounded to bf16 after every 1024-column vocabulary
-chunk (0.73% vs 0.23% error against fp64 at vocab 151936 on B60, no measurable time cost). The patch logs a WARNING
+verl enables that only when `hidden.is_cuda`, so on XPU dHidden was rounded to bf16 after every 9504-column vocabulary
+chunk (16 chunks at vocab 151936: 0.73% vs 0.23% error against fp64 on B60, no measurable time cost). The patch logs a WARNING
 if verl's code changed so this can no longer be applied; `VERL_XPU_FUSED_LOGPROB_FP32_DHIDDEN=0` switches only this
 part off.
 
