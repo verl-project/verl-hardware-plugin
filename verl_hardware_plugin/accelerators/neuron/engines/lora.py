@@ -82,7 +82,8 @@ def lora_modules(model_parts):
 
 
 def _full(parameter):
-    value = parameter.detach()
+    # Adapters are small: gather them on the host, clear of Neuron collective size limits.
+    value = parameter.detach().to("cpu")
     return value.full_tensor() if isinstance(value, DTensor) else value
 
 
@@ -104,7 +105,7 @@ def _projections(name, lora_b, hf_config):
 
 
 def adapter_tensors(model_parts, to_hf, hf_config):
-    """Gather full BF16 adapters as {HF base}.lora_{A,B}.weight, with alpha/rank folded into B.
+    """Gather full host BF16 adapters as {HF base}.lora_{A,B}.weight, with alpha/rank folded into B.
 
     Every rank must call this: DTensor gathers follow module order, which is identical across ranks.
     """

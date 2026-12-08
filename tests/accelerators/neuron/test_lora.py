@@ -418,3 +418,20 @@ def test_native_qwen3_lora_export_matches_torchtitan_fused_qkv_layout():
         projection = f"model.layers.0.self_attn.{kind}_proj"
         delta = exported[projection + ".lora_B.weight"].float() @ exported[projection + ".lora_A.weight"].float()
         torch.testing.assert_close(base[name] + delta, split[name], rtol=2e-2, atol=2e-2)
+
+
+def test_adapter_shards_are_gathered_on_the_host():
+    from unittest.mock import Mock
+
+    from torch.distributed.tensor import DTensor
+
+    from verl_hardware_plugin.accelerators.neuron.engines.lora import _full
+
+    shard = Mock(spec=DTensor)
+    shard.detach.return_value = shard
+    host = Mock(spec=DTensor)
+    shard.to.return_value = host
+    host.full_tensor.return_value = torch.ones(2, 3)
+    shard.full_tensor.side_effect = AssertionError("adapters must not use a device collective")
+    torch.testing.assert_close(_full(shard), torch.ones(2, 3))
+    shard.to.assert_called_once_with("cpu")
