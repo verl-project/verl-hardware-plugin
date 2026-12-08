@@ -31,6 +31,7 @@ from __future__ import annotations
 import dataclasses
 import importlib
 import importlib.util
+import inspect
 import logging
 import os
 import re
@@ -230,8 +231,13 @@ def configure_model_spec(
     expert_parallel_degree: int = 1,
     ep_transport: Optional[str] = None,
     ep_capacity_factor: Optional[float] = None,
+    ep_overflow_mode: Optional[str] = None,
     ep_token_chunks: Optional[int] = None,
+    ep_max_inflight_chunks: Optional[int] = None,
+    ep_chunk_dw_fp32: Optional[bool] = None,
     ep_paired_grouped_mm: bool = False,
+    ep_roe_3d_tokens: Optional[bool] = None,
+    ep_roe_reduce_block_size: Optional[int] = None,
 ) -> None:
     """Sets the model-config options of ``kernels`` on ``model_spec.model`` in place (``moe``: Pallas grouped mm).
 
@@ -248,8 +254,13 @@ def configure_model_spec(
         expert_parallel_degree=expert_parallel_degree,
         ep_transport=ep_transport,
         ep_capacity_factor=ep_capacity_factor,
+        ep_overflow_mode=ep_overflow_mode,
         num_token_chunks=ep_token_chunks,
+        max_inflight_chunks=ep_max_inflight_chunks,
+        accumulate_chunk_weight_grads_fp32=ep_chunk_dw_fp32,
         paired_grouped_mm=ep_paired_grouped_mm,
+        roe_3d_tokens=ep_roe_3d_tokens,
+        roe_reduce_block_size=ep_roe_reduce_block_size,
     )
     wide_64m_vmem = has_64mib_scoped_vmem()
     for _, experts, _, _ in model_spec.model.traverse(TpuGroupedExperts.Config):
@@ -298,8 +309,13 @@ def configure_qwen3_5_expert_parallel(
     expert_parallel_degree: int,
     ep_transport: Optional[str] = None,
     ep_capacity_factor: Optional[float] = None,
+    ep_overflow_mode: Optional[str] = None,
     num_token_chunks: Optional[int] = None,
+    max_inflight_chunks: Optional[int] = None,
+    accumulate_chunk_weight_grads_fp32: Optional[bool] = None,
     paired_grouped_mm: bool = False,
+    roe_3d_tokens: Optional[bool] = None,
+    roe_reduce_block_size: Optional[int] = None,
 ) -> bool:
     """Configures torchtitan's TPU expert parallelism on ``model_spec.model`` before the model is built.
 
@@ -311,6 +327,23 @@ def configure_qwen3_5_expert_parallel(
     """
     from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel
 
+    extra: dict[str, Any] = {}
+    ep_params = inspect.signature(use_expert_parallel).parameters
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ep_params.values())
+    for opt_name, kw, val in (
+        ("ep_overflow_mode", "ep_overflow_mode", ep_overflow_mode),
+        ("ep_max_inflight_chunks", "max_inflight_chunks", max_inflight_chunks),
+        ("ep_chunk_dw_fp32", "accumulate_chunk_weight_grads_fp32", accumulate_chunk_weight_grads_fp32),
+        ("ep_roe_3d_tokens", "roe_3d_tokens", roe_3d_tokens),
+        ("ep_roe_reduce_block_size", "roe_reduce_block_size", roe_reduce_block_size),
+    ):
+        if val is None:
+            continue
+        if kw not in ep_params and not accepts_var_kw:
+            raise RuntimeError(
+                f"engine_kwargs.tpu.{opt_name}={val!r} requires a torchtitan whose use_expert_parallel() accepts {kw!r}"
+            )
+        extra[kw] = val
     use_expert_parallel(
         model_spec.model,
         ep_degree=expert_parallel_degree,
@@ -318,14 +351,16 @@ def configure_qwen3_5_expert_parallel(
         ep_capacity_factor=ep_capacity_factor,
         num_token_chunks=num_token_chunks,
         paired_grouped_mm=paired_grouped_mm,
+        **extra,
     )
     logger.info(
-        "torchtitan EP: ep=%d, transport=%s, capacity_factor=%s, num_token_chunks=%s, paired grouped mm=%s",
+        "torchtitan EP: ep=%d, transport=%s, capacity_factor=%s, num_token_chunks=%s, paired grouped mm=%s%s",
         expert_parallel_degree,
         ep_transport or "auto",
         ep_capacity_factor,
         num_token_chunks,
         paired_grouped_mm,
+        f", extra={extra}" if extra else "",
     )
     return bool(paired_grouped_mm)
 

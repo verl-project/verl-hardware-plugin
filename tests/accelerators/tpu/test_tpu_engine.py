@@ -3996,3 +3996,77 @@ def test_save_and_restore_model_to_cpu_round_trips_the_policy_in_place():
     bad[0]["weight"] = (snapshot[0]["weight"][0].float(), None)
     with pytest.raises(ValueError, match="shape or dtype"):
         engine.restore_model_from_cpu(bad)
+
+
+def test_configure_qwen3_5_expert_parallel_forwards_new_ep_options():
+    """New typed EP options reach torchtitan's use_expert_parallel and raise on older builds."""
+    from verl_hardware_plugin.accelerators.tpu.engines import tpu_model_kernels
+
+    calls: list[dict[str, object]] = []
+
+    def new_use_ep(
+        model_cfg,
+        *,
+        ep_degree,
+        ep_transport=None,
+        ep_capacity_factor=None,
+        ep_overflow_mode=None,
+        num_token_chunks=None,
+        max_inflight_chunks=None,
+        accumulate_chunk_weight_grads_fp32=None,
+        paired_grouped_mm=None,
+        roe_3d_tokens=None,
+        roe_reduce_block_size=None,
+    ):
+        calls.append(
+            {
+                "ep_overflow_mode": ep_overflow_mode,
+                "max_inflight_chunks": max_inflight_chunks,
+                "accumulate_chunk_weight_grads_fp32": accumulate_chunk_weight_grads_fp32,
+                "roe_3d_tokens": roe_3d_tokens,
+                "roe_reduce_block_size": roe_reduce_block_size,
+            }
+        )
+
+    def old_use_ep(
+        model_cfg,
+        *,
+        ep_degree,
+        ep_transport=None,
+        ep_capacity_factor=None,
+        num_token_chunks=None,
+        paired_grouped_mm=None,
+    ):
+        calls.append({"old": True})
+
+    spec = SimpleNamespace(model=object())
+    ep_mod = types.ModuleType("torchtitan.experiments.tpu.components.expert_parallel")
+    ep_mod.use_expert_parallel = new_use_ep  # type: ignore[attr-defined]
+    with mock.patch.dict(sys.modules, {"torchtitan.experiments.tpu.components.expert_parallel": ep_mod}):
+        tpu_model_kernels.configure_qwen3_5_expert_parallel(
+            spec,
+            expert_parallel_degree=8,
+            ep_overflow_mode="chunked",
+            max_inflight_chunks=2,
+            accumulate_chunk_weight_grads_fp32=False,
+            roe_3d_tokens=True,
+            roe_reduce_block_size=1792,
+        )
+    assert calls == [
+        {
+            "ep_overflow_mode": "chunked",
+            "max_inflight_chunks": 2,
+            "accumulate_chunk_weight_grads_fp32": False,
+            "roe_3d_tokens": True,
+            "roe_reduce_block_size": 1792,
+        }
+    ]
+
+    ep_mod.use_expert_parallel = old_use_ep  # type: ignore[attr-defined]
+    with mock.patch.dict(sys.modules, {"torchtitan.experiments.tpu.components.expert_parallel": ep_mod}):
+        # Unset options work on older torchtitan builds.
+        tpu_model_kernels.configure_qwen3_5_expert_parallel(spec, expert_parallel_degree=8)
+        with pytest.raises(RuntimeError, match="ep_overflow_mode"):
+            tpu_model_kernels.configure_qwen3_5_expert_parallel(
+                spec, expert_parallel_degree=8, ep_overflow_mode="chunked"
+            )

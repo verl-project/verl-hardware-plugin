@@ -506,3 +506,41 @@ def test_cp_gdn_slot_and_static_logprob_options():
     )
     assert valid_static.static_micro_batch_len == 32768
     assert valid_static.static_log_prob_micro_batch_len == 98304
+
+
+def test_ep_overflow_and_roe_options_and_legacy_env(monkeypatch, caplog):
+    opts = get_tpu_engine_options(
+        _cfg(
+            {
+                "ep_overflow_mode": "CHUNKED",
+                "ep_chunk_dw_fp32": False,
+                "ep_max_inflight_chunks": 2,
+                "ep_roe_reduce_block_size": 1792,
+                "ep_roe_3d_tokens": True,
+            }
+        )
+    )
+    assert opts.ep_overflow_mode == "chunked"
+    assert opts.ep_chunk_dw_fp32 is False
+    assert opts.ep_max_inflight_chunks == 2
+    assert opts.ep_roe_reduce_block_size == 1792
+    assert opts.ep_roe_3d_tokens is True
+
+    with pytest.raises(ValueError, match="ep_overflow_mode"):
+        get_tpu_engine_options(_cfg({"ep_overflow_mode": "invalid"}))
+    for k in ("ep_max_inflight_chunks", "ep_roe_reduce_block_size"):
+        with pytest.raises(ValueError, match=k):
+            get_tpu_engine_options(_cfg({k: 0}))
+
+    monkeypatch.setenv("VERL_TPU_EP_OVERFLOW_MODE", "chunked")
+    monkeypatch.setenv("VERL_TPU_EP_CHUNK_DW_FP32", "0")
+    monkeypatch.setenv("VERL_TPU_EP_MAX_INFLIGHT_CHUNKS", "3")
+    monkeypatch.setenv("VERL_TPU_EP_ROE_REDUCE_BLOCK_SIZE", "896")
+    with caplog.at_level(logging.WARNING, logger=tpu_options.__name__):
+        legacy = get_tpu_engine_options(_cfg())
+    assert legacy.ep_overflow_mode == "chunked"
+    assert legacy.ep_chunk_dw_fp32 is False
+    assert legacy.ep_max_inflight_chunks == 3
+    assert legacy.ep_roe_reduce_block_size == 896
+    assert "VERL_TPU_EP_OVERFLOW_MODE='chunked'" in caplog.text
+    assert "is deprecated" in caplog.text

@@ -1207,6 +1207,14 @@ class TorchTitanTPUEngine(BaseEngine):
             graph_trainer_mode.validate_graph_trainer_engine(
                 engine_config, tpu_options, use_simple_fsdp=self._use_simple_fsdp, tpu_kernels=self._tpu_kernels
             )
+            if os.environ.get("VERL_TPU_COMPILED_OPT_STEP", "0") == "1" and (
+                tpu_options.fp32_master or tpu_options.optimizer_host_offload
+            ):
+                # The compiled optimizer step returns before _chunked_clip_and_step: no FP32 masters, no host offload.
+                logger.warning(
+                    "VERL_TPU_COMPILED_OPT_STEP=1 ignores engine_kwargs.tpu.fp32_master / optimizer_host_offload: the "
+                    "optimizer steps the device bf16 parameters (bf16 AdamW moments)"
+                )
         self._graph_policy_loss_config: Optional[graph_trainer_mode.GraphPolicyLossConfig] = None
         self._graph_trainer_traced_len: Optional[int] = None
         # trainer_mode=graph_trainer with kda: the Tokamax KDA document budget pinned on the first step.
@@ -1267,8 +1275,13 @@ class TorchTitanTPUEngine(BaseEngine):
             expert_parallel_degree=self.engine_config.expert_parallel_size,
             ep_transport=tpu_options.ep_transport,
             ep_capacity_factor=tpu_options.ep_capacity_factor,
+            ep_overflow_mode=tpu_options.ep_overflow_mode,
             ep_token_chunks=tpu_options.ep_token_chunks,
+            ep_max_inflight_chunks=tpu_options.ep_max_inflight_chunks,
+            ep_chunk_dw_fp32=tpu_options.ep_chunk_dw_fp32,
             ep_paired_grouped_mm=bool(tpu_options.ep_paired_grouped_mm),
+            ep_roe_3d_tokens=tpu_options.ep_roe_3d_tokens,
+            ep_roe_reduce_block_size=tpu_options.ep_roe_reduce_block_size,
         )
         if setup is not None and setup.configure is not None:
             setup.configure(
@@ -1935,13 +1948,14 @@ class TorchTitanTPUEngine(BaseEngine):
         if forward_only and tpu_options.static_log_prob_micro_batch_len:
             static_len = int(tpu_options.static_log_prob_micro_batch_len)
         bin_slot_len = int(getattr(self, "_bin_slot_len", 0) or 0)
-        if (
+        use_bins = bool(
             bin_slot_len > 0
             and static_len >= bin_slot_len
             and static_len % bin_slot_len == 0
             and getattr(self.engine_config, "use_dynamic_bsz", False)
             and getattr(data["input_ids"], "is_nested", False)
-        ):
+        )
+        if use_bins:
             from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import pack_micro_batches_into_bins
 
             micro_batches, indices = pack_micro_batches_into_bins(
@@ -1955,6 +1969,16 @@ class TorchTitanTPUEngine(BaseEngine):
                 data=data,
                 dp_group=dp_group,
                 same_micro_num_in_dp=True,
+            )
+        if use_bins:
+            from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import log_micro_batch_fill
+
+            log_micro_batch_fill(
+                data,
+                len(micro_batches),
+                static_len,
+                dp_group,
+                tag="fwd" if forward_only else "fwd_bwd",
             )
         static_response_len = int(tpu_options.static_max_response_len or 0)
         slot_len = int(getattr(self, "_gdn_row_slot_len", 0) or 0)
