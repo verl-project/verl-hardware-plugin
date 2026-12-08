@@ -16,6 +16,7 @@ from verl.workers.rollout.replica import RolloutMode
 from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer, vLLMReplica
 
 from ..runtime import CoreLease
+from .adapter_merge import adapter_bases
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -151,11 +152,13 @@ class NeuronVLLMHttpServer(vLLMHttpServer):
             if spec != self._sync_spec or schedule != self._sync_schedule:
                 raise ValueError("NIXL topology and weight metadata must remain stable")
             return
+        if adapter_bases(schedule) is not None and self.config.load_format == "dummy":
+            raise ValueError("LoRA updates merge into the checkpoint the rollout loads; set rollout.load_format=auto")
         self._sync_spec = spec
         self._sync_schedule = schedule
         self._sync_bucket_bytes = kwargs["bucket_bytes"]
         rpc_spec = spec.receiver(kwargs["replica_index"])
-        results = await self.collective_rpc("weight_sync_connect", timeout=spec.timeout_s, args=(rpc_spec,))
+        results = await self.collective_rpc("weight_sync_connect", timeout=spec.timeout_s, args=(rpc_spec, schedule))
         expected = set(range(self.config.tensor_model_parallel_size))
         if {item["tp_rank"] for item in results} != expected or any(item["device"] == "cpu" for item in results):
             raise RuntimeError("Every rollout TP worker must connect a real Trainium NIXL endpoint")

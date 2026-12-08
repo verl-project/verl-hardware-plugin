@@ -180,7 +180,7 @@ def test_nixl_bridge_refuses_cpu_fallback(monkeypatch):
 
 
 def test_weight_schedule_uses_bfloat16():
-    engine = SimpleNamespace(hf_parameters=lambda: {"model.norm.weight": torch.ones(4)})
+    engine = SimpleNamespace(lora=None, hf_parameters=lambda: {"model.norm.weight": torch.ones(4)})
     schedule = TorchTitanNeuronEngineWithLMHead.weight_sync_metadata(engine)
     assert schedule == [("model.norm.weight", (4,), "bfloat16")]
 
@@ -205,6 +205,7 @@ def test_weight_export_gathers_bfloat16_without_mutating_master_weights(cpu_thre
     # A large FP32 gather is the failure this export must avoid.
     sharded.full_tensor.side_effect = AssertionError("FP32 weight gather exceeds runtime limits")
     engine = SimpleNamespace(
+        lora=None,
         hf_parameters=lambda: {"lm_head.weight": sharded, "model.norm.weight": master},
         engine_config=SimpleNamespace(weight_sync_cpu_gather_threshold_bytes=cpu_threshold),
     )
@@ -226,3 +227,58 @@ def test_weight_export_gathers_bfloat16_without_mutating_master_weights(cpu_thre
         assert value.is_contiguous() and not value.requires_grad
     torch.testing.assert_close(master, original, rtol=0, atol=0)
     assert master.dtype == torch.float32 and master.requires_grad
+
+
+def test_lora_converter_is_scoped_to_the_actor_model_registry():
+    from torchtitan.models import qwen3
+
+    from verl_hardware_plugin.accelerators.neuron.engines.lora import LoraSpec
+
+    lora = LoraSpec(rank=4, alpha=8.0, target_modules=("wo", "wqkv"))
+    with native_config_overrides(SimpleNamespace(tie_word_embeddings=True), lora=lora):
+        model = qwen3.model_registry("debugmodel", attn_backend="sdpa").model.build()
+    trainable = sorted(name for name, parameter in model.named_parameters() if parameter.requires_grad)
+    assert trainable and all(name.endswith(("lora_a.weight", "lora_b.weight")) for name in trainable)
+    assert {name.split(".")[-3] for name in trainable} == {"wo", "wqkv"}
+    plain = qwen3.model_registry("debugmodel", attn_backend="sdpa").model.build()
+    assert all(parameter.requires_grad for parameter in plain.parameters())
+
+
+def test_lora_weight_sync_exports_only_adapters_and_disables_them_for_reference():
+    from types import MethodType
+
+    from verl_hardware_plugin.accelerators.neuron.engines.lora import LoraSpec
+
+    linear = torch.nn.Linear(4, 6, bias=False)
+    linear.requires_grad_(False)
+    linear.lora_a = torch.nn.Linear(4, 2, bias=False)
+    linear.lora_b = torch.nn.Linear(2, 6, bias=False)
+    linear._lora_scaling = 2.0
+    model = torch.nn.Module()
+    model.wo = linear
+
+    def to_hf(state_dict):
+        return {key.replace("wo.", "model.o_proj."): value for key, value in state_dict.items()}
+
+    engine = SimpleNamespace(
+        lora=LoraSpec(rank=2, alpha=4.0, target_modules=("wo",)),
+        module=[model],
+        checkpointer=SimpleNamespace(sd_adapter=SimpleNamespace(to_hf=to_hf)),
+        model_config=SimpleNamespace(hf_config=None),
+        hf_parameters=Mock(side_effect=AssertionError("LoRA sync must not export the frozen base")),
+    )
+    engine._adapter_tensors = MethodType(TorchTitanNeuronEngineWithLMHead._adapter_tensors, engine)
+    assert TorchTitanNeuronEngineWithLMHead.weight_sync_metadata(engine) == [
+        ("model.o_proj.lora_A.weight", (2, 4), "bfloat16"),
+        ("model.o_proj.lora_B.weight", (6, 2), "bfloat16"),
+    ]
+    weights, metadata = TorchTitanNeuronEngineWithLMHead.get_per_tensor_param(engine)
+    exported = dict(weights)
+    assert metadata is None
+    torch.testing.assert_close(exported["model.o_proj.lora_B.weight"], (2.0 * linear.lora_b.weight).bfloat16())
+    with TorchTitanNeuronEngineWithLMHead.disable_adapter(engine):
+        assert not linear.lora_b.weight.any()
+    assert linear.lora_b.weight.any()
+    engine.lora = None
+    with TorchTitanNeuronEngineWithLMHead.disable_adapter(engine):
+        assert linear.lora_b.weight.any()

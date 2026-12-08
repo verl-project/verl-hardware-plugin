@@ -19,6 +19,7 @@ from ..runtime import physical_core
 from ..weight_sync.nixl_transport import NixlEndpoint, NixlTopology, control_store
 from ..weight_sync.streaming import validate_box_coverage
 from ..weight_sync.weight_layout import apply_box, plan_box, plan_buckets, slot_numel_for
+from .adapter_merge import AdapterMerge, adapter_bases
 
 logger = logging.getLogger(__name__)
 
@@ -159,7 +160,7 @@ def cpu_topk_topp(logits, generators, k, p, use_fp64_gumbel=False):
 
 
 class NeuronWorkerExtension:
-    def weight_sync_connect(self, spec):
+    def weight_sync_connect(self, spec, schedule=None):
         if getattr(self, "_weight_sync_state", None) is not None:
             raise RuntimeError("This worker already has a weight-sync connection")
         device = torch.device(self.device)
@@ -176,6 +177,14 @@ class NeuronWorkerExtension:
                 tensors.setdefault(name, tensor)
         if not tensors or any(tensor.dtype != torch.bfloat16 for tensor in tensors.values()):
             raise ValueError("Weight synchronization requires BF16 resident parameters and buffers")
+        inventory = {name: tuple(tensor.shape) for name, tensor in tensors.items()}
+        bases = None if schedule is None else adapter_bases(schedule)
+        merge = None
+        if bases is not None:
+            # LoRA: receive the full adapters into host tensors, then merge into the resident shards.
+            merge = AdapterMerge(bases, tensors, inventory, rank, topology.rollout_tp)
+            tensors = {name: torch.zeros(shape, dtype=torch.bfloat16) for name, shape, dtype in schedule}
+            inventory = {name: tuple(tensor.shape) for name, tensor in tensors.items()}
         core = physical_core(os.environ["NEURON_RT_VISIBLE_CORES"], 0)
         store = control_store(topology)
         endpoint = NixlEndpoint(
@@ -187,7 +196,6 @@ class NeuronWorkerExtension:
             lite=True,
             timeout_s=topology.timeout_s,
         )
-        inventory = {name: tuple(tensor.shape) for name, tensor in tensors.items()}
         endpoint.store.set("inventory", json.dumps(inventory))
         self._weight_sync_state = SimpleNamespace(
             endpoint=endpoint,
@@ -195,6 +203,7 @@ class NeuronWorkerExtension:
             inventory=inventory,
             rank=rank,
             size=topology.rollout_tp,
+            merge=merge,
         )
         return {"tp_rank": rank, "n_params": len(tensors), "device": device.type}
 
@@ -214,6 +223,8 @@ class NeuronWorkerExtension:
                 applied += state.endpoint.receive(
                     lambda slot, plan=plan: apply_box(slot.to("cpu"), plan, state.tensors)
                 )
+        if state.merge is not None:
+            applied = state.merge.apply(state.tensors)
         logger.info(
             "neuron_nixl TP rank %d applied %d pieces of %d buckets in %.2fs",
             state.rank,
