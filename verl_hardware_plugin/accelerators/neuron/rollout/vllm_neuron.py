@@ -140,7 +140,12 @@ class NeuronVLLMHttpServer(vLLMHttpServer):
 
     async def execute_checkpoint_engine(self, method, **kwargs):
         if method == "prepare":
-            return {"role": "rollout", "rollout_tp": self.config.tensor_model_parallel_size}
+            return {
+                "role": "rollout",
+                "rollout_tp": self.config.tensor_model_parallel_size,
+                "node": ray.get_runtime_context().get_node_id(),
+                "host": ray.util.get_node_ip_address(),
+            }
         if method == "finalize":
             return None
         if method != "init_process_group":
