@@ -15,8 +15,9 @@ What this patch changes, after `lce_kernel` has been imported: `_get_backend_ker
 already accepts `"xpu"`, the dispatcher is not changed.
 
 On the XPU path the returned kernel module's `libdevice` is also switched from the CUDA-only
-`triton.language.extra.cuda.libdevice` to Intel's, so softcap (`libdevice.tanh`) kernels can load. A verl that
-imports the backend-dispatching `triton.language.extra.libdevice` is left as it is.
+`triton.language.extra.cuda.libdevice` to the backend-dispatching `triton.language.extra.libdevice`, which Triton
+resolves to Intel's math library for XPU kernels and to CUDA's for CUDA kernels, so softcap (`libdevice.tanh`)
+kernels can load on XPU. A verl that already imports the backend-dispatching module is left as it is.
 
 Also on the XPU path, the backward accumulates dHidden in fp32 across vocabulary chunks as it does on CUDA (verl
 gates that on `hidden.is_cuda`; see `_accumulate_dhidden_in_fp32`). It logs WARNING if verl's code changed so that
@@ -65,29 +66,38 @@ _DISPATCH_FUNCTION = "_get_backend_kernels"
 _CUDA_LIBDEVICE = "triton.language.extra.cuda.libdevice"
 
 
-def _intel_libdevice():
-    from triton.language.extra.intel import libdevice
+def _dispatching_libdevice():
+    """Triton's backend-dispatching libdevice, if this Triton has an Intel backend to dispatch to."""
+    import triton.language.extra.intel  # noqa: F401  (raises ImportError without the Intel backend)
+    from triton.language.extra import libdevice
 
     return libdevice
 
 
-def _use_intel_libdevice(kernels) -> None:
-    """Point the kernels' `libdevice` at Intel's math library if verl imported the CUDA-only one.
+def _use_dispatching_libdevice(kernels) -> None:
+    """Replace the kernels' CUDA-only `libdevice` with Triton's backend-dispatching one.
 
     `libdevice.tanh` (softcap) from `triton.language.extra.cuda` compiles to an `__nv_tanhf` call that Intel's
-    Triton cannot link: the kernel then fails to load with `ZE_RESULT_ERROR_INVALID_MODULE_UNLINKED`. The kernels
-    read `libdevice` as a module global when they are first compiled, so this must run before the first XPU launch.
-    A verl that imports the backend-dispatching `triton.language.extra.libdevice` is left alone.
+    Triton cannot link: the kernel then fails to load with `ZE_RESULT_ERROR_INVALID_MODULE_UNLINKED`.
+    `triton.language.extra.libdevice` is resolved per compile target instead (each backend's `get_module_map`):
+    Intel's math library for XPU kernels and CUDA's for CUDA kernels, so CUDA kernels of the same shared module are
+    unaffected. The kernels read `libdevice` as a module global when they are first compiled, so this must run before
+    the first XPU launch. A verl that already imports the backend-dispatching module is left alone.
     """
     libdevice = getattr(kernels, "libdevice", None)
     if getattr(libdevice, "__name__", None) != _CUDA_LIBDEVICE:
         return
     try:
-        kernels.libdevice = _intel_libdevice()
+        kernels.libdevice = _dispatching_libdevice()
     except ImportError:
-        logger.warning("fused_logprob_dispatch_patch: Triton has no Intel libdevice; softcap kernels will not load")
+        logger.warning(
+            "fused_logprob_dispatch_patch: Triton has no Intel backend libdevice; softcap kernels will not load"
+        )
         return
-    logger.info("fused_logprob_dispatch_patch: kernels use Intel libdevice instead of CUDA libdevice")
+    logger.info(
+        "fused_logprob_dispatch_patch: kernels use the backend-dispatching libdevice (Intel math on XPU) "
+        "instead of CUDA libdevice"
+    )
 
 
 _BACKWARD_FUNCTION = "efficient_entropy_backward"
@@ -176,7 +186,7 @@ def _accumulate_dhidden_in_fp32(kernels) -> None:
 
 
 def _prepare_xpu_kernels(kernels) -> None:
-    _use_intel_libdevice(kernels)
+    _use_dispatching_libdevice(kernels)
     _accumulate_dhidden_in_fp32(kernels)
 
 
