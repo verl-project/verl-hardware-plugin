@@ -1591,7 +1591,7 @@ def _tpu_attention(
     ``SplashAttention`` (CPU, or lengths no splash block divides); ``auto_block_size`` picks block sizes per
     call because verl's bucketed lengths (e.g. 768) do not always divide the default 512. When >=60 MiB scoped
     VMEM is configured, 1024-divisible TPU rows dispatch to TorchTitan's 1024 Splash tiles (``block_kv_compute=512``,
-    ``block_kv_dkv_compute=512``) unless ``splash_knobs`` selects the Tokamax path or a block cap above 1024.
+    ``block_kv_dkv_compute=512``) unless ``splash_knobs`` selects the Tokamax path or a block cap other than 1024.
 
     ``splash_knobs`` (torchtitan ``SplashKnobs``, see ``build_splash_knobs``) goes to ``SplashAttention(knobs=...)``.
     """
@@ -1606,7 +1606,12 @@ def _tpu_attention(
         knob_kwargs["knobs"] = splash_knobs
     max_block = int(getattr(splash_knobs, "max_block", None) or 0)
     use_tokamax = bool(getattr(splash_knobs, "use_tokamax", False))
-    if has_64mib_scoped_vmem() and _splash_accepts_block_kwargs(splash_cls) and max_block <= 1024 and not use_tokamax:
+    if (
+        has_64mib_scoped_vmem()
+        and _splash_accepts_block_kwargs(splash_cls)
+        and max_block in (0, 1024)
+        and not use_tokamax
+    ):
         return _get_splash_1024_auto_cls(splash_cls)(
             is_causal=True,
             local_window_size=local_window_size,

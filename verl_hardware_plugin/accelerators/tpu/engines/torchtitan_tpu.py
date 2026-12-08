@@ -2158,17 +2158,18 @@ class TorchTitanTPUEngine(BaseEngine):
         from torchtitan.distributed.spmd_types import annotate_input_spmd_types
         from torchtitan.models.common.decoder_sharding import CP, DP, TP, SpmdType
 
-        if "token_mask" in input_dict:
-            annotate_input_spmd_types(
-                self.parallel_dims,
-                {"token_mask": input_dict["token_mask"]},
-                {
-                    "token_mask": SpmdType(
-                        {DP: spmd.V, CP: spmd.V, TP: spmd.R},
-                        partition_spec=spmd.PartitionSpec((DP, CP)),
-                    )
-                },
-            )
+        for mask_key in ("padding_mask", "token_mask"):
+            if mask_key in input_dict:
+                annotate_input_spmd_types(
+                    self.parallel_dims,
+                    {mask_key: input_dict[mask_key]},
+                    {
+                        mask_key: SpmdType(
+                            {DP: spmd.V, CP: spmd.V, TP: spmd.R},
+                            partition_spec=spmd.PartitionSpec((DP, CP)),
+                        )
+                    },
+                )
         if "cp_full_segment_ids" in input_dict:
             cs = input_dict["cp_full_segment_ids"]
             trailing = (None,) * (cs.ndim - 1)
@@ -2237,18 +2238,28 @@ class TorchTitanTPUEngine(BaseEngine):
                 target_ids = target_ids.index_select(0, output_args["gdn_slot_src"])
 
         mods = getattr(self, "module", None)
-        use_moe_skip_pad = (
+        ep_enabled = bool(parallel_dims is not None and getattr(parallel_dims, "ep_enabled", False))
+        moe_skip_pad_enabled = (
             os.getenv("VERL_TPU_MOE_SKIP_PAD", "1") != "0"
+            and not ep_enabled
             and mods is not None
             and len(mods) > 0
-            and gdn_slot_schedule.forward_accepts_kwarg(mods[0], "token_mask")
         )
-        token_mask_cpu: Optional[torch.Tensor] = None
-        if use_moe_skip_pad:
+        # Merged torchtitan (#282) takes ``padding_mask`` (True = padding); fall back to legacy ``token_mask``
+        # (True = real token) on older torchtitan builds.
+        moe_mask_key: Optional[str] = None
+        if moe_skip_pad_enabled:
+            if gdn_slot_schedule.forward_accepts_kwarg(mods[0], "padding_mask"):
+                moe_mask_key = "padding_mask"
+            elif gdn_slot_schedule.forward_accepts_kwarg(mods[0], "token_mask"):
+                moe_mask_key = "token_mask"
+        moe_mask_cpu: Optional[torch.Tensor] = None
+        if moe_mask_key is not None:
             orig_seq_len = int(output_args["orig_seq_len"])
-            token_mask_cpu = torch.arange(full_padded_len, dtype=torch.int64) < orig_seq_len
+            positions_full = torch.arange(full_padded_len, dtype=torch.int64)
+            moe_mask_cpu = positions_full >= orig_seq_len if moe_mask_key == "padding_mask" else positions_full < orig_seq_len
             if slot_src_cpu is not None:
-                token_mask_cpu = token_mask_cpu.index_select(0, slot_src_cpu)
+                moe_mask_cpu = moe_mask_cpu.index_select(0, slot_src_cpu)
 
         assert self._graph_policy_loss_config is not None
         seq_ids_cpu: Optional[torch.Tensor] = None
@@ -2284,8 +2295,8 @@ class TorchTitanTPUEngine(BaseEngine):
             loss_mask = loss_mask.index_select(0, local_cp_idx).contiguous()
             if seq_ids_cpu is not None:
                 seq_ids_cpu = seq_ids_cpu.index_select(0, local_cp_idx).contiguous()
-            if token_mask_cpu is not None:
-                token_mask_cpu = token_mask_cpu.index_select(0, local_cp_idx).contiguous()
+            if moe_mask_cpu is not None:
+                moe_mask_cpu = moe_mask_cpu.index_select(0, local_cp_idx).contiguous()
 
         if seq_ids_cpu is not None:
             labels: tuple[torch.Tensor, ...] = (
@@ -2318,9 +2329,9 @@ class TorchTitanTPUEngine(BaseEngine):
         }
         if "cp_full_positions" in extra_inputs:
             input_dict["cp_full_positions"] = extra_inputs["cp_full_positions"]
-        if token_mask_cpu is not None:
-            input_dict["token_mask"] = token_mask_cpu.to(device=device, non_blocking=True).contiguous()
-        if "token_mask" in input_dict or "cp_full_segment_ids" in input_dict:
+        if moe_mask_key is not None and moe_mask_cpu is not None:
+            input_dict[moe_mask_key] = moe_mask_cpu.to(device=device, non_blocking=True).contiguous()
+        if "padding_mask" in input_dict or "token_mask" in input_dict or "cp_full_segment_ids" in input_dict:
             self._annotate_graph_extra_spmd_types(input_dict)
         if hasattr(self.trainer, "active_slot_len") and output_args.get("active_bin_slot"):
             self.trainer.active_slot_len = int(output_args["active_bin_slot"])

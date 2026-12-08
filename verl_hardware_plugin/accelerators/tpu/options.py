@@ -155,6 +155,8 @@ class BlockSizeTriple:
 
     @classmethod
     def parse(cls, value: Any) -> tuple[int, int, int]:
+        if isinstance(value, Mapping):
+            raise ValueError(value)
         parts = value.split(",") if isinstance(value, str) else list(value)
         if len(parts) != 3:
             raise ValueError(value)

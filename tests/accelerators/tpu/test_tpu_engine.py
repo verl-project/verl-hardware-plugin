@@ -2722,6 +2722,7 @@ def test_tpu_attention_passes_splash_knobs(monkeypatch):
         for knobs in (
             SimpleNamespace(use_tokamax=True, max_block=None),
             SimpleNamespace(use_tokamax=False, max_block=2048),
+            SimpleNamespace(use_tokamax=False, max_block=512),
         ):
             attn = tpu_utils._tpu_attention(torch.nn.Identity(), True, None, splash_knobs=knobs)
             assert not hasattr(attn, "_splash_1024")

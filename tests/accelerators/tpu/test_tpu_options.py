@@ -205,7 +205,16 @@ def test_lce_fwd_block_sizes_option():
     assert get_tpu_engine_options(_cfg({"lce_fwd_block_sizes": listconfig})).lce_fwd_block_sizes == (1024, 2048, 2560)
     assert TPUEngineOptions(lce_fwd_block_sizes=(8, 16, 32)).lce_fwd_block_sizes == (8, 16, 32)
 
-    for bad in ([1024, 2048], [1024, 2048, 2560, 1], [1024, 0, 2560], [1024, -1, 2560], [True, 2, 3], "a,b,c", 1024):
+    for bad in (
+        [1024, 2048],
+        [1024, 2048, 2560, 1],
+        [1024, 0, 2560],
+        [1024, -1, 2560],
+        [True, 2, 3],
+        "a,b,c",
+        1024,
+        {1: "a", 2: "b", 3: "c"},
+    ):
         with pytest.raises(ValueError, match="lce_fwd_block_sizes"):
             get_tpu_engine_options(_cfg({"lce_fwd_block_sizes": bad}))
     for bad_direct in ((1024, 2048), (1024, 2048, 0), (1024.0, 2048, 2560)):

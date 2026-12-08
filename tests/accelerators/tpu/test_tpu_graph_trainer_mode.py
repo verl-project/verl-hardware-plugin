@@ -1092,3 +1092,80 @@ def test_zero_loss_keeping_graph_is_finite_and_backpropagates_zeros():
 
     jagged = torch.nested.nested_tensor_from_jagged(torch.tensor([1.0, 2.0, 3.0]), torch.tensor([0, 1, 3]))
     assert float(torchtitan_tpu._zero_loss_keeping_graph(jagged)) == 0.0
+
+
+def test_graph_trainer_moe_padding_mask_polarity_and_ep_guard(monkeypatch):
+    """Merged torchtitan (#282) expects ``padding_mask`` (True = padding) at EP=1; legacy ``token_mask`` falls back."""
+    from verl_hardware_plugin.accelerators.tpu.engines import torchtitan_tpu
+
+    class _PaddingMaskModel(torch.nn.Module):
+        def forward(self, tokens, positions=None, padding_mask=None):
+            return tokens
+
+    class _LegacyTokenMaskModel(torch.nn.Module):
+        def forward(self, tokens, positions=None, token_mask=None):
+            return tokens
+
+    def _run_launch(model, *, ep_enabled: bool = False):
+        captured: dict[str, object] = {}
+
+        class _FakeTrainer:
+            last_loss_metrics = {graph_trainer_mode.LOG_PROBS_METRIC: torch.zeros(6)}
+
+            def forward_backward_step(self, *, input_dict, global_valid_tokens):
+                captured["input_dict"] = input_dict
+                return torch.tensor(0.0)
+
+        engine = object.__new__(torchtitan_tpu.TorchTitanTPUEngine)
+        engine.module = [model]
+        engine.parallel_dims = SimpleNamespace(cp_enabled=False, ep_enabled=ep_enabled, world_mesh=None)
+        engine.trainer = _FakeTrainer()
+        engine._graph_trainer_traced_len = None
+        engine._graph_policy_loss_config = SimpleNamespace(needs_seq_ids=False)
+        engine._tpu_options = SimpleNamespace(cp_full_positions=False)
+
+        micro_batch = {}
+        output_args = {
+            "orig_seq_len": 4,
+            "labels": torch.zeros(6, dtype=torch.long),
+        }
+        extra_inputs = {"positions": torch.arange(6, dtype=torch.long)}
+        engine.prepare_model_inputs = lambda **kw: (
+            torch.zeros(1, 6, dtype=torch.long),
+            extra_inputs,
+            {},
+            output_args,
+        )
+        with (
+            mock.patch.object(
+                graph_trainer_mode,
+                "pack_rl_loss_targets",
+                return_value=(torch.zeros(6), torch.zeros(6), torch.ones(6)),
+            ),
+            mock.patch.object(torchtitan_tpu, "get_device_name", return_value="cpu"),
+        ):
+            engine._graph_trainer_micro_batch_enqueue(
+                micro_batch=micro_batch,
+                micro_batch_idx=0,
+                batch_num_tokens=4,
+                loss_scalars=None,
+            )
+        return captured["input_dict"]
+
+    monkeypatch.setenv("VERL_TPU_MOE_SKIP_PAD", "1")
+    # Merged #282: padding_mask is True on padded tail (>= orig_seq_len).
+    d_pad = _run_launch(_PaddingMaskModel(), ep_enabled=False)
+    assert "padding_mask" in d_pad and "token_mask" not in d_pad
+    assert d_pad["padding_mask"].dtype == torch.bool
+    assert d_pad["padding_mask"].tolist() == [False, False, False, False, True, True]
+
+    # EP > 1: skipped so MoE.forward does not raise NotImplementedError.
+    d_ep = _run_launch(_PaddingMaskModel(), ep_enabled=True)
+    assert "padding_mask" not in d_ep and "token_mask" not in d_ep
+
+    # Legacy torchtitan fallback: token_mask is True on real tokens (< orig_seq_len).
+    d_legacy = _run_launch(_LegacyTokenMaskModel(), ep_enabled=False)
+    assert "token_mask" in d_legacy and "padding_mask" not in d_legacy
+    assert d_legacy["token_mask"].dtype == torch.bool
+    assert d_legacy["token_mask"].tolist() == [True, True, True, True, False, False]
+
