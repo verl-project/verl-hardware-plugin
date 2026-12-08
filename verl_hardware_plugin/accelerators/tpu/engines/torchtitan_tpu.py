@@ -2240,10 +2240,7 @@ class TorchTitanTPUEngine(BaseEngine):
         mods = getattr(self, "module", None)
         ep_enabled = bool(parallel_dims is not None and getattr(parallel_dims, "ep_enabled", False))
         moe_skip_pad_enabled = (
-            os.getenv("VERL_TPU_MOE_SKIP_PAD", "1") != "0"
-            and not ep_enabled
-            and mods is not None
-            and len(mods) > 0
+            os.getenv("VERL_TPU_MOE_SKIP_PAD", "1") != "0" and not ep_enabled and mods is not None and len(mods) > 0
         )
         # Merged torchtitan (#282) takes ``padding_mask`` (True = padding); fall back to legacy ``token_mask``
         # (True = real token) on older torchtitan builds.
@@ -2257,7 +2254,10 @@ class TorchTitanTPUEngine(BaseEngine):
         if moe_mask_key is not None:
             orig_seq_len = int(output_args["orig_seq_len"])
             positions_full = torch.arange(full_padded_len, dtype=torch.int64)
-            moe_mask_cpu = positions_full >= orig_seq_len if moe_mask_key == "padding_mask" else positions_full < orig_seq_len
+            if moe_mask_key == "padding_mask":
+                moe_mask_cpu = positions_full >= orig_seq_len
+            else:
+                moe_mask_cpu = positions_full < orig_seq_len
             if slot_src_cpu is not None:
                 moe_mask_cpu = moe_mask_cpu.index_select(0, slot_src_cpu)
 

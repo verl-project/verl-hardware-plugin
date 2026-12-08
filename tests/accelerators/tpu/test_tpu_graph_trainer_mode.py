@@ -1168,4 +1168,3 @@ def test_graph_trainer_moe_padding_mask_polarity_and_ep_guard(monkeypatch):
     assert "token_mask" in d_legacy and "padding_mask" not in d_legacy
     assert d_legacy["token_mask"].dtype == torch.bool
     assert d_legacy["token_mask"].tolist() == [True, True, True, True, False, False]
-
