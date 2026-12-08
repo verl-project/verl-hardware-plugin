@@ -306,9 +306,12 @@ RUN_DIR="$NEURON_EXAMPLE_DIR/runs/lora-$(date +%Y%m%d-%H%M%S)" \
 - `neuron_nixl` sends only the adapters (`<module>.lora_A.weight` and
   `<module>.lora_B.weight`, with `lora_alpha / lora_rank` folded into B). The
   pinned vLLM-Neuron has no LoRA support for Qwen3, so each rollout TP worker
-  keeps a host copy of the base weights that LoRA changes and writes
-  `W0 + B @ A` for its own shard into the resident tensors. The tensors keep
-  their storage, so the compiled rollout graphs do not change.
+  keeps a device copy of the base weights that LoRA changes and computes
+  `W0 + B @ A` for its own shard on the NeuronCore, writing it into the
+  resident tensors. The tensors keep their storage, so the compiled rollout
+  graphs do not change. The base copy costs one extra copy of the adapted
+  weights' shard in device memory per TP worker, and the first update compiles
+  one small merge graph per resident weight layout.
 - The rollout must load the base checkpoint (`rollout.load_format: auto`).
   `lora_adapter_path`, `exclude_modules` and `target_parameters` are not
   supported yet.

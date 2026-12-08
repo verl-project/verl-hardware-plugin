@@ -15,6 +15,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch import nn
+from torch.fx.experimental.proxy_tensor import make_fx
 
 from verl_hardware_plugin.accelerators.neuron.engines.lora import (
     adapter_tensors,
@@ -23,7 +24,7 @@ from verl_hardware_plugin.accelerators.neuron.engines.lora import (
 )
 from verl_hardware_plugin.accelerators.neuron.engines.snapshots import restore_model_parts, save_model_parts
 from verl_hardware_plugin.accelerators.neuron.rollout import worker_extension
-from verl_hardware_plugin.accelerators.neuron.rollout.adapter_merge import AdapterMerge, adapter_bases
+from verl_hardware_plugin.accelerators.neuron.rollout.adapter_merge import AdapterMerge, _merge_function, adapter_bases
 from verl_hardware_plugin.accelerators.neuron.rollout.worker_extension import NeuronWorkerExtension
 
 HIDDEN, HEADS, GROUPS, HEAD_DIM, FFN, RANK, ALPHA = 8, 4, 2, 4, 12, 2, 6.0
@@ -309,6 +310,27 @@ def test_adapter_only_sync_merges_into_resident_shards_without_replacing_storage
                 torch.testing.assert_close(tensor, expected[name])
                 assert tensor.data_ptr() == storage[name]
             torch.testing.assert_close(resident["model.norm.weight"], torch.ones(HIDDEN, dtype=torch.bfloat16))
+
+
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_device_merge_is_one_static_graph_per_resident_tensor_over_a_separate_base(tp_size):
+    actor = fake_actor(seed=0)
+    exported = adapter_tensors([actor], to_hf, HF_CONFIG)
+    schedule = [(name, tuple(value.shape), "bfloat16") for name, value in exported.items()]
+    for tp_rank in range(tp_size):
+        resident = resident_layout(hf_weights(actor, merged=False), tp_rank, tp_size)
+        inventory = {name: tuple(tensor.shape) for name, tensor in resident.items()}
+        merge = AdapterMerge(adapter_bases(schedule), resident, inventory, tp_rank, tp_size)
+        expected = resident_layout(hf_weights(actor, merged=True), tp_rank, tp_size)
+        assert sorted(merge.pieces) == sorted(name for name in resident if name != "model.norm.weight")
+        for target, base in merge.base.items():
+            # The snapshot owns its storage: merging into the resident tensor never changes it.
+            assert base.untyped_storage().data_ptr() != resident[target].untyped_storage().data_ptr()
+            torch.testing.assert_close(base, resident[target], rtol=0, atol=0)
+            factors, geometry = merge._factors(exported, target)
+            # One static ATen graph, as the Neuron backend compiles it: tracing fails on data-dependent ops.
+            graph = make_fx(_merge_function(geometry))(base, factors)
+            torch.testing.assert_close(graph(base, factors), expected[target])
 
 
 def nested_module(parameters):
