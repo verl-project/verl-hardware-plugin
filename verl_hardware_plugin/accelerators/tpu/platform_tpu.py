@@ -122,16 +122,15 @@ TPU_SINGLE_HOST_MAX_CHIPS = 4
 # pool that uses part of a slice gets the block of hosts it actually holds. This table is only the fallback
 # when neither is available (no webhook variables and no Ray labels), keyed by device count: a host holds 4
 # chips (``2x2x1``) = 8 devices, and the multi-host entries follow the GKE slice shapes (``2x2x2`` = 2 hosts,
-# ``2x2x4`` = 4, ``2x4x4`` = 8, ``4x4x4`` = 16, ``4x4x8`` = 32). Only whole hosts (and a single device) are
-# listed: a standalone process can open only a chip's first core unless explicit 4-D single-core bounds are set
-# (as sub-host TP=1 rollout engines do). Rollout engines that use part of a host take
+# ``2x2x4`` = 4, ``2x4x4`` = 8, ``4x4x4`` = 16, ``4x4x8`` = 32). Only whole hosts are listed: on TPU 7x each
+# physical chip (2 TensorCores) is the atomic ownership unit and the TPU HAL rejects 4-D sub-chip ``1,1,1,1``
+# slices where the core axis is not 2. Rollout engines that use full chips on part of a host take
 # ``TPU_V7X_SUBHOST_TOPOLOGY_MAP`` instead (see ``single_host_tpu_topology``).
 TPU_V7X_CORES_PER_CHIP = 2
 TPU_V7X_DEVICES_PER_HOST = 8
 # The chips of one TPU 7x host, ``x,y,z``.
 TPU_V7X_CHIPS_PER_HOST_BOUNDS = "2,2,1"
 TPU_V7X_TOPOLOGY_MAP = {
-    1: "1,1,1,1",
     8: "2,2,1,2",
     16: "2,2,2,2",
     32: "2,2,4,2",
@@ -139,20 +138,17 @@ TPU_V7X_TOPOLOGY_MAP = {
     128: "4,4,4,2",
     256: "4,4,8,2",
 }
-# The mesh of a rollout engine on part of one TPU 7x host, one process per TensorCore: TP=1 is one TensorCore
-# (``1,1,1,1``), TP=2 is one chip (``1,1,1,2``), TP=4 two chips (``1,2,1,2``). Validated on ``2x2x1`` hosts running
-# eight TP=1 (both TensorCores of every chip via explicit 4-D ``1,1,1,1`` bounds), four TP=2, or two TP=4 vLLM
-# engines side by side. Note that ``single_host_tpu_topology`` checks ``TPU_V7X_TOPOLOGY_MAP`` first (which also maps
-# ``1 -> "1,1,1,1"``); keeping ``1`` here is what opts TPU 7x TP=1 rollout replicas into sub-host slotting, host
-# claim, and disjoint ports. Only the single-host rollout uses it; a trainer pool of 2 or 4 devices is not validated
-# and still needs ``TORCH_TPU_TOPOLOGY``.
+# The mesh of a rollout engine on part of one TPU 7x host, one process per TensorCore: TP=2 is one full chip
+# (``1,1,1,2``) and TP=4 is two full chips (``1,2,1,2``). Validated on ``2x2x1`` hosts running four TP=2 or two TP=4
+# vLLM engines side by side. Standalone sub-chip TP=1 (``1,1,1,1``) is unsupported on TPU 7x because both TensorCores
+# of a physical chip share chip-level interconnect/routing, HBM access, and failure domain, and the TPU HAL rejects
+# 4-D slices where the core axis is not 2. Only the single-host rollout uses this map; a trainer pool of 2 or 4
+# devices is not validated and still needs ``TORCH_TPU_TOPOLOGY``.
 TPU_V7X_SUBHOST_TOPOLOGY_MAP = {
-    1: "1,1,1,1",
     2: "1,1,1,2",
     4: "1,2,1,2",
 }
-# One process per TensorCore: every process is a ``1,1,1,1`` cell of the mesh.
-# Mirrored as ``_V7X_SINGLE_CORE_BOUNDS`` in ``rollout/tpu_vllm_patches.py`` (leaf module; tested equal).
+# One process per TensorCore: every process is a ``1,1,1,1`` cell of a valid full-chip / multi-chip mesh.
 TPU_V7X_PROCESS_BOUNDS = "1,1,1,1"
 
 
@@ -479,10 +475,10 @@ def single_host_tpu_topology(num_chips: int, pod_type: str = "") -> str:
 
     Such a replica must not inherit the slice's ``TORCH_TPU_TOPOLOGY`` (set by the GKE TPU webhook or the job):
     vllm-torchtpu builds the slice-builder addresses of its local workers only, and libtpu then fails with
-    "Expected <slice chips> worker addresses, got <host chips>". On TPU 7x a TP=1 / TP=2 / TP=4 replica, which uses
-    part of a host, takes the sub-host path (``TPU_V7X_SUBHOST_TOPOLOGY_MAP``; ``1`` is also in
-    ``TPU_V7X_TOPOLOGY_MAP`` with the same ``"1,1,1,1"`` mesh). Sizes without a known mesh return ``""`` so that the
-    caller keeps the inherited environment rather than failing.
+    "Expected <slice chips> worker addresses, got <host chips>". On TPU 7x a TP=2 or TP=4 replica, which uses
+    full chips on part of a host, takes the sub-host path (``TPU_V7X_SUBHOST_TOPOLOGY_MAP``). Sizes without a known
+    mesh (including unsupported sub-chip ``1`` on TPU 7x) return ``""`` so that the caller keeps the inherited
+    environment or rejects the configuration explicitly.
     """
     if is_tpu_v7x(pod_type):
         return TPU_V7X_TOPOLOGY_MAP.get(num_chips) or TPU_V7X_SUBHOST_TOPOLOGY_MAP.get(num_chips, "")
@@ -1081,8 +1077,8 @@ class PlatformTPU(PlatformBase):
             chips_per_host = str(tpu_chips_per_host_override() or max(1, world_size))
         else:
             # On TPU 7x a pool of whole hosts takes the block of hosts it holds in its slice, from the hosts' Ray
-            # labels (a single-device pool keeps the table's 1,1,1,1), evaluated lazily so TORCH_TPU_TOPOLOGY and
-            # whole-slice GKE webhook topologies win before ray_tpu_pool_chip_topology inspects host coordinates.
+            # labels, evaluated lazily so TORCH_TPU_TOPOLOGY and whole-slice GKE webhook topologies win before
+            # ray_tpu_pool_chip_topology inspects host coordinates.
             whole_hosts = world_size == len(unique_hostnames) * TPU_V7X_DEVICES_PER_HOST
             pool_chip_topology_fn = (
                 (lambda: ray_tpu_pool_chip_topology(unique_hostnames)) if is_tpu_v7x(tpu_type) and whole_hosts else None
