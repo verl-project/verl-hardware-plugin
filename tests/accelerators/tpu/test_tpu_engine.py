@@ -358,6 +358,7 @@ def test_single_host_tpu_topology_for_one_host_replicas():
         # TP=2 / TP=4 replicas on part of a host: 1 chip x 2 TensorCores, 2 chips x 2 TensorCores.
         assert single_host_tpu_topology(2) == "1,1,1,2"
         assert single_host_tpu_topology(4) == "1,2,1,2"
+        assert single_host_tpu_topology(1) == ""  # standalone sub-chip TP=1 is unsupported on TPU 7x
         assert single_host_tpu_topology(6) == ""  # unknown size: the caller keeps the inherited environment
 
 
@@ -421,6 +422,8 @@ def test_resolve_tpu_topology_bounds_tpu7x_one_process_per_core():
         assert resolve_tpu_topology_bounds(total_chips=64, num_nodes=8) == ("2,4,4,2", "2,4,4,2", "1,1,1,1", "8")
         with pytest.raises(ValueError, match="TPU 7x mesh"):
             resolve_tpu_topology_bounds(total_chips=24, num_nodes=3)
+        with pytest.raises(ValueError, match="TPU 7x mesh"):  # standalone sub-chip 1,1,1,1 is unsupported on TPU 7x
+            resolve_tpu_topology_bounds(total_chips=1, num_nodes=1)
         with pytest.raises(ValueError, match="TPU 7x mesh"):  # a sub-host trainer pool: not validated
             resolve_tpu_topology_bounds(total_chips=4, num_nodes=1)
     # The pod type alone selects the TPU 7x path too.

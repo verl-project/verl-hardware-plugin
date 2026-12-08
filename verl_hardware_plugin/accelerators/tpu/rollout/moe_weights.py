@@ -749,7 +749,8 @@ def _probe_moe_quant(
             getattr(qm, FUSED_MOE_DECODE_OP_ATTR, None) is not None and id(m) not in validated_fmd_ids
         ):
             return None, f"vLLM's {mod_name} armed a fused shared+routed decode kernel"
-        if not bool(moe_attr(m, "use_ep", False)):
+        # At TP=1 the layer holds every expert whole with or without use_ep.
+        if tp_size > 1 and not bool(moe_attr(m, "use_ep", False)):
             return None, f"vLLM's {mod_name} does not use expert parallelism (use_ep=False)"
         ep_size_raw = moe_attr(m, "ep_size", None)
         if tp_size > 1:
@@ -1045,7 +1046,8 @@ def plan_ep_moe_layers(
             getattr(qm, FUSED_MOE_DECODE_OP_ATTR, None) is not None and id(m) not in validated_fmd_moe_ids
         ):
             return None, f"vLLM's {mod_name} armed a fused shared+routed decode kernel (stages shared-expert buffers)"
-        if not bool(moe_attr(m, "use_ep", False)):
+        # At TP=1 the layer holds every expert whole with or without use_ep.
+        if tp_size > 1 and not bool(moe_attr(m, "use_ep", False)):
             return None, "the trainer sent the expert-parallel layout but vLLM does not use expert parallelism"
         if wire_quant and layout not in MOE_QUANTIZED_LAYOUTS:
             return None, (
