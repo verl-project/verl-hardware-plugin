@@ -3,8 +3,6 @@
 
 """Per-parameter sharded policy snapshots for decoupled PPO with FSDP and TP."""
 
-from functools import wraps
-
 import torch
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
@@ -46,20 +44,3 @@ def restore_model_parts(model_parts, snapshots):
             if local.shape != saved.shape or local.dtype != saved.dtype:
                 raise ValueError(f"Policy snapshot shape or dtype changed for {name}")
             local.copy_(saved)
-
-
-def install_snapshot_handlers():
-    from verl.experimental.separation.engine_workers import DetachActorWorker
-
-    original = DetachActorWorker._get_strategy_handlers
-    if getattr(original, "_neuron_snapshots", False):
-        return
-
-    @wraps(original)
-    def get_handlers(worker):
-        if worker.config.actor.strategy == "torchtitan" and worker.actor.engine.trainer.device.type == "neuron":
-            return save_model_parts, restore_model_parts
-        return original(worker)
-
-    get_handlers._neuron_snapshots = True
-    DetachActorWorker._get_strategy_handlers = get_handlers

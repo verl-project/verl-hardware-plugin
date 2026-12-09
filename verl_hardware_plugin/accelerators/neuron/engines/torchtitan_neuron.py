@@ -16,7 +16,7 @@ import torch
 from torch.distributed.tensor import DTensor
 
 from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config import HFModelConfig, TorchtitanOptimizerConfig
 from verl.workers.engine.base import EngineRegistry
 from verl.workers.engine.torchtitan import transformer_impl as titan_impl
@@ -121,9 +121,16 @@ class TorchTitanNeuronEngineWithLMHead(TorchTitanEngineWithLMHead):
             parallel_dims = _actor_engine.parallel_dims
         with native_config_overrides(model_config.hf_config, optimizer_config, parallel_dims):
             super().__init__(model_config, engine_config, optimizer_config, checkpoint_config)
-        from .snapshots import install_snapshot_handlers
 
-        install_snapshot_handlers()
+    def save_model_to_cpu(self):
+        from .snapshots import save_model_parts
+
+        return save_model_parts(self.module)
+
+    def restore_model_from_cpu(self, saved_state):
+        from .snapshots import restore_model_parts
+
+        restore_model_parts(self.module, saved_state)
 
     def _init_device_mesh(self):
         self.parallel_dims = self.trainer.parallel_dims

@@ -23,7 +23,7 @@ from safetensors.torch import load_file as load_safetensors_file
 from tensordict import TensorDict
 
 from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config import TorchtitanEngineConfig
 from verl_hardware_plugin.accelerators.tpu.engines.torchtitan_tpu import TorchTitanTPUEngine, write_hf_safetensors
 from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (
@@ -358,6 +358,7 @@ def test_single_host_tpu_topology_for_one_host_replicas():
         # TP=2 / TP=4 replicas on part of a host: 1 chip x 2 TensorCores, 2 chips x 2 TensorCores.
         assert single_host_tpu_topology(2) == "1,1,1,2"
         assert single_host_tpu_topology(4) == "1,2,1,2"
+        assert single_host_tpu_topology(1) == ""  # standalone sub-chip TP=1 is unsupported on TPU 7x
         assert single_host_tpu_topology(6) == ""  # unknown size: the caller keeps the inherited environment
 
 
@@ -421,6 +422,8 @@ def test_resolve_tpu_topology_bounds_tpu7x_one_process_per_core():
         assert resolve_tpu_topology_bounds(total_chips=64, num_nodes=8) == ("2,4,4,2", "2,4,4,2", "1,1,1,1", "8")
         with pytest.raises(ValueError, match="TPU 7x mesh"):
             resolve_tpu_topology_bounds(total_chips=24, num_nodes=3)
+        with pytest.raises(ValueError, match="TPU 7x mesh"):  # standalone sub-chip 1,1,1,1 is unsupported on TPU 7x
+            resolve_tpu_topology_bounds(total_chips=1, num_nodes=1)
         with pytest.raises(ValueError, match="TPU 7x mesh"):  # a sub-host trainer pool: not validated
             resolve_tpu_topology_bounds(total_chips=4, num_nodes=1)
     # The pod type alone selects the TPU 7x path too.
@@ -1198,7 +1201,7 @@ def test_fp32_logits_interaction_with_fused_linear_cross_entropy(caplog):
 
 
 def test_chunked_entropy_from_hidden_matches_full_logits():
-    import verl.utils.torch_functional as verl_F
+    import verl.utils.tensor.torch_functional as verl_F
     from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (
         chunked_entropy_from_hidden_tpu,
         fused_entropy_chunk_size,
@@ -1217,7 +1220,7 @@ def test_chunked_entropy_from_hidden_matches_full_logits():
 
 def test_fused_path_entropy_honors_fp32_logits():
     """Both chunked no-grad entropy and differentiated entropy matmul honor fp32_logits=True."""
-    import verl.utils.torch_functional as verl_F
+    import verl.utils.tensor.torch_functional as verl_F
     from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (
         chunked_entropy_from_hidden_tpu,
         fp32_logits_matmul_tpu,
@@ -1253,7 +1256,7 @@ def test_prepare_model_outputs_takes_log_probs_from_the_fused_kernel_on_every_pa
     The reference, old-log-prob (entropy) and update passes then compute log-probs the same way, so an on-policy
     PPO ratio is exactly 1. Entropy honors ``fp32_logits`` on both the chunked no-grad and differentiated paths.
     """
-    import verl.utils.torch_functional as verl_F
+    import verl.utils.tensor.torch_functional as verl_F
     from verl_hardware_plugin.accelerators.tpu.engines import torchtitan_tpu
     from verl_hardware_plugin.accelerators.tpu.options import TPUEngineOptions
 
@@ -1346,7 +1349,7 @@ def test_offload_and_reload_tpu_model_reuses_cached_cpu_copy_for_frozen_models(t
 
 
 def test_compute_tpu_logprobs_chunked_matches_naive_and_propagates_grad():
-    from verl.utils.torch_functional import logprobs_from_logits_naive
+    from verl.utils.tensor.torch_functional import logprobs_from_logits_naive
     from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import compute_tpu_logprobs_chunked
 
     torch.manual_seed(0)
@@ -2565,6 +2568,209 @@ def test_resolve_tpu_model_kernels(monkeypatch):
     assert kernels_mod.lce_block_sizes(frozenset(), hidden_size=2048, vocab_size=248320) == {}
     with pytest.raises(ValueError, match="not supported"):
         resolve("qwen3_5", "bogus")
+
+
+def test_override_imports_gdn_fused_chunk_size(monkeypatch):
+    """``engine_kwargs.tpu.gdn_fused_chunk_size`` swaps the KDA override for torchtitan's fused conv1d + GDN one."""
+    from verl_hardware_plugin.accelerators.tpu.engines import tpu_model_kernels as kernels_mod
+
+    fake_reg = SimpleNamespace(TOKAMAX_GATED_DELTA_OVERRIDE="kda_override")
+    monkeypatch.setattr(kernels_mod, "_qwen3_5_config_registry", lambda: fake_reg)
+    with_kda = frozenset({"moe", "kda", "lce"})
+    fused = "torchtitan.experiments.tpu.qwen3_5.tokamax_gated_delta.tokamax_fused_gdn_kernel"
+
+    # Default is unchanged: the Mosaic KDA override with kda, nothing without.
+    assert kernels_mod.override_imports(with_kda) == ["kda_override"]
+    assert kernels_mod.override_imports(with_kda, gdn_fused_chunk_size=None) == ["kda_override"]
+    assert kernels_mod.override_imports(frozenset({"moe", "lce"})) == []
+
+    assert kernels_mod.override_imports(with_kda, gdn_fused_chunk_size=64) == [fused]
+    assert kernels_mod.override_imports(with_kda, gdn_fused_chunk_size=128) == [f"{fused}_128"]
+
+    # Set without kda (e.g. model_kernels excludes it): fail instead of silently ignoring the option.
+    for kernels in (frozenset({"moe", "lce"}), frozenset()):
+        with pytest.raises(ValueError, match="gdn_fused_chunk_size=128 replaces the kda kernel"):
+            kernels_mod.override_imports(kernels, gdn_fused_chunk_size=128)
+    for bad in (32, True):
+        with pytest.raises(ValueError, match="gdn_fused_chunk_size must be one of"):
+            kernels_mod.override_imports(with_kda, gdn_fused_chunk_size=bad)
+
+
+def test_moe_override_imports():
+    """``engine_kwargs.tpu.moe_*`` become torchtitan's TPU MoE ``override.imports`` entries (torchtitan#282/#283)."""
+    from verl_hardware_plugin.accelerators.tpu.engines import tpu_model_kernels as kernels_mod
+
+    dispatcher = "torchtitan.experiments.tpu.components.token_dispatcher"
+    assert kernels_mod.moe_override_imports() == []
+    off = {"reuse_inverse_perm": False, "bf16_combine": False, "router_vpu_gather_bwd": False}
+    assert kernels_mod.moe_override_imports(**off, paired_fused_dinput=None) == []
+    assert kernels_mod.moe_override_imports(bf16_combine=True) == [
+        (f"{dispatcher}.tpu_moe_dispatch_options", {"reuse_inverse_perm": False, "bf16_combine": True})
+    ]
+    assert kernels_mod.moe_override_imports(
+        reuse_inverse_perm=True, bf16_combine=True, router_vpu_gather_bwd=True, paired_fused_dinput=True
+    ) == [
+        (f"{dispatcher}.tpu_moe_dispatch_options", {"reuse_inverse_perm": True, "bf16_combine": True}),
+        (f"{dispatcher}.tpu_moe_router_vpu_gather_bwd", {"enabled": True}),
+        ("torchtitan.experiments.tpu.components.grouped_experts.paired_grouped_mm_fused_dinput", {"enabled": True}),
+    ]
+
+
+@dataclasses.dataclass
+class _FakeSplashAttentionKernelConfig:
+    """Stand-in for torchtitan's ``SplashAttentionKernelConfig`` (a subset of its fields, torchtitan#281)."""
+
+    use_splash_attention_kernel: bool = False
+    sa_block_q: int = 512
+    sa_use_tokamax: bool = False
+    sa_max_block: Optional[int] = None
+    sa_tokamax_num_stacked_q_heads: Optional[int] = None
+    use_transposed_bwd: bool = False
+
+
+def _fake_splash_knob_modules() -> dict[str, types.ModuleType]:
+    job_config = types.ModuleType("torchtitan.experiments.tpu.tpu_job_config")
+    job_config.SplashAttentionKernelConfig = _FakeSplashAttentionKernelConfig  # type: ignore[attr-defined]
+    workarounds = types.ModuleType("torchtitan.experiments.tpu.workarounds")
+
+    def splash_knobs_from_config(sa_config):
+        return SimpleNamespace(
+            use_tokamax=sa_config.sa_use_tokamax,
+            max_block=sa_config.sa_max_block,
+            tokamax_num_stacked_q_heads=sa_config.sa_tokamax_num_stacked_q_heads,
+            use_transposed_bwd=sa_config.use_transposed_bwd,
+        )
+
+    workarounds.splash_knobs_from_config = splash_knobs_from_config  # type: ignore[attr-defined]
+    return {job_config.__name__: job_config, workarounds.__name__: workarounds}
+
+
+class _FakeKnobSplash(torch.nn.Module):
+    """torchtitan ``SplashAttention`` with ``knobs`` (torchtitan#281)."""
+
+    def __init__(
+        self, is_causal=True, local_window_size=None, original_module=None, auto_block_size=False, knobs=None, **kw
+    ):
+        super().__init__()
+        self.auto_block_size, self.knobs, self.sa_kwargs = auto_block_size, knobs, kw
+
+    def forward(self, q, k, v, **kwargs):
+        return q
+
+
+class _FakeOldSplash(torch.nn.Module):
+    """torchtitan ``SplashAttention`` before torchtitan#281: ``**sa_kwargs`` but no ``knobs``."""
+
+    def __init__(self, is_causal=True, local_window_size=None, original_module=None, auto_block_size=False, **kw):
+        super().__init__()
+        self.auto_block_size, self.sa_kwargs = auto_block_size, kw
+
+    def forward(self, q, k, v, **kwargs):
+        return q
+
+
+def test_build_splash_knobs_from_engine_kwargs():
+    """``engine_kwargs.tpu.splash_attention`` -> ``SplashAttentionKernelConfig`` -> ``splash_knobs_from_config``."""
+    from verl_hardware_plugin.accelerators.tpu.engines import tpu_utils
+
+    assert tpu_utils.build_splash_knobs(None) is None
+    assert tpu_utils.build_splash_knobs({}) is None
+    with (
+        mock.patch.dict(sys.modules, _fake_splash_knob_modules()),
+        mock.patch.object(tpu_utils, "_splash_attention_cls", return_value=_FakeKnobSplash),
+    ):
+        knobs = tpu_utils.build_splash_knobs({"sa_use_tokamax": True, "sa_tokamax_num_stacked_q_heads": 4})
+        assert knobs == SimpleNamespace(
+            use_tokamax=True, max_block=None, tokamax_num_stacked_q_heads=4, use_transposed_bwd=False
+        )
+        with pytest.raises(ValueError, match=r"Unknown engine_kwargs\.tpu\.splash_attention field\(s\) \['sa_bogus'\]"):
+            tpu_utils.build_splash_knobs({"sa_use_tokamax": True, "sa_bogus": 1})
+        # A SplashAttentionKernelConfig field that only torchtitan's own splash patch reads would be ignored.
+        for ignored in ("sa_block_q", "use_splash_attention_kernel"):
+            with pytest.raises(ValueError, match=rf"\['{ignored}'\] do not tune the engine's SplashAttention"):
+                tpu_utils.build_splash_knobs({ignored: 1024})
+    with (
+        mock.patch.dict(sys.modules, _fake_splash_knob_modules()),
+        mock.patch.object(tpu_utils, "_splash_attention_cls", return_value=_FakeOldSplash),
+        pytest.raises(ValueError, match="SplashAttention takes knobs="),
+    ):
+        tpu_utils.build_splash_knobs({"sa_use_tokamax": True})
+    with (
+        mock.patch.dict(sys.modules, {"torchtitan.experiments.tpu.workarounds": None}),
+        pytest.raises(ValueError, match="torchtitan#281"),
+    ):
+        tpu_utils.build_splash_knobs({"sa_use_tokamax": True})
+
+
+def test_tpu_attention_passes_splash_knobs(monkeypatch):
+    """SplashKnobs reach every installed SplashAttention; the 1024-tile path follows the knobs, not TT_* env vars."""
+    from verl_hardware_plugin.accelerators.tpu.engines import tpu_utils
+
+    monkeypatch.setenv("VERL_TPU_TRAINER_LIBTPU_INIT_ARGS", "--xla_tpu_scoped_vmem_limit_kib=65472")
+    # The removed TT_* env knobs no longer change what the engine installs.
+    monkeypatch.setenv("TT_SPLASH_USE_TOKAMAX", "1")
+    monkeypatch.setenv("TT_SPLASH_MAX_BLOCK", "2048")
+    with mock.patch.object(tpu_utils, "_splash_attention_cls", return_value=_FakeKnobSplash):
+        plain = tpu_utils._tpu_attention(torch.nn.Identity(), use_splash=True, local_window_size=None)
+        assert plain.knobs is None and plain._splash_1024.knobs is None  # 64 MiB VMEM: 1024 tiles
+
+        knobs = SimpleNamespace(use_tokamax=False, max_block=None)
+        attn = tpu_utils._tpu_attention(torch.nn.Identity(), True, None, splash_knobs=knobs)
+        assert attn.knobs is knobs and attn._splash_1024.knobs is knobs
+        assert attn._splash_1024.sa_kwargs["block_q"] == 1024
+
+        for knobs in (
+            SimpleNamespace(use_tokamax=True, max_block=None),
+            SimpleNamespace(use_tokamax=False, max_block=2048),
+            SimpleNamespace(use_tokamax=False, max_block=512),
+        ):
+            attn = tpu_utils._tpu_attention(torch.nn.Identity(), True, None, splash_knobs=knobs)
+            assert not hasattr(attn, "_splash_1024")
+            assert attn.knobs is knobs and attn.auto_block_size is True
+
+    with mock.patch.object(tpu_utils, "_splash_attention_cls", return_value=_FakeOldSplash):
+        assert "knobs" not in tpu_utils._tpu_attention(torch.nn.Identity(), True, None)._splash_1024.sa_kwargs
+        with pytest.raises(ValueError, match="SplashAttention takes knobs="):
+            tpu_utils._tpu_attention(torch.nn.Identity(), True, None, splash_knobs=SimpleNamespace(use_tokamax=True))
+
+
+def test_lce_fwd_block_sizes_reach_the_loss_kernel():
+    """``engine_kwargs.tpu.lce_fwd_block_sizes`` -> ``fwd_block_sizes`` of torchtitan's LCE kernel (torchtitan#283)."""
+    from verl_hardware_plugin.accelerators.tpu.engines import fused_logprob, tpu_model_kernels
+
+    lce = {"b_block_size": 1024, "h_block_size": 2048, "v_block_size": 640}
+    assert tpu_model_kernels.lce_block_sizes(frozenset({"lce"}), 2048, 248320, fwd_block_sizes=None) == lce
+    assert tpu_model_kernels.lce_block_sizes(frozenset({"lce"}), 2048, 248320, fwd_block_sizes=[1024, 2048, 2560]) == {
+        **lce,
+        "fwd_block_sizes": (1024, 2048, 2560),
+    }
+    assert tpu_model_kernels.lce_block_sizes(frozenset(), 2048, 248320, fwd_block_sizes=(8, 16, 32)) == {
+        "fwd_block_sizes": (8, 16, 32)
+    }
+
+    calls = []
+
+    def new_loss(x, labels, weights, reduction="sum", implementation="mosaic_tpu", fwd_block_sizes=None, **blocks):
+        calls.append(fwd_block_sizes)
+        return torch.zeros(x.shape[0])
+
+    def old_loss(x, labels, weights, reduction="sum", implementation="mosaic_tpu", **blocks):
+        calls.append("old")
+        return torch.zeros(x.shape[0])
+
+    x, w, labels = torch.randn(4, 8), torch.randn(8, 16), torch.randint(0, 16, (4,))
+    with mock.patch.object(
+        fused_logprob, "_loss_module", return_value=SimpleNamespace(linear_softmax_cross_entropy_loss=new_loss)
+    ):
+        fused_logprob.fused_linear_logprobs_tpu(x, labels, w, b_block_size=4)
+        fused_logprob.fused_linear_logprobs_tpu(x, labels, w, b_block_size=4, fwd_block_sizes=[4, 8, 16])
+    assert calls == [None, (4, 8, 16)]
+    with mock.patch.object(
+        fused_logprob, "_loss_module", return_value=SimpleNamespace(linear_softmax_cross_entropy_loss=old_loss)
+    ):
+        fused_logprob.fused_linear_logprobs_tpu(x, labels, w, b_block_size=4)  # unset: older torchtitan is fine
+        with pytest.raises(RuntimeError, match="torchtitan#283"):
+            fused_logprob.fused_linear_logprobs_tpu(x, labels, w, b_block_size=4, fwd_block_sizes=(4, 8, 16))
 
 
 def _fake_torchtitan_moe_modules() -> dict[str, types.ModuleType]:
@@ -3867,3 +4073,110 @@ def test_pr170_cp_layer_transforms_and_torchtitan_dual_layout(monkeypatch):
     with graph_trainer_mode._packed_stream_as_one_row():
         pass
     set_unflatten_fn.assert_called_once_with(None)
+
+
+def test_save_and_restore_model_to_cpu_round_trips_the_policy_in_place():
+    """DetachActorWorker's CPU snapshot hooks (verl#8978) restore the stashed weights into the same parameters."""
+    engine = object.__new__(TorchTitanTPUEngine)
+    engine._tpu_eager_mode = None
+    parts = [torch.nn.Linear(4, 3).to(torch.bfloat16), torch.nn.Linear(3, 2)]
+    engine.module = parts
+    params_before = [dict(part.named_parameters()) for part in parts]
+    original = [{name: p.detach().clone() for name, p in part.named_parameters()} for part in parts]
+
+    snapshot = engine.save_model_to_cpu()
+    assert [set(s) for s in snapshot] == [{"weight", "bias"}, {"weight", "bias"}]
+    assert all(t.device.type == "cpu" and spec is None for s in snapshot for t, spec in s.values())
+
+    with torch.no_grad():
+        for part in parts:
+            for p in part.parameters():
+                p.add_(1.0)
+    engine.restore_model_from_cpu(snapshot)
+
+    for part, before, expected in zip(parts, params_before, original, strict=True):
+        for name, p in part.named_parameters():
+            assert p is before[name]
+            assert p.dtype == expected[name].dtype
+            torch.testing.assert_close(p.detach(), expected[name], rtol=0, atol=0)
+
+    with pytest.raises(ValueError, match="parameter names"):
+        engine.restore_model_from_cpu([{"weight": snapshot[0]["weight"]}, snapshot[1]])
+    bad = [dict(snapshot[0]), snapshot[1]]
+    bad[0]["weight"] = (snapshot[0]["weight"][0].float(), None)
+    with pytest.raises(ValueError, match="shape or dtype"):
+        engine.restore_model_from_cpu(bad)
+
+
+def test_configure_qwen3_5_expert_parallel_forwards_new_ep_options():
+    """New typed EP options reach torchtitan's use_expert_parallel and raise on older builds."""
+    from verl_hardware_plugin.accelerators.tpu.engines import tpu_model_kernels
+
+    calls: list[dict[str, object]] = []
+
+    def new_use_ep(
+        model_cfg,
+        *,
+        ep_degree,
+        ep_transport=None,
+        ep_capacity_factor=None,
+        ep_overflow_mode=None,
+        num_token_chunks=None,
+        max_inflight_chunks=None,
+        accumulate_chunk_weight_grads_fp32=None,
+        paired_grouped_mm=None,
+        roe_3d_tokens=None,
+        roe_reduce_block_size=None,
+    ):
+        calls.append(
+            {
+                "ep_overflow_mode": ep_overflow_mode,
+                "max_inflight_chunks": max_inflight_chunks,
+                "accumulate_chunk_weight_grads_fp32": accumulate_chunk_weight_grads_fp32,
+                "roe_3d_tokens": roe_3d_tokens,
+                "roe_reduce_block_size": roe_reduce_block_size,
+            }
+        )
+
+    def old_use_ep(
+        model_cfg,
+        *,
+        ep_degree,
+        ep_transport=None,
+        ep_capacity_factor=None,
+        num_token_chunks=None,
+        paired_grouped_mm=None,
+    ):
+        calls.append({"old": True})
+
+    spec = SimpleNamespace(model=object())
+    ep_mod = types.ModuleType("torchtitan.experiments.tpu.components.expert_parallel")
+    ep_mod.use_expert_parallel = new_use_ep  # type: ignore[attr-defined]
+    with mock.patch.dict(sys.modules, {"torchtitan.experiments.tpu.components.expert_parallel": ep_mod}):
+        tpu_model_kernels.configure_qwen3_5_expert_parallel(
+            spec,
+            expert_parallel_degree=8,
+            ep_overflow_mode="chunked",
+            max_inflight_chunks=2,
+            accumulate_chunk_weight_grads_fp32=False,
+            roe_3d_tokens=True,
+            roe_reduce_block_size=1792,
+        )
+    assert calls == [
+        {
+            "ep_overflow_mode": "chunked",
+            "max_inflight_chunks": 2,
+            "accumulate_chunk_weight_grads_fp32": False,
+            "roe_3d_tokens": True,
+            "roe_reduce_block_size": 1792,
+        }
+    ]
+
+    ep_mod.use_expert_parallel = old_use_ep  # type: ignore[attr-defined]
+    with mock.patch.dict(sys.modules, {"torchtitan.experiments.tpu.components.expert_parallel": ep_mod}):
+        # Unset options work on older torchtitan builds.
+        tpu_model_kernels.configure_qwen3_5_expert_parallel(spec, expert_parallel_degree=8)
+        with pytest.raises(RuntimeError, match="ep_overflow_mode"):
+            tpu_model_kernels.configure_qwen3_5_expert_parallel(
+                spec, expert_parallel_degree=8, ep_overflow_mode="chunked"
+            )

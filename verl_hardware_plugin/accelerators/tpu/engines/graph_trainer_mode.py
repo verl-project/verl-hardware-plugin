@@ -37,7 +37,7 @@ import inspect
 import logging
 import math
 import os
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 import torch
 from tensordict import TensorDict
@@ -119,7 +119,7 @@ def validate_graph_trainer_engine(
         errors.append(f"kda_document_budget={budget} must be at least 2 (one sequence plus the padding tail)")
     if options.precompile_train_step:
         # The precompiled step runs on synthetic data: nothing it pins may depend on the real first step's data.
-        if "kda" in tpu_kernels and budget is None:
+        if kda_document_budget_applies(options, tpu_kernels) and budget is None:
             errors.append("precompile_train_step with the Tokamax KDA kernels needs kda_document_budget")
         if (options.graph_trainer or {}).get("optimizer_compile") == "in_graph":
             errors.append("precompile_train_step does not support graph_trainer.optimizer_compile='in_graph'")
@@ -131,6 +131,16 @@ def validate_graph_trainer_engine(
             )
     if errors:
         raise ValueError("engine_kwargs.tpu.trainer_mode=graph_trainer: " + "; ".join(errors))
+
+
+def kda_document_budget_applies(options: TPUEngineOptions, tpu_kernels: frozenset[str]) -> bool:
+    """Whether the traced step depends on the Tokamax KDA document budget (``max_num_segments``).
+
+    Only the Mosaic KDA kernels cap the packed documents per row. TorchTitan's fused conv1d + GatedDeltaNet override
+    (``gdn_fused_chunk_size``) keeps every document apart and ignores ``max_num_segments``, so the budget needs no
+    pinning before the first step and a micro-batch with more documents than the budget is still correct.
+    """
+    return "kda" in tpu_kernels and options.gdn_fused_chunk_size is None
 
 
 def initial_kda_document_budget(options: TPUEngineOptions, num_documents: int) -> int:
@@ -585,11 +595,17 @@ class GraphPolicyLoss:
     """
 
     def __init__(
-        self, config: GraphPolicyLossConfig, tpu_kernels: frozenset[str] = frozenset(), cp_group: Any = None
+        self,
+        config: GraphPolicyLossConfig,
+        tpu_kernels: frozenset[str] = frozenset(),
+        cp_group: Any = None,
+        lce_fwd_block_sizes: Optional[tuple[int, int, int]] = None,
     ) -> None:
         self.config = config
         self.tpu_kernels = tpu_kernels
         self.cp_group = cp_group
+        # engine_kwargs.tpu.lce_fwd_block_sizes: forward tiles of the fused log-prob kernel.
+        self.lce_fwd_block_sizes = lce_fwd_block_sizes
 
     def log_probs(self, pred: Any, target_ids: torch.Tensor) -> torch.Tensor:
         if not (isinstance(pred, tuple) and len(pred) == 2):
@@ -610,6 +626,7 @@ class GraphPolicyLoss:
                 self.tpu_kernels,
                 hidden_size=int(lm_head_weight_t.shape[0]),
                 vocab_size=int(lm_head_weight_t.shape[1]),
+                fwd_block_sizes=self.lce_fwd_block_sizes,
             ),
         )
 

@@ -232,7 +232,11 @@ def _skip_reason(engine: Any, loss_function: Optional[Callable], non_tensor: dic
     if getattr(getattr(engine, "trainer", None), "_optimizer_in_graph", False):
         # TpuGraphTrainer's in-graph AdamW steps the parameters inside forward_backward_step.
         return "graph_trainer.optimizer_compile='in_graph' updates the parameters in the step"
-    if "kda" in getattr(engine, "_tpu_kernels", ()) and not getattr(options, "kda_document_budget", None):
+    if (
+        options is not None
+        and graph_trainer_mode.kda_document_budget_applies(options, frozenset(getattr(engine, "_tpu_kernels", ())))
+        and not getattr(options, "kda_document_budget", None)
+    ):
         # The first step pins max_num_segments from its document count: a synthetic count would not fit real steps.
         return "needs engine_kwargs.tpu.kda_document_budget with Tokamax KDA"
     try:
@@ -276,7 +280,7 @@ def precompile_engine_train_step(engine: Any, loss_function: Optional[Callable],
     data = build_synthetic_train_batch(
         num_seqs=num_seqs, prompt_len=prompt_len, response_len=response_len, vocab_size=_vocab_size(engine)
     )
-    from verl.utils import tensordict_utils as tu
+    from verl.utils.tensor import tensordict_utils as tu
 
     tu.assign_non_tensor(data, **non_tensor)
 

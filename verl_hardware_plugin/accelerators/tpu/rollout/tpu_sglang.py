@@ -33,10 +33,10 @@ import torch
 from omegaconf import OmegaConf
 
 from verl.plugin.platform import get_platform
-from verl.utils.net_utils import get_free_port, is_valid_ipv6_address
+from verl.utils.distributed.net_utils import get_free_port, is_valid_ipv6_address
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode
-from verl.workers.rollout.sglang_rollout.async_sglang_server import SGLangHttpServer, SGLangReplica
+from verl.workers.rollout.sglang.async_sglang_server import SGLangHttpServer, SGLangReplica
 from verl_hardware_plugin.accelerators.tpu.platform_tpu import (
     TPU_V7X_CORES_PER_CHIP,
     gke_tpu_slice_topology,

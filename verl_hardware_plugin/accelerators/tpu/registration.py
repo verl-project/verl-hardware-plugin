@@ -41,7 +41,7 @@ def register_rollout() -> None:
         wrapped_vllm = RolloutReplicaRegistry._registry["vllm"]
 
         def _load_vllm() -> type:
-            from verl.utils.device import get_resource_name
+            from verl.utils.distributed.device import get_resource_name
 
             if get_resource_name() == "TPU":
                 from verl_hardware_plugin.accelerators.tpu.rollout.tpu_vllm import TPUvLLMReplica
@@ -58,7 +58,7 @@ def register_rollout() -> None:
         wrapped_sglang = RolloutReplicaRegistry._registry["sglang"]
 
         def _load_sglang() -> type:
-            from verl.utils.device import get_resource_name
+            from verl.utils.distributed.device import get_resource_name
 
             if get_resource_name() == "TPU":
                 # Run upstream's loader first so its mock_vllm shims are installed when vLLM is absent.

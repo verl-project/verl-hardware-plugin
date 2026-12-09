@@ -5,6 +5,7 @@
 
 import asyncio
 import contextlib
+import dataclasses
 import functools
 from types import SimpleNamespace
 from unittest import mock
@@ -13,7 +14,7 @@ import pytest
 import torch
 
 from tests.accelerators.tpu import test_tpu_graph_trainer_mode as gt
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.utils.losses import ppo_loss
 from verl_hardware_plugin.accelerators.tpu.engines import graph_trainer_mode, train_step_precompile
 from verl_hardware_plugin.accelerators.tpu.engines.train_step_precompile import (
@@ -212,6 +213,14 @@ def test_precompile_skips_when_not_applicable():
     engine.trainer._optimizer_in_graph = True
     assert "in_graph" in reason()
     engine.trainer._optimizer_in_graph = False
+    # The Mosaic KDA kernels pin the first step's document count; the fused GatedDeltaNet has no such cap.
+    engine._tpu_kernels = frozenset({"kda"})
+    assert "kda_document_budget" in reason()
+    # Past the budget check, the next check (the loss) decides.
+    engine._tpu_options = dataclasses.replace(options, gdn_fused_chunk_size=128)
+    assert "entropy" in reason(loss_fn=_loss_fn(entropy_coeff=0.01))
+    engine._tpu_options = options
+    engine._tpu_kernels = frozenset()
     engine._graph_trainer_traced_len = 48
     assert reason() == "graph step already traced"
 

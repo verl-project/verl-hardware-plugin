@@ -1,9 +1,14 @@
-name: verl Release Compatibility
+name: verl Main Compatibility
 
 on:
   schedule:
     - cron: "17 2 * * *"
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Check only; do not publish a marker PR or issue"
+        type: boolean
+        default: true
 
 concurrency:
   group: verl-release-compat
@@ -29,20 +34,13 @@ jobs:
       upstream_sha: ${{ steps.release.outputs.upstream_sha }}
 
     steps:
-      - name: Require the trusted main workflow ref
-        if: github.ref != 'refs/heads/main'
-        shell: bash
-        run: |
-          echo "Run this workflow from the main branch." >&2
-          exit 1
-
-      - name: Check out trusted main
+      - name: Check out plugin revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Detect a new stable verl tag
+      - name: Resolve upstream main to an immutable commit
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -50,68 +48,20 @@ jobs:
         run: |
           set -euo pipefail
           base_sha="$(git rev-parse HEAD)"
-          current_tag="$(python3 -c 'import json; print(json.load(open("compat/verl-release.json", encoding="utf-8"))["tag"])')"
-          current_sha="$(python3 -c 'import json; print(json.load(open("compat/verl-release.json", encoding="utf-8"))["commit"])')"
-          tag="$(
-            gh api --paginate 'repos/verl-project/verl/tags?per_page=100' --jq '.[].name' |
-              python3 -c '
-          import re
-          import sys
-
-          pattern = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:\.post(\d+))?$")
-          releases = []
-          for raw_tag in sys.stdin:
-              value = raw_tag.strip()
-              match = pattern.fullmatch(value)
-              if match is None:
-                  continue
-              major, minor, patch = (int(match.group(index)) for index in range(1, 4))
-              post = -1 if match.group(4) is None else int(match.group(4))
-              releases.append(((major, minor, patch, post), value.startswith("v"), value))
-          if not releases:
-              raise SystemExit("No stable semantic-version tag found")
-          print(max(releases)[2])
-          '
-          )"
-          upstream_sha="$(gh api "repos/verl-project/verl/commits/$tag" --jq .sha)"
-          if [[ ! "$upstream_sha" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "Unexpected release commit: $upstream_sha" >&2
-            exit 1
-          fi
-          CURRENT_TAG="$current_tag" RELEASE_TAG="$tag" python3 - <<'PY'
-          import os
-          import re
-
-          pattern = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:\.post(\d+))?$")
-
-          def version(value: str) -> tuple[int, int, int, int]:
-              match = pattern.fullmatch(value)
-              if match is None:
-                  raise SystemExit(f"Invalid tracked release tag: {value}")
-              major, minor, patch = (int(match.group(index)) for index in range(1, 4))
-              post = -1 if match.group(4) is None else int(match.group(4))
-              return major, minor, patch, post
-
-          if version(os.environ["RELEASE_TAG"]) < version(os.environ["CURRENT_TAG"]):
-              raise SystemExit(
-                  f"Refusing release downgrade from {os.environ['CURRENT_TAG']} "
-                  f"to {os.environ['RELEASE_TAG']}"
-              )
-          PY
-          branch="automation/verl-${tag}-${upstream_sha:0:12}"
+          upstream_sha="$(gh api repos/verl-project/verl/commits/main --jq .sha)"
+          [[ "$upstream_sha" =~ ^[0-9a-f]{40}$ ]]
+          current_sha="$(python3 -c 'import json; print(json.load(open("compat/verl-release.json"))["commit"])')"
           changed=true
-          if [[ "$tag" == "$current_tag" && "$upstream_sha" == "$current_sha" ]]; then
+          if [[ "$current_sha" == "$upstream_sha" ]]; then
             changed=false
-            echo "Already tracking $tag at $upstream_sha"
           fi
           echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
-          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "branch=automation/verl-main-${upstream_sha:0:12}" >> "$GITHUB_OUTPUT"
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "tag=main" >> "$GITHUB_OUTPUT"
           echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
 
       - name: Record release metadata
-        if: steps.release.outputs.changed == 'true'
         env:
           TAG: ${{ steps.release.outputs.tag }}
           UPSTREAM_SHA: ${{ steps.release.outputs.upstream_sha }}
@@ -120,8 +70,7 @@ jobs:
           mkdir -p .compat-work
           printf 'tag=%s\ncommit=%s\n' "$TAG" "$UPSTREAM_SHA" > .compat-work/release.txt
 
-      - name: Check out the exact verl release commit
-        if: steps.release.outputs.changed == 'true'
+      - name: Check out the exact upstream verl commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: verl-project/verl
@@ -130,14 +79,12 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python 3.10
-        if: steps.release.outputs.changed == 'true'
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.10"
           cache: pip
 
       - name: Install the release test environment
-        if: steps.release.outputs.changed == 'true'
         id: install
         continue-on-error: true
         env:
@@ -150,8 +97,24 @@ jobs:
             python -m pip install --upgrade pip
             python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
             python -m pip install -e .upstream/verl
-            python -m pip install pytest orjson
-            python -m pip install --no-deps -e .
+            python -m pip install --no-deps -e '.[dev]'
+            python - <<'PY'
+          import subprocess
+          import sys
+          from importlib.metadata import metadata
+
+          from packaging.requirements import Requirement
+
+          extras = []
+          for raw in metadata("verl-hardware-plugin").get_all("Requires-Dist", []):
+              requirement = Requirement(raw)
+              if requirement.marker is not None and requirement.marker.evaluate({"extra": "dev"}):
+                  requirement.marker = None
+                  extras.append(str(requirement))
+          # einops is imported by verl.utils.tensor.padding but not declared by verl; tests.yml installs it too.
+          subprocess.check_call([sys.executable, "-m", "pip", "install", *extras, "einops"])
+          PY
+            python -c 'import pathlib, verl; assert pathlib.Path(verl.__file__).resolve().is_relative_to(pathlib.Path(".upstream/verl").resolve())'
           } 2>&1 | tee .compat-work/install.log
 
       - name: Run compatibility checks
@@ -176,7 +139,7 @@ jobs:
           fi
 
       - name: Record compatibility result
-        if: always() && steps.release.outputs.changed == 'true'
+        if: always() && steps.release.outputs.upstream_sha != ''
         id: result
         env:
           CHECK_OUTCOME: ${{ steps.checks.outcome }}
@@ -197,7 +160,7 @@ jobs:
           echo "test_outcome=${CHECK_OUTCOME:-skipped}" >> "$GITHUB_OUTPUT"
 
       - name: Upload compatibility diagnostics
-        if: always() && steps.release.outputs.changed == 'true'
+        if: always() && steps.release.outputs.upstream_sha != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: verl-compat-diagnostics
@@ -208,11 +171,11 @@ jobs:
 
       - name: Fail an unsuccessful compatibility run
         if: >-
-          always() && steps.release.outputs.changed == 'true' &&
+          always() && steps.release.outputs.upstream_sha != '' &&
           steps.result.outputs.status != 'compatible'
         shell: bash
         run: |
-          echo "The exact verl release did not pass the compatibility gate." >&2
+          echo "The exact upstream verl commit did not pass the compatibility gate." >&2
           exit 1
 
   publish:
@@ -221,7 +184,8 @@ jobs:
       needs.check_release.result == 'success' &&
       needs.check_release.outputs.changed == 'true' &&
       needs.check_release.outputs.status == 'compatible' &&
-      github.ref == 'refs/heads/main'
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_dispatch' || !inputs.dry_run)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -266,15 +230,15 @@ jobs:
           tag = os.environ["TAG"]
           commit = os.environ["UPSTREAM_SHA"]
           branch = os.environ["BRANCH"]
-          if re.fullmatch(r"v?\d+\.\d+\.\d+(?:\.post\d+)?", tag) is None:
+          if tag != "main":
               raise SystemExit(f"Unsafe release tag: {tag}")
           if re.fullmatch(r"[0-9a-f]{40}", commit) is None:
               raise SystemExit(f"Unsafe release commit: {commit}")
-          expected_branch = f"automation/verl-{tag}-{commit[:12]}"
+          expected_branch = f"automation/verl-main-{commit[:12]}"
           if branch != expected_branch:
               raise SystemExit(f"Unexpected publication branch: {branch}")
           Path("compat/verl-release.json").write_text(
-              json.dumps({"tag": tag, "commit": commit}, indent=2) + "\n",
+              json.dumps({"ref": "main", "commit": commit}, indent=2) + "\n",
               encoding="utf-8",
           )
           PY
@@ -329,14 +293,14 @@ jobs:
             fi
             REMOTE_MARKER="$remote_marker" \
               python3 -c \
-              'import json, os; value = json.loads(os.environ["REMOTE_MARKER"]); assert value == {"tag": os.environ["TAG"], "commit": os.environ["UPSTREAM_SHA"]}'
+              'import json, os; value = json.loads(os.environ["REMOTE_MARKER"]); assert value == {"ref": "main", "commit": os.environ["UPSTREAM_SHA"]}'
           fi
           current_main="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
           if [[ "$current_main" != "$BASE_SHA" ]]; then
             echo "main advanced before publication; refusing to push a stale marker." >&2
             exit 1
           fi
-          git commit -m "chore(compat): validate verl $TAG"
+          git commit -m "chore(compat): validate verl main ${UPSTREAM_SHA:0:12}"
           if [[ -n "$remote_sha" ]]; then
             git push --force-with-lease="refs/heads/$BRANCH:$remote_sha" origin "HEAD:refs/heads/$BRANCH"
           else
@@ -363,10 +327,10 @@ jobs:
           {
             echo "## Summary"
             echo
-            echo "Records compatibility with the stable verl tag \`$TAG\` (\`$UPSTREAM_SHA\`)."
+            echo "Records compatibility with the upstream verl ref \`$TAG\` (\`$UPSTREAM_SHA\`)."
             echo
             echo "- Static imported-API check: passed"
-            echo "- CPU unit tests against the exact release commit: passed"
+            echo "- CPU unit tests against the exact upstream commit: passed"
             echo "- Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo
             echo "This PR is intentionally draft. Hardware validation and maintainer review still apply."
@@ -387,7 +351,7 @@ jobs:
             pr_url="$(gh pr create \
               --base main \
               --head "$BRANCH" \
-              --title "chore(compat): validate verl $TAG" \
+              --title "chore(compat): validate verl main ${UPSTREAM_SHA:0:12}" \
               --body-file "$body" \
               --draft)"
           elif [[ -n "$merged_at" ]]; then
@@ -396,14 +360,14 @@ jobs:
                 -f ref=main --jq .content | tr -d '\n' | base64 --decode
             )"
             MAIN_MARKER="$main_marker" python3 -c \
-              'import json, os; value = json.loads(os.environ["MAIN_MARKER"]); assert value == {"tag": os.environ["TAG"], "commit": os.environ["UPSTREAM_SHA"]}'
+              'import json, os; value = json.loads(os.environ["MAIN_MARKER"]); assert value == {"ref": "main", "commit": os.environ["UPSTREAM_SHA"]}'
           else
             if [[ "$state" == "closed" ]]; then
               echo "Compatibility PR #$number was closed; refusing to reopen it automatically." >&2
               exit 1
             fi
             gh pr edit "$number" \
-              --title "chore(compat): validate verl $TAG" \
+              --title "chore(compat): validate verl main ${UPSTREAM_SHA:0:12}" \
               --body-file "$body"
           fi
           echo "pr_url=$pr_url" >> "$GITHUB_OUTPUT"
@@ -452,14 +416,14 @@ jobs:
             echo "main advanced; leaving compatibility issues unchanged."
             exit 0
           fi
-          for title in "[compat] verl $TAG requires review" "[compat] verl release monitor failed"; do
+          for title in "[compat] verl main requires review" "[compat] verl main monitor failed"; do
             number="$(
-              gh issue list --state open --search "$title in:title" --limit 100 --json number,title |
+              gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$title in:title" --limit 100 --json number,title |
                 jq -r --arg title "$title" '.[] | select(.title == $title) | .number' |
                 head -n 1
             )"
             if [[ -n "$number" ]]; then
-              gh issue close "$number" \
+              gh issue close --repo "$GITHUB_REPOSITORY" "$number" \
                 --reason completed \
                 --comment "Resolved by the validated compatibility PR: $PR_URL"
             fi
@@ -469,6 +433,7 @@ jobs:
     needs: [check_release, publish]
     if: >-
       always() && github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_dispatch' || !inputs.dry_run) &&
       (needs.check_release.result != 'success' ||
        (needs.check_release.outputs.changed == 'true' && needs.publish.result != 'success'))
     runs-on: ubuntu-latest
@@ -492,16 +457,16 @@ jobs:
         run: |
           set -euo pipefail
           if [[ ("$STATUS" == "incompatible" || "$STATUS" == "install_failed") && -n "$TAG" ]]; then
-            title="[compat] verl $TAG requires review"
+            title="[compat] verl main requires review"
           else
-            title="[compat] verl release monitor failed"
+            title="[compat] verl main monitor failed"
           fi
           body="$RUNNER_TEMP/issue-body.md"
           {
             echo "The GitHub-hosted verl compatibility monitor could not publish a validated PR."
             echo
             if [[ -n "$TAG" ]]; then
-              echo "- Upstream release: \`$TAG\`"
+              echo "- Upstream ref: \`$TAG\`"
               echo "- Upstream commit: \`$UPSTREAM_SHA\`"
             fi
             echo "- Monitor job: \`${CHECK_RESULT:-unknown}\`"
@@ -512,19 +477,19 @@ jobs:
             echo "- Diagnostics: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo
             echo "Please inspect the diagnostics, adapt the plugin if necessary, and update"
-            echo "\`compat/verl-release.json\` only after the exact release passes validation."
+            echo "\`compat/verl-release.json\` only after the exact commit passes validation."
           } > "$body"
           issue_json="$(
-            gh issue list --state all --search "$title in:title" --limit 100 --json number,state,title |
+            gh issue list --repo "$GITHUB_REPOSITORY" --state all --search "$title in:title" --limit 100 --json number,state,title |
               jq -c --arg title "$title" '[.[] | select(.title == $title)][0] // {}'
           )"
           number="$(jq -r '.number // empty' <<< "$issue_json")"
           state="$(jq -r '.state // empty' <<< "$issue_json")"
           if [[ -z "$number" ]]; then
-            gh issue create --title "$title" --body-file "$body"
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$body"
           else
             if [[ "$state" == "CLOSED" || "$state" == "closed" ]]; then
-              gh issue reopen "$number"
+              gh issue reopen --repo "$GITHUB_REPOSITORY" "$number"
             fi
-            gh issue edit "$number" --title "$title" --body-file "$body"
+            gh issue edit --repo "$GITHUB_REPOSITORY" "$number" --title "$title" --body-file "$body"
           fi

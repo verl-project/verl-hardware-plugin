@@ -65,6 +65,23 @@ def test_contract_checks_attributes_used_through_module_aliases(tmp_path):
     ]
 
 
+def test_contract_ignores_attribute_writes_but_checks_reads(tmp_path):
+    plugin_root = tmp_path / "plugin"
+    verl_root = tmp_path / "upstream" / "verl"
+    _write(
+        plugin_root / "adapter.py",
+        "import verl.api as api\n"
+        "api.injected = True\n"
+        "api.Config: object = object()\n"
+        "del api.old_marker\n"
+        "api.counter += 1\n"
+        "value = api.missing_read\n",
+    )
+    _write(verl_root / "api.py", "counter = 0\n")
+    _requirements, missing = check_contract(plugin_root, verl_root)
+    assert [item.requirement.qualified_name for item in missing] == ["verl.api.missing_read"]
+
+
 def test_contract_accepts_imported_submodules(tmp_path):
     plugin_root = tmp_path / "plugin"
     verl_root = tmp_path / "upstream" / "verl"
@@ -107,3 +124,17 @@ def test_contract_honors_all_when_following_star_reexports(tmp_path):
     assert [(item.requirement.qualified_name, item.reason) for item in missing] == [
         ("verl.config.InternalConfig", "symbol not found")
     ]
+
+
+def test_contract_accepts_lazy_getattr_exports_declared_in_all(tmp_path):
+    plugin_root = tmp_path / "plugin"
+    verl_root = tmp_path / "upstream" / "verl"
+    _write(plugin_root / "adapter.py", "from verl.engine import LazyEngine\n")
+    _write(
+        verl_root / "engine" / "__init__.py",
+        '__all__ = ["LazyEngine"]\n\ndef __getattr__(name: str):\n    raise AttributeError(name)\n',
+    )
+
+    _requirements, missing = check_contract(plugin_root, verl_root)
+
+    assert missing == []

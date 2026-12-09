@@ -19,14 +19,14 @@ def test_native_forward_backward_and_checkpoint(tmp_path, monkeypatch, request):
     from tensordict import TensorDict
 
     from verl.trainer.config import CheckpointConfig
-    from verl.utils.distributed import initialize_global_process_group
-    from verl.utils.metric import Metric
-    from verl.utils.tensordict_utils import assign_non_tensor
+    from verl.utils.distributed.distributed import initialize_global_process_group
+    from verl.utils.logger.metric import Metric
+    from verl.utils.tensor.padding import no_padding_2_padding
+    from verl.utils.tensor.tensordict_utils import assign_non_tensor
     from verl.workers.config import HFModelConfig, TorchtitanOptimizerConfig
     from verl.workers.config.actor import ActorConfig
     from verl.workers.engine_workers import TrainingWorker
     from verl.workers.utils.losses import ppo_loss
-    from verl.workers.utils.padding import no_padding_2_padding
     from verl_hardware_plugin.accelerators.neuron.engines.config import NeuronTorchtitanEngineConfig
     from verl_hardware_plugin.accelerators.neuron.engines.torchtitan_neuron import TorchTitanNeuronEngineWithLMHead
 

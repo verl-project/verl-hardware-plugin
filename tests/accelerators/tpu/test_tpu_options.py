@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 from omegaconf import OmegaConf
 
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import TorchtitanEngineConfig
 from verl_hardware_plugin.accelerators.tpu import options as tpu_options
 from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (
@@ -138,6 +138,88 @@ def test_loss_row_bucketing_and_static_micro_batch_num_seqs_options():
     for bad_direct in (0, -1, True, False):
         with pytest.raises(ValueError, match="static_micro_batch_num_seqs"):
             TPUEngineOptions(static_micro_batch_num_seqs=bad_direct)  # type: ignore[arg-type]
+
+
+def test_gdn_fused_chunk_size_option():
+    assert get_tpu_engine_options(_cfg()).gdn_fused_chunk_size is None
+    assert get_tpu_engine_options(_cfg({"gdn_fused_chunk_size": 64})).gdn_fused_chunk_size == 64
+    assert get_tpu_engine_options(_cfg({"gdn_fused_chunk_size": "128"})).gdn_fused_chunk_size == 128
+    assert TPUEngineOptions(gdn_fused_chunk_size=128).gdn_fused_chunk_size == 128
+
+    for bad in (32, 256, 0, -64, "abc", "64.0", True, False):
+        with pytest.raises(ValueError, match="gdn_fused_chunk_size"):
+            get_tpu_engine_options(_cfg({"gdn_fused_chunk_size": bad}))
+
+    for bad_direct in (32, 100, True):
+        with pytest.raises(ValueError, match=r"engine_kwargs\.tpu\.gdn_fused_chunk_size must be one of \(64, 128\)"):
+            TPUEngineOptions(gdn_fused_chunk_size=bad_direct)  # type: ignore[arg-type]
+
+
+def test_splash_attention_option():
+    assert get_tpu_engine_options(_cfg()).splash_attention is None
+    splash = {"sa_use_tokamax": True, "sa_max_block": 2048, "sa_max_doc_len": 4096}
+    assert get_tpu_engine_options(_cfg({"splash_attention": splash})).splash_attention == splash
+    assert get_tpu_engine_options(_cfg({"splash_attention": OmegaConf.create(splash)})).splash_attention == splash
+
+    for bad in ("sa_use_tokamax=True", 1, ["sa_use_tokamax"]):
+        with pytest.raises(ValueError, match="splash_attention"):
+            get_tpu_engine_options(_cfg({"splash_attention": bad}))
+    with pytest.raises(ValueError, match=r"engine_kwargs\.tpu\.splash_attention must map"):
+        TPUEngineOptions(splash_attention={1: True})  # type: ignore[dict-item]
+
+
+def test_moe_override_options():
+    options = get_tpu_engine_options(_cfg())
+    assert (
+        options.moe_reuse_inverse_perm,
+        options.moe_bf16_combine,
+        options.moe_router_vpu_gather_bwd,
+        options.moe_paired_fused_dinput,
+    ) == (None, None, None, None)
+    options = get_tpu_engine_options(
+        _cfg(
+            {
+                "moe_reuse_inverse_perm": True,
+                "moe_bf16_combine": "true",
+                "moe_router_vpu_gather_bwd": "1",
+                "moe_paired_fused_dinput": False,
+            }
+        )
+    )
+    assert (
+        options.moe_reuse_inverse_perm,
+        options.moe_bf16_combine,
+        options.moe_router_vpu_gather_bwd,
+        options.moe_paired_fused_dinput,
+    ) == (True, True, True, False)
+    for name in ("moe_reuse_inverse_perm", "moe_bf16_combine", "moe_router_vpu_gather_bwd", "moe_paired_fused_dinput"):
+        with pytest.raises(ValueError, match=name):
+            get_tpu_engine_options(_cfg({name: "maybe"}))
+
+
+def test_lce_fwd_block_sizes_option():
+    assert get_tpu_engine_options(_cfg()).lce_fwd_block_sizes is None
+    for value in ([1024, 2048, 2560], (1024, 2048, 2560), "1024,2048,2560", " 1024, 2048 ,2560 "):
+        assert get_tpu_engine_options(_cfg({"lce_fwd_block_sizes": value})).lce_fwd_block_sizes == (1024, 2048, 2560)
+    listconfig = OmegaConf.create({"v": [1024, 2048, 2560]}).v
+    assert get_tpu_engine_options(_cfg({"lce_fwd_block_sizes": listconfig})).lce_fwd_block_sizes == (1024, 2048, 2560)
+    assert TPUEngineOptions(lce_fwd_block_sizes=(8, 16, 32)).lce_fwd_block_sizes == (8, 16, 32)
+
+    for bad in (
+        [1024, 2048],
+        [1024, 2048, 2560, 1],
+        [1024, 0, 2560],
+        [1024, -1, 2560],
+        [True, 2, 3],
+        "a,b,c",
+        1024,
+        {1: "a", 2: "b", 3: "c"},
+    ):
+        with pytest.raises(ValueError, match="lce_fwd_block_sizes"):
+            get_tpu_engine_options(_cfg({"lce_fwd_block_sizes": bad}))
+    for bad_direct in ((1024, 2048), (1024, 2048, 0), (1024.0, 2048, 2560)):
+        with pytest.raises(ValueError, match=r"engine_kwargs\.tpu\.lce_fwd_block_sizes must be three positive ints"):
+            TPUEngineOptions(lce_fwd_block_sizes=bad_direct)  # type: ignore[arg-type]
 
 
 def test_legacy_field_and_env_still_work_with_a_warning(monkeypatch, caplog):
@@ -424,3 +506,41 @@ def test_cp_gdn_slot_and_static_logprob_options():
     )
     assert valid_static.static_micro_batch_len == 32768
     assert valid_static.static_log_prob_micro_batch_len == 98304
+
+
+def test_ep_overflow_and_roe_options_and_legacy_env(monkeypatch, caplog):
+    opts = get_tpu_engine_options(
+        _cfg(
+            {
+                "ep_overflow_mode": "CHUNKED",
+                "ep_chunk_dw_fp32": False,
+                "ep_max_inflight_chunks": 2,
+                "ep_roe_reduce_block_size": 1792,
+                "ep_roe_3d_tokens": True,
+            }
+        )
+    )
+    assert opts.ep_overflow_mode == "chunked"
+    assert opts.ep_chunk_dw_fp32 is False
+    assert opts.ep_max_inflight_chunks == 2
+    assert opts.ep_roe_reduce_block_size == 1792
+    assert opts.ep_roe_3d_tokens is True
+
+    with pytest.raises(ValueError, match="ep_overflow_mode"):
+        get_tpu_engine_options(_cfg({"ep_overflow_mode": "invalid"}))
+    for k in ("ep_max_inflight_chunks", "ep_roe_reduce_block_size"):
+        with pytest.raises(ValueError, match=k):
+            get_tpu_engine_options(_cfg({k: 0}))
+
+    monkeypatch.setenv("VERL_TPU_EP_OVERFLOW_MODE", "chunked")
+    monkeypatch.setenv("VERL_TPU_EP_CHUNK_DW_FP32", "0")
+    monkeypatch.setenv("VERL_TPU_EP_MAX_INFLIGHT_CHUNKS", "3")
+    monkeypatch.setenv("VERL_TPU_EP_ROE_REDUCE_BLOCK_SIZE", "896")
+    with caplog.at_level(logging.WARNING, logger=tpu_options.__name__):
+        legacy = get_tpu_engine_options(_cfg())
+    assert legacy.ep_overflow_mode == "chunked"
+    assert legacy.ep_chunk_dw_fp32 is False
+    assert legacy.ep_max_inflight_chunks == 3
+    assert legacy.ep_roe_reduce_block_size == 896
+    assert "VERL_TPU_EP_OVERFLOW_MODE='chunked'" in caplog.text
+    assert "is deprecated" in caplog.text

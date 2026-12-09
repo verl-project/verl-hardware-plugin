@@ -12,6 +12,7 @@ eager-mode contexts for ``torch_tpu`` training.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import importlib
 import inspect
@@ -19,7 +20,7 @@ import logging
 import math
 import os
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import cache
@@ -37,7 +38,7 @@ from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config import TorchtitanEngineConfig
 from verl_hardware_plugin.accelerators.tpu.device_api import tpu_synchronize
 from verl_hardware_plugin.accelerators.tpu.engines.tpu_model_kernels import bucket_num_sequences, has_64mib_scoped_vmem
@@ -708,7 +709,7 @@ def _tpu_logprobs_chunk_step(
     temperature: float,
 ) -> torch.Tensor:
     """All-gather one static sequence chunk of ``logits_chunk`` (if ``DTensor``) and compute log-probs."""
-    from verl.utils.torch_functional import logprobs_from_logits_naive
+    from verl.utils.tensor.torch_functional import logprobs_from_logits_naive
 
     if isinstance(logits_chunk, DTensor):
         logits_chunk = logits_chunk.full_tensor()
@@ -1459,6 +1460,84 @@ def _splash_accepts_block_kwargs(splash_cls: type) -> bool:
     return "block_q" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+def _splash_accepts_knobs(splash_cls: type) -> bool:
+    """Whether ``splash_cls`` takes ``knobs`` (a ``SplashKnobs``, ``google-pytorch/torchtitan#281``).
+
+    Checked by name: ``SplashAttention`` also takes ``**sa_kwargs``, which an older version would accept ``knobs``
+    into without using it.
+    """
+    try:
+        return "knobs" in inspect.signature(splash_cls).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+# The SplashAttentionKernelConfig fields torchtitan's ``workarounds.splash_knobs_from_config`` turns into
+# ``SplashKnobs`` (google-pytorch/torchtitan#281): what engine_kwargs.tpu.splash_attention accepts. The engine installs
+# ``SplashAttention`` itself, so the other fields (e.g. ``use_splash_attention_kernel``, ``sa_block_q``) would be
+# ignored.
+SPLASH_KNOB_FIELDS = frozenset(
+    {
+        "sa_use_tokamax",
+        "sa_max_block",
+        "sa_max_compute_block",
+        "sa_block_q_override",
+        "sa_block_kv_override",
+        "sa_block_q_dkv_override",
+        "sa_block_kv_dkv_override",
+        "sa_block_kv_dkv_compute_override",
+        "sa_max_doc_len",
+        "sa_tokamax_num_stacked_q_heads",
+        "use_batch_loop_fwd",
+        "use_transposed_bwd",
+        "sa_tokamax_dq_reduction_steps",
+        "sa_tokamax_use_experimental_scheduler",
+        "sa_tokamax_fwd_use_experimental_scheduler",
+        "sa_tokamax_dkv_reuse_scaled_q",
+    }
+)
+
+
+def build_splash_knobs(splash_attention: Optional[Mapping[str, Any]]) -> Any:
+    """torchtitan ``SplashKnobs`` from ``engine_kwargs.tpu.splash_attention`` (``None`` when unset or empty).
+
+    Builds torchtitan's ``SplashAttentionKernelConfig(**splash_attention)`` and converts it with
+    ``workarounds.splash_knobs_from_config``, the same path torchtitan's own splash patch takes.
+
+    Raises:
+        ValueError: if a key is not a ``SplashAttentionKernelConfig`` field, is one the engine's ``SplashAttention``
+            would ignore (not in ``SPLASH_KNOB_FIELDS``), or the installed torchtitan has no ``SplashKnobs``.
+    """
+    if not splash_attention:
+        return None
+    key = "engine_kwargs.tpu.splash_attention"
+    try:
+        from torchtitan.experiments.tpu.tpu_job_config import SplashAttentionKernelConfig
+        from torchtitan.experiments.tpu.workarounds import splash_knobs_from_config
+    except ImportError as e:
+        raise ValueError(
+            f"{key} needs a torchtitan with SplashAttention knobs (google-pytorch/torchtitan#281): {e!r}"
+        ) from e
+    if not _splash_accepts_knobs(_splash_attention_cls()):
+        raise ValueError(f"{key} needs a torchtitan whose SplashAttention takes knobs= (google-pytorch/torchtitan#281)")
+    fields = {f.name for f in dataclasses.fields(SplashAttentionKernelConfig)}
+    unknown = sorted(set(splash_attention) - fields)
+    if unknown:
+        raise ValueError(
+            f"Unknown {key} field(s) {unknown}: not fields of torchtitan's SplashAttentionKernelConfig; "
+            f"supported: {sorted(SPLASH_KNOB_FIELDS & fields)}"
+        )
+    ignored = sorted(set(splash_attention) - SPLASH_KNOB_FIELDS)
+    if ignored:
+        raise ValueError(
+            f"{key} field(s) {ignored} do not tune the engine's SplashAttention (only torchtitan's own splash "
+            f"patch reads them); supported: {sorted(SPLASH_KNOB_FIELDS & fields)}"
+        )
+    knobs = splash_knobs_from_config(SplashAttentionKernelConfig(**splash_attention))
+    logger.info("Splash attention knobs: %s", knobs)
+    return knobs
+
+
 def _get_splash_1024_auto_cls(splash_cls: type) -> type:
     cached = _SPLASH_1024_SUBCLASSES.get(splash_cls)
     if cached is not None:
@@ -1473,12 +1552,14 @@ def _get_splash_1024_auto_cls(splash_cls: type) -> type:
             is_causal: bool = True,
             local_window_size: Optional[int] = None,
             original_module: Optional[nn.Module] = None,
+            **knob_kwargs: Any,
         ) -> None:
             super().__init__(
                 is_causal=is_causal,
                 local_window_size=local_window_size,
                 original_module=original_module,
                 auto_block_size=True,
+                **knob_kwargs,
             )
             self._splash_1024 = splash_cls(
                 is_causal=is_causal,
@@ -1486,6 +1567,7 @@ def _get_splash_1024_auto_cls(splash_cls: type) -> type:
                 original_module=original_module,
                 auto_block_size=False,
                 **_SPLASH_64M_VMEM_BLOCK_KWARGS,
+                **knob_kwargs,
             )
 
         def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
@@ -1498,7 +1580,9 @@ def _get_splash_1024_auto_cls(splash_cls: type) -> type:
     return _Splash1024AutoAttention
 
 
-def _tpu_attention(inner: torch.nn.Module, use_splash: bool, local_window_size: Optional[int]) -> Any:
+def _tpu_attention(
+    inner: torch.nn.Module, use_splash: bool, local_window_size: Optional[int], splash_knobs: Any = None
+) -> Any:
     """The TPU attention to run in place of ``inner`` (or as its CP local attention).
 
     The reference attention is torchtitan's ``local_forward`` for KV all-gather CP (Q shorter than K/V) and
@@ -1507,25 +1591,39 @@ def _tpu_attention(inner: torch.nn.Module, use_splash: bool, local_window_size: 
     ``SplashAttention`` (CPU, or lengths no splash block divides); ``auto_block_size`` picks block sizes per
     call because verl's bucketed lengths (e.g. 768) do not always divide the default 512. When >=60 MiB scoped
     VMEM is configured, 1024-divisible TPU rows dispatch to TorchTitan's 1024 Splash tiles (``block_kv_compute=512``,
-    ``block_kv_dkv_compute=512``).
+    ``block_kv_dkv_compute=512``) unless ``splash_knobs`` selects the Tokamax path or a block cap other than 1024.
+
+    ``splash_knobs`` (torchtitan ``SplashKnobs``, see ``build_splash_knobs``) goes to ``SplashAttention(knobs=...)``.
     """
     reference = inner.local_forward if _is_kv_all_gather_cp(inner) else TPUVarlenAttention(local_window_size)
     if not use_splash:
         return reference
     splash_cls = precision_splash_attention_cls(_splash_attention_cls())
-    max_blk_env = int(os.environ.get("TT_SPLASH_MAX_BLOCK", "0") or 0)
-    use_tk_env = os.environ.get("TT_SPLASH_USE_TOKAMAX", "0") == "1"
-    if has_64mib_scoped_vmem() and _splash_accepts_block_kwargs(splash_cls) and max_blk_env <= 1024 and not use_tk_env:
+    knob_kwargs: dict[str, Any] = {}
+    if splash_knobs is not None:
+        if not _splash_accepts_knobs(splash_cls):
+            raise ValueError("splash attention knobs need a torchtitan whose SplashAttention takes knobs=")
+        knob_kwargs["knobs"] = splash_knobs
+    max_block = int(getattr(splash_knobs, "max_block", None) or 0)
+    use_tokamax = bool(getattr(splash_knobs, "use_tokamax", False))
+    if (
+        has_64mib_scoped_vmem()
+        and _splash_accepts_block_kwargs(splash_cls)
+        and max_block in (0, 1024)
+        and not use_tokamax
+    ):
         return _get_splash_1024_auto_cls(splash_cls)(
             is_causal=True,
             local_window_size=local_window_size,
             original_module=reference,
+            **knob_kwargs,
         )
     return splash_cls(
         is_causal=True,
         local_window_size=local_window_size,
         original_module=reference,
         auto_block_size=True,
+        **knob_kwargs,
     )
 
 
@@ -1686,14 +1784,50 @@ def pack_micro_batches_into_bins(
     return mbs, mb_indices
 
 
-def install_tpu_attention(modules: Any, use_splash: bool) -> int:
+def log_micro_batch_fill(
+    data: TensorDict, num_micro_batches: int, static_len: int, dp_group: Any, tag: str = ""
+) -> Optional[float]:
+    """Logs one line on global rank 0: micro-batches per rank and the real-token fill of the static rows.
+
+    ``fill = real tokens of the whole DP mini-batch / (dp * micro-batches * static_len)``. The global token count comes
+    from the ``global_token_num`` the actor worker all-gathers for every mini-batch; without it (forward-only passes)
+    one CPU all-reduce over ``dp_group`` sums the ranks' tokens. Returns the fill ratio (``None`` without a row length).
+    """
+    if static_len <= 0 or not getattr(data["input_ids"], "is_nested", False):
+        return None
+    dist_on = dp_group is not None and torch.distributed.is_initialized()
+    dp_size = torch.distributed.get_world_size(dp_group) if dist_on else 1
+    local_tokens = int(data["input_ids"].offsets()[-1])
+    global_lengths = tu.get_non_tensor_data(data=data, key="global_token_num", default=None)
+    global_lengths = getattr(global_lengths, "data", global_lengths)
+    if isinstance(global_lengths, list | tuple) and global_lengths:
+        global_tokens = int(sum(int(x) for x in global_lengths))
+    elif dist_on and dp_size > 1:
+        t_tok = torch.tensor([local_tokens], dtype=torch.int64)
+        torch.distributed.all_reduce(t_tok, op=torch.distributed.ReduceOp.SUM, group=dp_group)
+        global_tokens = int(t_tok.item())
+    else:
+        global_tokens = local_tokens
+    rows = dp_size * max(1, int(num_micro_batches))
+    fill = global_tokens / (rows * static_len)
+    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        print(
+            f"[tpu_pack] {tag} micro_batches/rank={num_micro_batches} "
+            f"dp={dp_size} seqs/rank0={len(data)} real_tokens={global_tokens} row_len={static_len} fill={fill:.3f}",
+            flush=True,
+        )
+    return fill
+
+
+def install_tpu_attention(modules: Any, use_splash: bool, splash_knobs: Any = None) -> int:
     """Run TPU attention for every ``inner_attention``: torchtitan's ``SplashAttention`` or ``TPUVarlenAttention``.
 
     CP inner attentions (``set_local_attention``) keep their communication and take the TPU attention as their
     local attention, as in torchtitan's ``use_splash_attention_patch``; KV all-gather CP without splash keeps its
     own ``local_forward``, which torchtitan runs only on CPU or with ``allow_reference_attention`` (the engine
     requires splash for it on TPU). Must run before the first forward: per-block ``torch.compile`` traces lazily,
-    so the swapped module is what gets compiled. Returns the number of replaced modules.
+    so the swapped module is what gets compiled. ``splash_knobs`` (``build_splash_knobs``) tunes every installed
+    ``SplashAttention``. Returns the number of replaced modules.
     """
     model_list = modules if isinstance(modules, list | tuple | torch.nn.ModuleList) else [modules]
     tpu_attention_types = (TPUVarlenAttention, _splash_attention_cls())
@@ -1712,7 +1846,7 @@ def install_tpu_attention(modules: Any, use_splash: bool) -> int:
                 continue
             window = getattr(inner, "window_size", None)
             left = window[0] if isinstance(window, tuple) and len(window) == 2 and window[0] >= 0 else None
-            attention = _tpu_attention(inner, use_splash, None if left is None else int(left))
+            attention = _tpu_attention(inner, use_splash, None if left is None else int(left), splash_knobs)
             if is_cp:
                 inner.set_local_attention(attention)
             else:
@@ -1763,7 +1897,7 @@ def chunked_entropy_from_hidden_tpu(
     chunk's dot product uses BF16 operands with FP32 accumulation (matching ``_TPUFp32LogitsLinear``); otherwise
     the matmul stays BF16 and entropy is computed in FP32 as on GPU.
     """
-    from verl.utils.torch_functional import entropy_from_logits
+    from verl.utils.tensor.torch_functional import entropy_from_logits
 
     hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
     num_tokens = int(hidden.shape[0])

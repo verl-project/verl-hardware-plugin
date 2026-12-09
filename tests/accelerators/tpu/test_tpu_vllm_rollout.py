@@ -26,7 +26,7 @@ import ray.util.scheduling_strategies  # noqa: F401  (tpu_vllm reaches it throug
 # Import before any test patches sys.modules, so mock.patch.dict never evicts it.
 from verl_hardware_plugin.accelerators.tpu.rollout import tpu_vllm_patches
 
-VAS = "verl.workers.rollout.vllm_rollout.vllm_async_server"
+VAS = "verl.workers.rollout.vllm.vllm_async_server"
 
 
 class _FakeHttpServer:
@@ -44,7 +44,7 @@ class _FakeHttpServer:
         return "ran"
 
     def _get_worker_extension_cls(self):
-        return "verl.workers.rollout.vllm_rollout.utils.vLLMColocateWorkerExtension"
+        return "verl.workers.rollout.vllm.utils.vllm_utils.vLLMColocateWorkerExtension"
 
 
 class _FakeReplica:
@@ -115,11 +115,11 @@ def test_vllm_loader_defers_off_tpu_and_picks_tpu_replica_on_tpu():
     with mock.patch.dict(RolloutReplicaRegistry._registry, {"vllm": lambda: sentinel_upstream}):
         register_rollout()
 
-        with mock.patch("verl.utils.device.get_resource_name", return_value="GPU"):
+        with mock.patch("verl.utils.distributed.device.get_resource_name", return_value="GPU"):
             assert RolloutReplicaRegistry.get("vllm") is sentinel_upstream
 
         with (
-            mock.patch("verl.utils.device.get_resource_name", return_value="TPU"),
+            mock.patch("verl.utils.distributed.device.get_resource_name", return_value="TPU"),
             mock.patch.dict(sys.modules, {"verl_hardware_plugin.accelerators.tpu.rollout.tpu_vllm": fake_tpu_module}),
         ):
             assert RolloutReplicaRegistry.get("vllm") is sentinel_tpu
@@ -150,7 +150,7 @@ def test_server_engine_kwargs_disable_sleep_mode_and_keep_mp_executor(tpu_vllm):
 
 
 def test_server_worker_extension_defers_to_upstream(tpu_vllm):
-    upstream_cls = "verl.workers.rollout.vllm_rollout.utils.vLLMColocateWorkerExtension"
+    upstream_cls = "verl.workers.rollout.vllm.utils.vllm_utils.vLLMColocateWorkerExtension"
     server = tpu_vllm.TPUvLLMHttpServer()
     assert server._get_worker_extension_cls() == upstream_cls  # no rollout config
     for backend in ("ray-plasma-store", "tpu"):  # "tpu": former name of ray-plasma-store
@@ -321,9 +321,9 @@ def test_replica_launch_servers_rejects_a_single_host_replica_split_across_hosts
     [
         ("v7x-8", 8, "2,2,1,2"),
         ("v6e-8", 8, "2,4,1"),
+        ("v6e-8", 1, "1,1,1"),
         ("v5p-16", 4, "2,2,1"),
-        # TP=1 / TP=2 / TP=4 on TPU 7x: the mesh of the replica's single core, one chip, or two chips.
-        ("v7x-8", 1, "1,1,1,1"),
+        # TP=2 / TP=4 on TPU 7x: the mesh of the replica's one chip or two chips.
         ("v7x-8", 2, "1,1,1,2"),
         ("v7x-8", 4, "1,2,1,2"),
         # No known mesh: the replica keeps the inherited value instead of failing.
@@ -347,8 +347,35 @@ def test_replica_single_host_topology_from_ray(tpu_vllm, monkeypatch, pod_type, 
 
 
 # ---------------------------------------------------------------------------
-# Several engines on one TPU 7x host (8 x TP=1, 4 x TP=2, 2 x TP=4 per host)
+# Several engines on one TPU 7x host (4 x TP=2, 2 x TP=4 per host)
 # ---------------------------------------------------------------------------
+
+
+def test_replica_rejects_standalone_tp1_on_tpu_v7x(tpu_vllm, monkeypatch):
+    # TPU 7x physical chips have 2 TensorCores and are the atomic ownership unit: standalone TP=1 (1,1,1,1) is
+    # rejected at topology lookup and at replica server env construction / launch.
+    assert tpu_vllm.single_host_tpu_topology(1, pod_type="v7x-8") == ""
+
+    monkeypatch.delenv("TPU_ACCELERATOR_TYPE", raising=False)
+    replica = _make_tpu_replica(tpu_vllm, nnodes=1, chips_per_host=1)
+    nodes = [
+        {"Alive": True, "Resources": {"TPU": 8.0}, "NodeID": NODE_A, "Labels": {"ray.io/tpu-pod-type": "v7x-8"}},
+    ]
+    with mock.patch("ray.is_initialized", return_value=True), mock.patch("ray.nodes", return_value=nodes):
+        with pytest.raises(ValueError, match="Standalone TP=1 .* not supported on TPU 7x"):
+            replica._get_server_env_vars([NODE_A])
+    assert tpu_vllm._HOST_SLOTS == {}
+
+    with pytest.raises(ValueError, match="Standalone TP=1 .* not supported on TPU 7x"):
+        _launch_on_v7x_hosts([_single_host_replica(tpu_vllm, 0, 1)])
+    assert tpu_vllm._HOST_SLOTS == {}
+
+    # Also rejected when TPU 7x comes from TPU_ACCELERATOR_TYPE (e.g., without Ray node labels).
+    monkeypatch.setenv("TPU_ACCELERATOR_TYPE", "tpu7x")
+    with mock.patch("ray.is_initialized", return_value=False):
+        with pytest.raises(ValueError, match="tensor_model_parallel_size>=2"):
+            replica._get_server_env_vars([NODE_A])
+    assert tpu_vllm._HOST_SLOTS == {}
 
 
 def _single_host_replica(tpu_vllm, replica_rank, chips, node=NODE_A):
@@ -382,17 +409,13 @@ def _engine_ports(env, chips):
     megascale = int(env[SUBHOST_MEGASCALE_PORT_ENV])
     ports = {int(env["MASTER_PORT"]), int(env["MEGASCALE_COORDINATOR_ADDRESS"].rsplit(":", 1)[1])}
     ports |= {int(address.rsplit(":", 1)[1]) for address in env["TORCH_TPU_SLICEBUILDER_ADDRESSES"].split(",")}
-    if "TPU_PROCESS_PORT" in env:
-        ports.add(int(env["TPU_PROCESS_PORT"]))
     for rank in range(chips):
-        worker = subhost_worker_env(rank, int(env["TPU_LOCAL_RANK_OFFSET"]) + rank, megascale, world_size=chips)
+        worker = subhost_worker_env(rank, int(env["TPU_LOCAL_RANK_OFFSET"]) + rank, megascale)
         ports |= {int(worker["MEGASCALE_PORT"]), int(worker["MEGASCALE_DEBUG_PORT"])}
-        if "TPU_PROCESS_PORT" in worker:
-            ports.add(int(worker["TPU_PROCESS_PORT"]))
     return ports
 
 
-@pytest.mark.parametrize("chips, topology", [(4, "1,2,1,2"), (2, "1,1,1,2"), (1, "1,1,1,1")])
+@pytest.mark.parametrize("chips, topology", [(4, "1,2,1,2"), (2, "1,1,1,2")])
 def test_replica_gives_engines_on_one_host_disjoint_devices_and_ports(tpu_vllm, chips, topology):
     # Replicas arrive in any order (asyncio.gather): here the highest rank first.
     per_host = 8 // chips
@@ -408,36 +431,6 @@ def test_replica_gives_engines_on_one_host_disjoint_devices_and_ports(tpu_vllm, 
         assert env["TPU_MULTIHOST_BACKEND"] == "mp"
         assert env["MASTER_ADDR"] == "127.0.0.1"
         assert len(env["TORCH_TPU_SLICEBUILDER_ADDRESSES"].split(",")) == chips
-        if chips == 1:
-            from verl_hardware_plugin.accelerators.tpu.rollout.tpu_vllm_patches import (
-                _SUBHOST_OWNER_ENV,
-                _V7X_SINGLE_CORE_BOUNDS,
-                SUBHOST_MEGASCALE_PORT_ENV,
-                subhost_worker_env,
-            )
-
-            assert _V7X_SINGLE_CORE_BOUNDS == tpu_vllm.TPU_V7X_PROCESS_BOUNDS
-            assert _SUBHOST_OWNER_ENV == tpu_vllm.SUBHOST_OWNER_ENV
-            assert env["TPU_HOST_BOUNDS"] == "1,1,1,1"
-            assert env["TPU_PROCESS_BOUNDS"] == "1,1,1,1"
-            assert env["TPU_CHIPS_PER_HOST_BOUNDS"] == "1,1,1,1"
-            assert env["TPU_CHIPS_PER_PROCESS_BOUNDS"] == "1,1,1,1"
-            assert env["TPU_VISIBLE_DEVICES"] == env["TPU_VISIBLE_CHIPS"] == env["TPU_LOCAL_RANK_OFFSET"]
-            assert env["CLOUD_TPU_TASK_ID"] == env["TPU_WORKER_ID"] == "0"
-            assert env["TPU_WORKER_HOSTNAMES"] == "localhost"
-            assert env["TPU_PROCESS_ADDRESSES"] == f"localhost:{env['TPU_PROCESS_PORT']}"
-            worker_env = subhost_worker_env(
-                0, int(env["TPU_LOCAL_RANK_OFFSET"]), int(env[SUBHOST_MEGASCALE_PORT_ENV]), world_size=1
-            )
-            assert worker_env["TPU_PROCESS_PORT"] == env["TPU_PROCESS_PORT"]
-            assert worker_env["TPU_PROCESS_ADDRESSES"] == env["TPU_PROCESS_ADDRESSES"]
-            for bound_key in (
-                "TPU_HOST_BOUNDS",
-                "TPU_PROCESS_BOUNDS",
-                "TPU_CHIPS_PER_HOST_BOUNDS",
-                "TPU_CHIPS_PER_PROCESS_BOUNDS",
-            ):
-                assert worker_env[bound_key] == env[bound_key]
         for name, prefix in (
             ("VLLM_CACHE_ROOT", "/tmp/vllm_cache"),
             ("TORCHINDUCTOR_CACHE_DIR", "/tmp/inductor_cache"),
@@ -456,16 +449,15 @@ def test_replica_gives_engines_on_one_host_disjoint_devices_and_ports(tpu_vllm, 
 
 
 def test_subhost_compile_caches_key_by_slot_not_replica_rank(tpu_vllm):
-    # At TP=1 on TPU 7x, even and odd slots bind to different local PJRT device ids (0 vs 1).
-    # Moving the same global replica_rank across even/odd slots on a warm host must not share compile caches,
-    # while a different replica_rank landing on the same physical slot reuses that slot's cache.
+    # Compile caches are keyed by TP size and local host slot (not global replica_rank) so per-slot caches stay
+    # aligned across warm restarts regardless of which global replica_rank Ray schedules onto each slot.
     cache_keys = ("VLLM_CACHE_ROOT", "TORCHINDUCTOR_CACHE_DIR", "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT")
-    even_r0 = tpu_vllm.subhost_engine_env(slot=0, devices_per_engine=1, replica_rank=0)
-    odd_r0 = tpu_vllm.subhost_engine_env(slot=1, devices_per_engine=1, replica_rank=0)
-    even_r7 = tpu_vllm.subhost_engine_env(slot=0, devices_per_engine=1, replica_rank=7)
+    slot0_r0 = tpu_vllm.subhost_engine_env(slot=0, devices_per_engine=2, replica_rank=0)
+    slot1_r0 = tpu_vllm.subhost_engine_env(slot=1, devices_per_engine=2, replica_rank=0)
+    slot0_r7 = tpu_vllm.subhost_engine_env(slot=0, devices_per_engine=2, replica_rank=7)
     for key in cache_keys:
-        assert even_r0[key] != odd_r0[key]
-        assert even_r0[key] == even_r7[key]
+        assert slot0_r0[key] != slot1_r0[key]
+        assert slot0_r0[key] == slot0_r7[key]
 
 
 def test_replica_rejects_more_engines_than_a_host_holds(tpu_vllm):
@@ -542,8 +534,8 @@ def test_default_subhost_ports_are_clear_of_ray_workers_and_ephemeral_ports(tpu_
     assert (ray_low, ray_high) == (10002, 19999)  # ray start's --min-worker-port / --max-worker-port defaults
     assert block.start > ray_high and block.stop - 1 < tpu_vllm.EPHEMERAL_PORTS[0]
     tpu_vllm.check_subhost_port_block(block)
-    # Every port of 8 x TP=1, 4 x TP=2, or 2 x TP=4 engines, and of their workers, is inside the block.
-    for chips in (1, 2, 4):
+    # Every port of 4 x TP=2 or 2 x TP=4 engines, and of their workers, is inside the block.
+    for chips in (2, 4):
         for slot in range(8 // chips):
             assert _engine_ports(tpu_vllm.subhost_engine_env(slot, chips, replica_rank=slot), chips) <= set(block)
 

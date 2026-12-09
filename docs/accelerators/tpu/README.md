@@ -172,15 +172,13 @@ part of a slice) does a pool take the fallback shape for its device count from `
 The generation comes from the `ray.io/tpu-pod-type` node label of the pool's hosts or
 from `TPU_ACCELERATOR_TYPE`; set `TORCH_TPU_TOPOLOGY='x,y,z,cores'` to override. Rollout engines on TPU 7x
 use one worker per TensorCore, e.g. a TP=8 engine per host; on every generation an engine's mesh is its
-own worker count. A TP=1, TP=2, or TP=4 rollout engine on one TPU 7x host takes `1,1,1,1` (one TensorCore, allowing up
-to eight independent TP=1 engines across both cores of every chip), `1,1,1,2` (one chip), or `1,2,1,2` (two chips) from
-`TPU_V7X_SUBHOST_TOPOLOGY_MAP`. Because a TP=1 engine holds a full copy of the model on a single `94.74 GiB` (96 GB)
-TensorCore, small models (e.g., `Qwen3.5-0.8B`) fit in BF16 including `tpu-sync` staging, whereas larger models such as
-`Qwen3.5-35B-A3B` (~64.6 GiB in BF16, leaving only ~2 GiB for KV cache at `gpu_memory_utilization=0.70`) practically
-require FP8 weights for serving (~1.65M KV tokens/core at `0.70`) and additionally require chunked staging or `EP=1`
-FP8 direct receive for full RL weight sync with `tpu-sync`. See
-[vLLM & SGLang Rollout](./rollout.md#several-engines-per-host-tpu-7x) for sub-host port, startup-ordering, and
-weight-sync considerations.
+own worker count. A TP=2 or TP=4 rollout engine on one TPU 7x host takes `1,1,1,2` (one full chip, 4 engines/host)
+or `1,2,1,2` (two full chips, 2 engines/host) from `TPU_V7X_SUBHOST_TOPOLOGY_MAP`. Standalone sub-chip TP=1
+(`1,1,1,1`) engines are unsupported on TPU 7x because each physical chip (2 TensorCores) is the atomic ownership unit
+(both TensorCores share chip-level interconnect/routing, HBM access, and failure domain, and the TPU HAL rejects 4-D
+sub-chip slices where the core axis is not 2); TP=1 remains supported on single-core-per-chip TPUs such as v6e. See
+[vLLM & SGLang Rollout](./rollout.md#several-engines-per-host-tpu-7x) for sub-host port and startup-serialization
+details.
 
 ### Device memory
 

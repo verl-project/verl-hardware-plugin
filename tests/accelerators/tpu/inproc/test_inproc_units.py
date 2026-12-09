@@ -161,7 +161,7 @@ class _Model(torch.nn.Module):
 
 def _worker_cls(device="cpu"):
     """vllm-torchtpu's TPUWorker shape: load_model builds the model; verl's extension method sets the mask."""
-    from verl.workers.rollout.vllm_rollout.utils import monkey_patch_compute_logits
+    from verl.workers.rollout.vllm.utils.vllm_utils import monkey_patch_compute_logits
 
     class Worker:
         def __init__(self):
@@ -242,7 +242,7 @@ def test_logits_verify_refuses_another_model_object(logits):
 
 @needs_vllm
 def test_logits_banned_ids_move_to_the_model_device_before_anything_compiles(logits):
-    from verl.workers.rollout.vllm_rollout.utils import monkey_patch_compute_logits
+    from verl.workers.rollout.vllm.utils.vllm_utils import monkey_patch_compute_logits
 
     model = _Model(device="meta")
     monkey_patch_compute_logits(model, 12, [3, 5])
