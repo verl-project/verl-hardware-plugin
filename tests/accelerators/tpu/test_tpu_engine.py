@@ -6,6 +6,7 @@
 import ast
 import dataclasses
 import functools
+import importlib
 import json
 import os
 import sys
@@ -794,6 +795,12 @@ def _pg(name: str, tpu_slice: str, state: str = "CREATED") -> dict:
     return {"name": name, "state": state, "bundles": {0: {"CPU": 1.0, "TPU": 1.0, tpu_slice: 0.0001}}}
 
 
+def _ray_placement_group_module() -> types.ModuleType:
+    """``ray.util.placement_group`` the module: ``ray.util`` also exports a function of that name, which a dotted
+    ``mock.patch`` target resolves to on Python < 3.11 (it walks attributes, not ``sys.modules``)."""
+    return importlib.import_module("ray.util.placement_group")
+
+
 def test_auto_assign_accelerator_type_skips_slices_held_by_another_process():
     # The trainer's pool was assigned in another process (verl's RLTrainer), and this process (e.g. verl's
     # LLMServerManager actor) assigns the rollout replicas with a fresh platform object. Without reading the placement
@@ -808,7 +815,7 @@ def test_auto_assign_accelerator_type_skips_slices_held_by_another_process():
     with (
         mock.patch("ray.is_initialized", return_value=True),
         mock.patch("ray.nodes", return_value=nodes),
-        mock.patch("ray.util.placement_group.placement_group_table", return_value=table),
+        mock.patch.object(_ray_placement_group_module(), "placement_group_table", return_value=table),
     ):
         assert platform.auto_assign_accelerator_type("rollout_pool_0", None) == "tpu-group-1"
         assert platform.auto_assign_accelerator_type("rollout_pool_1", None) == "tpu-group-2"
@@ -826,7 +833,7 @@ def test_auto_assign_accelerator_type_spreads_over_rollout_slices_held_by_anothe
     with (
         mock.patch("ray.is_initialized", return_value=True),
         mock.patch("ray.nodes", return_value=nodes),
-        mock.patch("ray.util.placement_group.placement_group_table", return_value=table),
+        mock.patch.object(_ray_placement_group_module(), "placement_group_table", return_value=table),
     ):
         assert platform.auto_assign_accelerator_type("rollout_pool_1", None) == "tpu-group-1"
 
