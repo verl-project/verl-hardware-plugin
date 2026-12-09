@@ -43,6 +43,7 @@ import os
 import sys
 from bisect import bisect_left
 from collections import defaultdict
+from collections.abc import Sequence
 from typing import Any, Optional
 
 from verl_hardware_plugin.accelerators.tpu.profilers import make_report as mr
@@ -328,7 +329,7 @@ def change_points(intervals: list[tuple[float, float]]) -> tuple[list[float], li
     return ts, ns
 
 
-def series_mean(ts: list[float], ns: list[float], a: float, b: float) -> float:
+def series_mean(ts: list[float], ns: Sequence[float], a: float, b: float) -> float:
     """Time-weighted mean of the step function given by change points ``(ts, ns)`` over ``[a, b]`` (0 before ts[0])."""
     if b <= a or not ts:
         return 0.0
@@ -357,10 +358,10 @@ def series_max(ts: list[float], ns: list[float], a: float, b: float) -> float:
     return best
 
 
-def downsample_series(ts: list[float], ns: list[float], max_points: int) -> tuple[list[float], list[float]]:
+def downsample_series(ts: list[float], ns: Sequence[float], max_points: int) -> tuple[list[float], list[float]]:
     """Bin a step function into at most ``max_points`` bins of its time-weighted mean (exact if already small)."""
     if len(ts) <= max_points or len(ts) < 2:
-        return ts, ns
+        return ts, [float(v) for v in ns]
     a, b = ts[0], ts[-1]
     width = (b - a) / max_points
     out_t, out_n = [], []
@@ -1102,9 +1103,9 @@ def build_run(
         a, b = _span(e)
         if grp == TRAINER:
             sync_spans.append({"n": name, "a": rel(a), "b": rel(b), "s": e.get("step"), "args": e.get("args")})
-            if name.startswith("sync.") and e.get("step") is not None:
-                d = sync_by_step[e["step"]]
-                d[name] = d.get(name, 0.0) + e.get("dur", 0.0)
+            if isinstance(name, str) and name.startswith("sync.") and e.get("step") is not None:
+                sd = sync_by_step[e["step"]]
+                sd[name] = sd.get(name, 0.0) + e.get("dur", 0.0)
             if name == "update_weights" and e.get("step") is not None:
                 uw_by_step[e["step"]] = e
         else:
@@ -1219,8 +1220,8 @@ def build_run(
             row["sync_total_s"] = _r(uw["dur"])
             if "rollout_paused" in (uw.get("args") or {}):
                 row["rollout_paused_s"] = _r(uw["args"]["rollout_paused"])
-        for ph, d in sync_by_step.get(k, {}).items():
-            row[ph] = _r(d)
+        for ph, dur in sync_by_step.get(k, {}).items():
+            row[ph] = _r(dur)
             sync_phase_names.add(ph)
         for key, *_ in STEP_COLUMNS:
             if "/" in key and key in m:

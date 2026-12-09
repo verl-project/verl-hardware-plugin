@@ -243,7 +243,7 @@ def text_summary(trajectories: list[dict], top: int = 10) -> str:
             by_tool[str(x["tool"])].append(x["dur"])
         for name, durs in sorted(by_tool.items(), key=lambda kv: -sum(kv[1])):
             out.append(_row(name, durs))
-        bad = defaultdict(int)
+        bad: dict[str, int] = defaultdict(int)
         for x in tools:
             if x["status"] not in (None, "ok"):
                 bad[str(x["status"])] += 1

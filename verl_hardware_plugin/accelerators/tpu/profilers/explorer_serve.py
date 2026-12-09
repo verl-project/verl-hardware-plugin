@@ -138,7 +138,7 @@ class RunState:
         return True
 
     def reset(self) -> None:
-        self.__init__(self.dir, self.log)
+        RunState.__init__(self, self.dir, self.log)
         with contextlib.suppress(OSError):
             os.remove(self._req_path)
 
@@ -378,7 +378,7 @@ def update_site(
             with open(ex.TEMPLATE) as f:
                 template = f.read()
         labels = [e["label"] for e in entries]
-        pages = {"index.html": {"runs": None, "view": "runs"}}
+        pages: dict[str, dict[str, Any]] = {"index.html": {"runs": None, "view": "runs"}}
         if len(entries) > 1:
             pages["compare.html"] = {"runs": None, "view": "compare"}
         for lab in labels:
