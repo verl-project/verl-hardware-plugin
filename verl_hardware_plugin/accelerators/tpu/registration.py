@@ -78,3 +78,17 @@ try:
     register_rollout()
 except Exception as exc:
     logger.debug("TPU rollout registration failed: %s", exc)
+
+try:
+    from verl_hardware_plugin.accelerators.tpu.patches import agent_actor_pool_patch
+
+    agent_actor_pool_patch.apply()
+except Exception as exc:
+    logger.debug("TPU agent actor pool patch failed: %s", exc)
+
+try:
+    from verl_hardware_plugin.accelerators.tpu.patches import sandbox_turn1_overlap_patch
+
+    sandbox_turn1_overlap_patch.apply()
+except Exception as exc:
+    logger.debug("TPU sandbox Turn-1 overlap patch failed: %s", exc)
