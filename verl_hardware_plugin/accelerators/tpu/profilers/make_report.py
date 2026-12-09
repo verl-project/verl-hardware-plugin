@@ -43,6 +43,7 @@ from typing import Optional
 MARKER = "VERL_TIMELINE"
 _STEP_RE = re.compile(r"(?:^|\s)step:(\d+)\s+-\s+(.*)$")
 _NUMPY_SCALAR_RE = re.compile(r"^np\.\w+\((.*)\)$")
+_DECODER = json.JSONDecoder()
 _EMBED_TAG = '<script id="tl-embedded" type="application/json"></script>'
 
 # Trainer-loop phases in the order verl's v1 trainer runs them within a step (``_step_once``, then
@@ -146,30 +147,49 @@ def _parse_value(text: str) -> Optional[float]:
         return None
 
 
+def _parse_step_metrics(text: str, metrics: dict[int, dict[str, float]]) -> None:
+    k = text.find("step:")
+    m = _STEP_RE.search(text[max(0, k - 1) :]) if k >= 0 else None
+    if not m or "timing_s/" not in text:  # e.g. the step-0 validation line
+        return
+    rec = metrics[int(m.group(1))]
+    for part in m.group(2).split(" - "):
+        key, sep, val = part.partition(":")
+        value = _parse_value(val) if sep else None
+        if value is not None:
+            rec[key.strip()] = value
+
+
 def parse_log_lines(lines: Iterable[str]) -> tuple[list[dict], dict[int, dict[str, float]], int]:
-    """Return (timeline events, per-step metrics, number of unparsable timeline lines) of a job log."""
+    """Return (timeline events, per-step metrics, number of unparsable timeline lines) of a job log.
+
+    Ray sometimes glues the output of several workers into one physical line, so every ``VERL_TIMELINE{`` occurrence
+    is decoded on its own (``raw_decode``, trailing junk ignored) and the text around the events is still scanned for
+    a ``step:N - ...`` metric line.
+    """
     events: list[dict] = []
     metrics: dict[int, dict[str, float]] = defaultdict(dict)
     bad = 0
     for line in lines:
-        i = line.find(MARKER + "{")
-        if i >= 0:
-            j = line.rfind("}")
+        rest, pos = [], 0
+        while True:
+            i = line.find(MARKER + "{", pos)
+            if i < 0:
+                rest.append(line[pos:])
+                break
+            rest.append(line[pos:i])
             try:
-                events.append(json.loads(line[i + len(MARKER) : j + 1]))
+                obj, end = _DECODER.raw_decode(line, i + len(MARKER))
             except ValueError:
                 bad += 1
-            continue
-        k = line.find("step:")
-        m = _STEP_RE.search(line[max(0, k - 1) :]) if k >= 0 else None
-        if not m or "timing_s/" not in line:  # e.g. the step-0 validation line
-            continue
-        rec = metrics[int(m.group(1))]
-        for part in m.group(2).split(" - "):
-            key, sep, val = part.partition(":")
-            value = _parse_value(val) if sep else None
-            if value is not None:
-                rec[key.strip()] = value
+                pos = i + len(MARKER)
+                continue
+            if isinstance(obj, dict):
+                events.append(obj)
+            else:
+                bad += 1
+            pos = end
+        _parse_step_metrics("".join(rest), metrics)
     return events, dict(metrics), bad
 
 
@@ -248,7 +268,7 @@ def step_windows(events: list[dict], metrics: dict[int, dict[str, float]]) -> li
             continue
         end = anchors[k]["ts"] + anchors[k]["dur"]
         steps.append({"step": k, "t0": end - dur, "t1": end, "metrics": metrics[k]})
-    for cur, nxt in zip(steps, steps[1:] + [None], strict=True):
+    for cur, nxt in zip(steps, steps[1:] + [None], strict=False):  # strict=False: no steps at all
         cur["t_next"] = nxt["t0"] if nxt else cur["t1"] + cur["metrics"].get("timing_s/testing", 0.0)
     return steps
 

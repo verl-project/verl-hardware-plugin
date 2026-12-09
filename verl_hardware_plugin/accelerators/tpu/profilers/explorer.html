@@ -1,0 +1,1900 @@
+<!DOCTYPE html>
+<!-- Copyright (c) 2026 Google LLC. All rights reserved. Licensed under the Apache License, Version 2.0. -->
+<!-- RL performance explorer page. explorer.py fills the rx-data script tag with the runs; no network at view time. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>RL Run Explorer (verl TPU)</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+/* Look and feel adapted from google/trellis experimental/rl-perf-explorer (tools/rl_explorer.py page CSS and
+   tools/ui/src/layout.ts conventions; trellis is Apache-2.0, the tool's README says "License: internal").
+   The palette variables, header, tiles, panels, tables, legend grid, folds and tooltip below follow that page. */
+:root{color-scheme:light;--surface:#fcfcfb;--panel:#ffffff;--line:#e4e3df;--grid:#ecebe7;--text:#0b0b0b;--text2:#52514e;--muted:#8a8985;
+--s1:#2a78d6;--s2:#eb6834;--s3:#1baf7a;--s4:#eda100;--s5:#e87ba4;--s6:#008300;--s7:#4a3aa7;--s8:#e34948;--seq:#2a78d6;--warnbg:#fff8e6;--errbg:#fdecec;--aggbg:#f6f5f1}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])){color-scheme:dark;--surface:#1a1a19;--panel:#222221;--line:#3a3a38;--grid:#2c2c2b;--text:#fff;--text2:#c3c2b7;--muted:#8f8e88;
+--s1:#3987e5;--s2:#d95926;--s3:#199e70;--s4:#c98500;--s5:#d55181;--s6:#008300;--s7:#9085e9;--s8:#e66767;--seq:#3987e5;--warnbg:#3a3220;--errbg:#3a2222;--aggbg:#2a2a28}}
+:root[data-theme="dark"]{color-scheme:dark;--surface:#1a1a19;--panel:#222221;--line:#3a3a38;--grid:#2c2c2b;--text:#fff;--text2:#c3c2b7;--muted:#8f8e88;
+--s1:#3987e5;--s2:#d95926;--s3:#199e70;--s4:#c98500;--s5:#d55181;--s6:#008300;--s7:#9085e9;--s8:#e66767;--seq:#3987e5;--warnbg:#3a3220;--errbg:#3a2222;--aggbg:#2a2a28}
+*{box-sizing:border-box}
+body{margin:0;background:var(--surface);color:var(--text);font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{position:sticky;top:0;background:var(--surface);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;gap:12px;align-items:center;flex-wrap:wrap;z-index:6}
+header h1{font-size:16px;margin:0 8px 0 0;font-weight:600}
+select,button,input{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:5px 8px}
+input[type=checkbox],input[type=range]{padding:0}
+button{cursor:pointer}
+main{padding:12px 16px 40px;max-width:1400px;margin:0 auto}
+section{margin:18px 0}
+h2{font-size:15px;margin:0 0 6px;font-weight:600}
+h3{font-size:13.5px;margin:2px 0 6px;font-weight:600}
+.sub{color:var(--text2);font-size:12.5px;margin:0 0 8px}
+.kpis,.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:8px 0}
+.tile{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.tile .v{font-size:24px;font-weight:600;letter-spacing:-.01em}
+.tile .l{color:var(--text2);font-size:12px}
+.tile .n{color:var(--muted);font-size:11.5px}
+.panel,.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px;overflow:auto}
+.grid2,.cards{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.cards>.card:only-child{grid-column:1/-1}
+@media (max-width:900px){.grid2,.cards{grid-template-columns:1fr}}
+.card code{overflow-wrap:anywhere}
+.kv{display:grid;grid-template-columns:max-content 1fr;gap:2px 12px;font-size:12.5px;margin-top:4px}
+.kv span:nth-child(odd){color:var(--text2)}
+svg{display:block;max-width:100%}
+svg text{font:11px system-ui,-apple-system,Segoe UI,Roboto,sans-serif;fill:var(--text2)}
+.axis text{fill:var(--text2);font-size:11px}
+.axis line,.axis path{stroke:var(--line)}
+.grid line{stroke:var(--grid)}
+.legend{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:3px 16px;font-size:11.5px;line-height:1.3;color:var(--text2);margin:6px 0}
+.legend span{display:flex;align-items:flex-start;gap:6px}
+.legend span i{flex:none;display:inline-block;width:12px;height:10px;border-radius:2px;margin-top:2px}
+.legend-note{font-size:11.5px;color:var(--text2);margin:2px 0 6px}
+.viewhead{margin:12px 0 8px}
+.viewhead .head1{margin:0 0 6px}
+.folds{display:flex;gap:8px 20px;flex-wrap:wrap;align-items:flex-start}
+details.about{font-size:12.5px;color:var(--text2);max-width:1100px}
+details.about>summary{margin:2px 0}
+details.about ul{margin:4px 0 6px;padding-left:18px}
+details.about li{margin:2px 0}
+details.about[open]{flex-basis:100%}
+details.glossary dl{display:grid;grid-template-columns:max-content 1fr;gap:3px 12px;margin:4px 0 6px}
+details.glossary dt{font-weight:600;color:var(--text)}
+details.glossary dd{margin:0}
+details summary{cursor:pointer;color:var(--text2);font-size:12.5px;margin:6px 0}
+.gantt-toolbar,.toolbar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:2px 0 6px;font-size:12.5px;color:var(--text2)}
+.gantt-toolbar button,.toolbar button{padding:2px 8px}
+.toolbar select{padding:2px 6px}
+button.on{border-color:var(--text2);font-weight:600;background:var(--grid)}
+.tabs{display:inline-flex}
+.tabs button{border-radius:0;margin-left:-1px}
+.tabs button:first-child{border-radius:6px 0 0 6px;margin-left:0}
+.tabs button:last-child{border-radius:0 6px 6px 0}
+.tabs button.on{border-color:var(--text2);font-weight:600;background:var(--grid);position:relative;z-index:1}
+.readout{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--text2);margin:4px 0}
+table{border-collapse:collapse;font-size:12.5px;width:100%}
+th,td{padding:4px 8px;border-bottom:1px solid var(--grid);text-align:right;white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+th{color:var(--text2);font-weight:500;position:sticky;top:0;background:var(--panel);z-index:1}
+td.num{font-variant-numeric:tabular-nums}
+tr.out td{color:var(--muted)}
+tr.agg td{background:var(--aggbg);font-weight:600}
+table.small{width:auto;font-size:12px;margin:4px 0}
+.scroll{overflow:auto;max-width:100%;max-height:72vh}
+.tag{font-size:11px;color:var(--muted)}
+.tg{font-size:10px;color:var(--muted);margin-left:3px;font-weight:500}
+.pos{color:var(--s8)}.neg{color:var(--s3)}
+.tip,#tip{position:fixed;pointer-events:none;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,.15);display:none;z-index:20;white-space:pre-wrap;max-width:600px}
+#tip b{font-weight:600}
+.tl-wrap{position:relative;user-select:none;overflow-y:auto;overflow-x:hidden}
+.tl-wrap canvas{position:sticky;top:0}
+canvas{display:block}
+.warn{background:var(--warnbg);border:1px solid var(--s4);padding:6px 10px;border-radius:8px;margin:8px 0;font-size:12.5px}
+.err{background:var(--errbg);border:1px solid var(--s8);padding:6px 10px;border-radius:8px;font-size:12.5px}
+input[type=range]{accent-color:var(--s1)}
+.slider{display:grid;grid-template-columns:170px 220px 60px 1fr;gap:6px;align-items:center;font-size:12.5px}
+footer{display:block;padding:8px 16px 16px}
+code{font:12px ui-monospace,SFMono-Regular,Menlo,monospace}
+</style>
+</head>
+<body>
+<header>
+  <h1>RL Run Explorer</h1>
+  <span class="tabs" id="tabs"></span>
+  <label id="run-pick">Run <select id="run-sel"></select></label>
+  <label id="pair-pick" style="display:none">A <select id="cmp-a"></select> vs B <select id="cmp-b"></select> <button id="cmp-swap" title="swap A and B">⇄</button></label>
+  <button id="theme">Theme</button>
+  <span class="tag" id="src"></span>
+  <span class="tag" id="live-status"></span>
+</header>
+<main id="main"></main>
+<div class="tip" id="tip"></div>
+<div id="errors"></div>
+<footer class="tag" id="buildstamp">verl-hardware-plugin RL Run Explorer · look and feel after trellis rl-perf-explorer · every number: <b>M</b> measured (printed by verl / the plugin) or <b>D</b> derived here; hover it for the source</footer>
+<script id="rx-data" type="application/json"></script>
+<script id="rx-config" type="application/json"></script>
+<script>
+"use strict";
+window.onerror = (msg, src, line, col) => {
+  document.getElementById("errors").insertAdjacentHTML("beforeend", `<div class="err">JS error: ${msg} (line ${line}:${col})</div>`);
+};
+const DATA = JSON.parse(document.getElementById("rx-data").textContent || '{"runs":[],"columns":{"steps":[],"groups":{},"replica":{}}}');
+const RUNS = DATA.runs, COLS = DATA.columns;
+const CONFIG = JSON.parse(document.getElementById("rx-config").textContent || '{"mode":"embedded"}');
+const SERVED = CONFIG.mode === "served";
+const VIEWS = [["runs", "Runs"], ["compare", "Compare"], ["timeline", "Timeline"], ["samplers", "Samplers"], ["traj", "Trajectories"], ["whatif", "What-if"]];
+const state = {view: "runs", run: 0, a: 0, b: Math.min(1, RUNS.length - 1), samplerRange: "range"};
+
+// ---------------------------------------------------------------------------------------------------------------
+// formatting, tags, tooltips
+// ---------------------------------------------------------------------------------------------------------------
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c])); }
+function isNum(v) { return typeof v === "number" && isFinite(v); }
+function fmtNum(v, key) {
+  if (!isNum(v)) return "–";
+  const a = Math.abs(v);
+  if (key && /tok$|tokens|^ro_req|requests|aborted$|gated|conc_max|in_tok|out_tok|cached_tok/.test(key) && Number.isInteger(v)) return v.toLocaleString("en-US");
+  if (a === 0) return "0";
+  if (a >= 1e5) return v.toLocaleString("en-US", {maximumFractionDigits: 0});
+  if (a >= 100) return v.toFixed(1);
+  if (a >= 1) return v.toFixed(2);
+  if (a >= 0.01) return v.toFixed(3);
+  return v.toPrecision(3);
+}
+function fmtDur(s) {
+  if (!isNum(s)) return "–";
+  if (Math.abs(s) < 1) return (s * 1000).toFixed(1) + " ms";
+  if (Math.abs(s) < 120) return s.toFixed(2) + " s";
+  if (Math.abs(s) < 7200) return (s / 60).toFixed(1) + " min";
+  return (s / 3600).toFixed(2) + " h";
+}
+function tag(t) { return `<span class="tg ${t}">${t}</span>`; }
+function tipAttr(text) { return ` data-tip="${esc(text)}"`; }
+function cell(v, t, src, key, cls) {
+  return `<td class="num ${cls || ""}"${tipAttr((t === "M" ? "Measured. " : "Derived. ") + src)}>${fmtNum(v, key)}${isNum(v) ? tag(t) : ""}</td>`;
+}
+function deltaCell(a, b, src, key, lowerIsBetter) {
+  if (!isNum(a) || !isNum(b)) return `<td class="num">–</td>`;
+  const d = b - a, pct = a !== 0 ? 100 * d / Math.abs(a) : NaN;
+  let cls = "";
+  if (lowerIsBetter !== undefined && Math.abs(pct) > 1) cls = (d > 0) === lowerIsBetter ? "pos" : "neg";
+  return `<td class="num ${cls}"${tipAttr("Derived. B − A of: " + src)}>${d > 0 ? "+" : ""}${fmtNum(d, key)}${tag("D")}</td>` +
+         `<td class="num ${cls}"${tipAttr("Derived. (B − A) / |A|")}>${isNum(pct) ? (pct > 0 ? "+" : "") + pct.toFixed(1) + "%" : "–"}</td>`;
+}
+const tipEl = document.getElementById("tip");
+function showTip(html, x, y) {
+  tipEl.innerHTML = html; tipEl.style.display = "block";
+  const w = tipEl.offsetWidth, h = tipEl.offsetHeight;
+  tipEl.style.left = Math.min(x + 14, innerWidth - w - 8) + "px";
+  tipEl.style.top = (y + 16 + h > innerHeight ? y - h - 10 : y + 16) + "px";
+}
+function hideTip() { tipEl.style.display = "none"; }
+document.addEventListener("mousemove", ev => {
+  if (ev.target.closest && ev.target.closest("canvas")) return;
+  const el = ev.target.closest && ev.target.closest("[data-tip]");
+  if (el) showTip(esc(el.getAttribute("data-tip")), ev.clientX, ev.clientY); else hideTip();
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// stats helpers
+// ---------------------------------------------------------------------------------------------------------------
+function quantile(xs, q) {
+  const v = xs.filter(isNum).sort((a, b) => a - b);
+  if (!v.length) return NaN;
+  const p = q * (v.length - 1), lo = Math.floor(p), hi = Math.min(lo + 1, v.length - 1);
+  return v[lo] + (v[hi] - v[lo]) * (p - lo);
+}
+function mean(xs) { const v = xs.filter(isNum); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : NaN; }
+function lowerBound(arr, t) { let lo = 0, hi = arr.length; while (lo < hi) { const m = (lo + hi) >> 1; if (arr[m] < t) lo = m + 1; else hi = m; } return lo; }
+function seriesMean(ts, ns, a, b) {  // time-weighted mean of a step function given by change points
+  if (b <= a || !ts.length) return 0;
+  let i = lowerBound(ts, a);
+  let cur = i > 0 ? ns[i - 1] : 0;
+  if (i < ts.length && ts[i] === a) { cur = ns[i]; i++; }
+  let tot = 0, t = a;
+  while (i < ts.length && ts[i] < b) { tot += cur * (ts[i] - t); t = ts[i]; cur = ns[i]; i++; }
+  return (tot + cur * (b - t)) / (b - a);
+}
+function seriesMax(ts, ns, a, b) {
+  if (!ts.length) return 0;
+  let i = lowerBound(ts, a), best = i > 0 ? ns[i - 1] : 0;
+  while (i < ts.length && ts[i] < b) { best = Math.max(best, ns[i]); i++; }
+  return best;
+}
+function unionLen(iv, a, b) {  // iv merged & sorted [[x, y]]
+  let s = 0;
+  for (const [x, y] of iv) { const lo = Math.max(x, a), hi = Math.min(y, b); if (hi > lo) s += hi - lo; }
+  return s;
+}
+function union(iv) {
+  const out = [];
+  for (const [a, b] of iv.filter(x => x[1] > x[0]).sort((p, q) => p[0] - q[0])) {
+    if (out.length && a <= out[out.length - 1][1]) out[out.length - 1][1] = Math.max(out[out.length - 1][1], b);
+    else out.push([a, b]);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// columns
+// ---------------------------------------------------------------------------------------------------------------
+const COLSPEC = {};  // key -> {key, label, group, tag, src}
+for (const [key, label, group, t, src] of COLS.steps) COLSPEC[key] = {key, label, group, tag: t, src};
+const LOWER_IS_BETTER = k => /_s$|^sync\.|tail|idle|wait|d2h|p2p|total_sync|aborted/.test(k) && !/ro_gen_s|tok_s$/.test(k);
+function runColumns(run) {
+  // step columns of a run: only those with a value in some step; sync.* phases go into the sync group
+  const cols = [];
+  for (const [key] of COLS.steps) {
+    if (key === "sync_total_s") {
+      if (run.steps.some(r => isNum(r[key]))) cols.push(COLSPEC[key]);
+      for (const p of run.sync_cols) cols.push({key: p, label: p.replace("sync.", ""), group: "sync", tag: "M",
+        src: `VERL_TIMELINE trainer/loop ${p} span(s) of the step's weight sync (seconds)`});
+      continue;
+    }
+    if (run.steps.some(r => isNum(r[key]))) cols.push(COLSPEC[key]);
+  }
+  return cols;
+}
+function colSrc(c, run) {
+  return c.src.replace(/<rank>/g, run.rank_lane || "rank0");
+}
+function inRange(run, step) { return step >= run.range[0] && step <= run.range[1]; }
+function rangeRows(run) { const r = run.steps.filter(s => inRange(run, s.step)); return r.length ? r : run.steps; }
+function rangeAgg(run, key, how) {
+  const xs = rangeRows(run).map(r => r[key]);
+  return how === "median" ? quantile(xs, 0.5) : mean(xs);
+}
+function rangeText(run) { return `steps ${run.range[0]}–${run.range[1]}`; }
+
+// ---------------------------------------------------------------------------------------------------------------
+// shared pieces
+// ---------------------------------------------------------------------------------------------------------------
+// Colours follow the trellis palette (--s1 blue rollout, --s2 orange trainer, --s3 green transfer, --s4 amber drain,
+// --s5 pink h2d, --s7 violet, --s8 red), resolved from the CSS variables so the Theme toggle recolours the canvases.
+const PHASE_SPEC = {
+  gen: ["--s1", 0.35], reward: ["--s5", 0.5], old_log_prob: ["--s4", 1], ref: ["--s4", 0.6], values: ["--s7", 0.45],
+  adv: ["--s7", 0.6], update_critic: ["--s7", 1], update_actor: ["--s2", 1], update_weights: ["--s3", 1],
+  save_checkpoint: ["--muted", 1], "update_weights.wait_prev": ["--s3", 0.4], "update_weights.uncovered": ["--s8", 1],
+  other: ["--muted", 0.45], testing: ["--grid", 1], initial_weight_sync: ["--s3", 1],
+  fwd_bwd: ["--s2", 0.6], optimizer_step: ["--s2", 1], compute_log_prob: ["--s4", 1], compute_ref_log_prob: ["--s4", 0.6],
+  gather: ["--s3", 0.6], bind: ["--s3", 0.8], d2h: ["--s3", 1], release_tpu_sync: ["--s3", 0.4], precompile_train_step: ["--muted", 0.8],
+  "sync.p2p_transfer": ["--s3", 1], "sync.trainer_send": ["--s3", 0.6], "sync.sampler_install": ["--s5", 1],
+  "sync.sampler_init": ["--s5", 0.5], "sync.quiesce": ["--s4", 1], "sync.finalize": ["--muted", 0.6], "sync.resume": ["--muted", 0.6],
+  "sync.parity_check": ["--s7", 0.6], "sync.barrier": ["--muted", 0.6], "sync.trainer_release": ["--muted", 0.6],
+  drain: ["--s4", 1], paused: ["--s4", 0.55], abort: ["--s8", 0.6], resume_engine: ["--s3", 0.6], "rpc.*": ["--s7", 0.5],
+};
+const PHASE_COLORS = {};
+const UI = {};  // theme colours for canvases / SVG
+function cssv(n) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim() || "#888888"; }
+function rgba(hex, a) {
+  const h = hex.replace("#", ""), f = h.length === 3 ? h.split("").map(c => c + c).join("") : h;
+  const n = parseInt(f.slice(0, 6), 16);
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
+}
+function refreshPalette() {
+  for (const [k, [v, a]] of Object.entries(PHASE_SPEC)) PHASE_COLORS[k] = a >= 1 ? cssv(v) : rgba(cssv(v), a);
+  for (const k of ["--text", "--text2", "--muted", "--line", "--grid", "--panel", "--surface", "--s1", "--s2", "--s3", "--s4", "--s5", "--s6", "--s7", "--s8"]) UI[k.slice(2)] = cssv(k);
+  Object.assign(TURN_COLORS, {gate: UI.s8, prefill: UI.s4, decode: UI.s1, aborted: rgba(UI.s7, 0.5), abortMark: UI.s8, gap: UI.muted});
+}
+function hashColor(s) {
+  let h = 0; for (const c of String(s)) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return `hsl(${h % 360},55%,65%)`;
+}
+function colorFor(name) { return PHASE_COLORS[name] || (String(name).startsWith("rpc.") ? PHASE_COLORS["rpc.*"] : hashColor(name)); }
+const BREAKDOWN = ["gen", "reward", "old_log_prob", "ref", "values", "adv", "update_critic", "update_actor", "update_weights", "save_checkpoint", "other"];
+
+function runCard(run) {
+  const reps = run.replicas, m0 = reps.length ? reps[0].meta : {};
+  const hosts = [...new Set(reps.map(r => r.meta.host).filter(Boolean))];
+  const i = run.info;
+  const kv = (k, v, t, src) => `<span>${esc(k)}</span><span${src ? tipAttr(src) : ""}>${v}${t ? tag(t) : ""}</span>`;
+  return `<div class="card"><b>${esc(run.label)}</b><div class="kv">` +
+    kv("source", `<code>${esc(run.source)}</code>`) +
+    kv("steps", `${run.steps.length} (${run.steps.length ? run.steps[0].step + "–" + run.steps[run.steps.length - 1].step : "–"}); summary range ${rangeText(run)}`) +
+    kv("rollout replicas", `${reps.length}${reps.length ? ` × tp=${m0.tp ?? "?"}, max_num_seqs=${m0.max_num_seqs ?? "?"}, nnodes=${m0.nnodes ?? "?"}` : ""}`, "M", "VERL_TIMELINE ph=M rollout_replica records (args.tp, max_num_seqs, nnodes, host)") +
+    kv("rollout hosts", esc(hosts.join(", ") || "–")) +
+    kv("requests", `${i.n_requests.toLocaleString()} (${i.n_aborted} aborted by a weight sync)`, "D", "count of VERL_TIMELINE request spans; aborted = args.stop=abort") +
+    kv("trainer lanes", esc(Object.keys(run.ranks).join(", ") || "–")) +
+    kv("optional fields", `request sid: ${i.has_sid ? "yes" : "no"}, cached: ${i.has_cached ? "yes" : "no"}; agent spans ignored: ${i.n_agent_events}`) +
+    `</div></div>`;
+}
+
+function breakdownSvg(runs, width) {
+  // one horizontal stacked bar per step (per run), shared scale
+  const rows = [];
+  for (const run of runs) for (const r of run.steps) if (isNum(r.step_s)) rows.push({run, r});
+  if (!rows.length) return "<p class=sub>no timing_s/step metrics</p>";
+  const maxT = Math.max(...rows.map(({r}) => r.step_s + (r.testing_s || 0)));
+  const L = runs.length > 1 ? 150 : 70, W = width - L - 70, bh = 14, gap = 4;
+  const H = rows.length * (bh + gap) + 24;
+  let svg = `<svg width="${width}" height="${H}">`;
+  const x = t => L + t / maxT * W;
+  rows.forEach(({run, r}, i) => {
+    const y = i * (bh + gap);
+    svg += `<text x="${L - 6}" y="${y + bh - 3}" text-anchor="end">${esc((runs.length > 1 ? run.label + " " : "") + "step " + r.step)}</text>`;
+    let t = 0;
+    for (const ph of [...BREAKDOWN, "testing"]) {
+      const d = r[ph + "_s"];
+      if (!isNum(d) || d <= 0) continue;
+      const c = COLSPEC[ph + "_s"];
+      svg += `<rect x="${x(t)}" y="${y}" width="${Math.max(0.5, x(t + d) - x(t))}" height="${bh}" fill="${colorFor(ph)}"${ph === "testing" ? ' stroke="var(--muted)" stroke-dasharray="2 2"' : ""}` +
+        tipAttr(`${run.label} step ${r.step}: ${ph} = ${fmtDur(d)} (${(100 * d / r.step_s).toFixed(1)}% of step)\n${c ? (c.tag === "M" ? "Measured. " : "Derived. ") + c.src : ""}`) + `/>`;
+      t += d;
+    }
+    svg += `<text x="${x(t) + 4}" y="${y + bh - 3}" >${fmtDur(r.step_s)}</text>`;
+  });
+  const tick = niceStep(maxT, 8);
+  for (let t = 0; t <= maxT; t += tick) svg += `<line x1="${x(t)}" x2="${x(t)}" y1="0" y2="${H - 18}" stroke="var(--grid)"/><text x="${x(t)}" y="${H - 4}" text-anchor="middle">${fmtTick(t)}s</text>`;
+  svg += `</svg>`;
+  const leg = [...BREAKDOWN, "testing"].filter(ph => rows.some(({r}) => r[ph + "_s"] > 0)).map(ph => `<span><i style="background:${colorFor(ph)}"></i>${ph}</span>`).join("");
+  return `${svg}<div class="legend">${leg}</div>`;
+}
+function fmtTick(t) { return Math.abs(t - Math.round(t)) < 1e-9 ? String(Math.round(t)) : fmtNum(t); }
+function niceStep(span, target) {
+  const raw = span / Math.max(1, target), p = Math.pow(10, Math.floor(Math.log10(raw || 1)));
+  for (const m of [1, 2, 5, 10]) if (raw <= m * p) return m * p;
+  return 10 * p;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Runs view
+// ---------------------------------------------------------------------------------------------------------------
+function renderRuns() {
+  const run = RUNS[state.run];
+  const rows = rangeRows(run), cols = runColumns(run);
+  const tile = (key, label, how = "median") => {
+    const c = COLSPEC[key] || {tag: "M", src: key};
+    const v = rangeAgg(run, key, how);
+    if (!isNum(v)) return "";
+    const isTime = /_s$/.test(key) && !/tok_s$/.test(key);
+    return `<div class="tile"${tipAttr(`Derived. ${how} over ${rangeText(run)} (${rows.length} steps) of: ${c.tag === "M" ? "[M] " : "[D] "}${colSrc(c, run)}`)}><div class="v">${isTime ? fmtDur(v) : fmtNum(v, key)}${tag("D")}</div><div class="l">${esc(label)} (${how})</div></div>`;
+  };
+  let h = `<h2>Runs</h2><p class="sub">Per-run summary and per-step table. Medians/means are over the selected step range (first step = compilation, excluded by default).</p>`;
+  h += `<details><summary>About this view</summary><ul>
+    <li><b>Trainer loop</b> columns are verl's <code>timing_s/*</code> step metrics. <b>gen wait</b> is how long the trainer waited for rollouts (exposed rollout time; near 0 when rollout overlaps training).</li>
+    <li><b>update_weights</b> is the trainer-blocking part of the weight sync (<code>timing_s/update_weights</code>); <b>sync span</b> is the whole driver-side sync (<code>VERL_TIMELINE trainer/loop update_weights</code>), which with the asynchronous sync keeps running while the next step trains. Its <code>sync.*</code> phases follow.</li>
+    <li><b>Step window</b> = from a step's start to the next step's start (start→next, includes validation/testing). Each step ends at its <code>update_weights</code> start + <code>timing_s/update_weights</code> and lasts <code>timing_s/step</code>.</li>
+    <li><b>Trainer rank chips</b>: union of what the printed trainer rank ran inside the step window (from <code>trainer_workers</code> spans); idle = nothing running.</li>
+    <li><b>Rollout replicas</b>: generating = ≥1 admitted request in the engine; paused = weight-sync pause; idle = bubble (replica up, nothing to do). Token counts are from request spans ending in the window.</li>
+    <li><code>timing_s/tpu-sync/*</code> metrics of an asynchronous sync are reported with the next step.</li></ul></details>`;
+  h += `<div class="cards">${runCard(run)}<div class="card"><b>Summary range</b><div class="toolbar">steps <input id="rng-a" type="number" style="width:70px" value="${run.range[0]}"> – <input id="rng-b" type="number" style="width:70px" value="${run.range[1]}"> <button id="rng-apply">apply</button> <button id="rng-all">all steps</button></div><div class="sub">Applies to tiles, mean/median rows, Compare and What-if.</div></div></div>`;
+  h += `<div class="tiles">${tile("step_s", "step time")}${tile("period_s", "start→next")}${tile("gen_s", "gen wait")}${tile("trainer_s", "trainer compute")}${tile("update_actor_s", "update_actor")}${tile("old_log_prob_s", "old_log_prob")}${tile("ref_s", "ref")}${tile("update_weights_s", "update_weights (blocking)")}${tile("sync_total_s", "weight sync span")}${tile("r_busy_pct", "trainer rank busy %")}${tile("ro_busy_pct", "rollout busy %")}${tile("ro_tok_s", "rollout gen tok/s")}${tile("ro_tok_s_dev", "gen tok/s per TP device")}${tile("perf/throughput", "verl tok/s/chip")}${tile("ro_tail_s", "rollout tail")}</div>`;
+  h += `<h3>Step breakup</h3><p class="sub">Trainer-loop segments of each step from verl's timing_s/* (testing dashed after the step).</p>` + breakdownSvg([run], Math.min(1368, innerWidth - 60));
+  h += syncBlockingTable(run);
+  h += `<h3>Per-step table</h3><p class="sub">One row per step; greyed rows are outside the summary range, the last two rows are its mean and median.</p>` + stepTable(run, cols);
+  return h;
+}
+function syncBlockingTable(run) {
+  const rows = run.steps.filter(r => isNum(r.update_weights_s) && isNum(r.uw_own_s));
+  if (!rows.length) return "";
+  const c = k => COLSPEC[k];
+  let h = `<h3>Weight sync: where the trainer's blocking update_weights time goes</h3><p class="sub">The trainer waits <code>timing_s/update_weights</code>, ending when the driver hands the weights off (end of <code>sync.trainer_send</code>). That interval is split by the driver's sync spans: this step's own span, an earlier step's span still running (async sync not finished), or <b>no span at all</b> (unexplained, highlighted).</p>`;
+  h += `<table><tr><th>step</th><th>blocking</th><th>own sync</th><th>wait prev sync</th><th>not covered</th><th>wait_previous_sync metric</th><th>sync span (background)</th><th>overlapping sync phases</th></tr>`;
+  for (const r of rows) {
+    const bad = r.uw_uncovered_s > 0.05 * r.update_weights_s && r.uw_uncovered_s > 0.05;
+    h += `<tr class="${inRange(run, r.step) ? "" : "out"}"><td>${r.step}</td>${cell(r.update_weights_s, "M", c("update_weights_s").src)}${cell(r.uw_own_s, "D", c("uw_own_s").src)}${cell(r.uw_prev_s, "D", c("uw_prev_s").src)}${cell(r.uw_uncovered_s, "D", c("uw_uncovered_s").src, "", bad ? "pos" : "")}${cell(r["timing_s/tpu-sync/wait_previous_sync"], "M", c("timing_s/tpu-sync/wait_previous_sync").src)}${cell(r.sync_total_s, "M", c("sync_total_s").src)}<td${tipAttr("Derived. VERL_TIMELINE trainer/loop sync.* spans overlapping the blocking interval")}>${esc(r.uw_on || "–")}</td></tr>`;
+  }
+  return h + `</table>`;
+}
+function stepTable(run, cols) {
+  const groups = [];
+  for (const c of cols) { if (!groups.length || groups[groups.length - 1].g !== c.group) groups.push({g: c.group, n: 0}); groups[groups.length - 1].n++; }
+  let h = `<div class="scroll"><table><thead><tr><th rowspan="2">step</th>` + groups.map(g => `<th colspan="${g.n}">${esc(COLS.groups[g.g] || g.g)}</th>`).join("") + `</tr><tr>` +
+    cols.map(c => `<th${tipAttr(c.src)}>${esc(c.label)}</th>`).join("") + `</tr></thead><tbody>`;
+  for (const r of run.steps) {
+    h += `<tr class="${inRange(run, r.step) ? "" : "out"}"><td>${r.step}</td>` + cols.map(c => cell(r[c.key], c.tag, `${colSrc(c, run)} — step ${r.step}`, c.key)).join("") + `</tr>`;
+  }
+  for (const how of ["mean", "median"]) {
+    h += `<tr class="agg"><td${tipAttr(`${how} over ${rangeText(run)}`)}>${how}</td>` + cols.map(c => cell(rangeAgg(run, c.key, how), "D", `${how} over ${rangeText(run)} of: ${colSrc(c, run)}`, c.key)).join("") + `</tr>`;
+  }
+  return h + `</tbody></table></div>`;
+}
+function bindRuns() {
+  const run = RUNS[state.run];
+  const apply = (a, b) => { run.range = [a, b]; render(); };
+  const ea = document.getElementById("rng-apply");
+  if (ea) ea.onclick = () => apply(+document.getElementById("rng-a").value, +document.getElementById("rng-b").value);
+  const eall = document.getElementById("rng-all");
+  if (eall && run.steps.length) eall.onclick = () => apply(run.steps[0].step, run.steps[run.steps.length - 1].step);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Timeline view (canvas)
+// ---------------------------------------------------------------------------------------------------------------
+const TL = {run: null, rows: [], t0: 0, t1: 1, width: 1200, labelW: 190, canvas: null, ctx: null, dpr: 1, drag: null,
+            scrollY: 0, viewH: 600, height: 600, expanded: {}, repFilter: "", stepFilter: "", oneRowPerTraj: false,
+            trajRep: "", trajStep: "", trajSort: "start", groupBatch: true};
+const AXIS_H = 18, TURN_LH = 8, TRAJ_LH = 11;
+const TURN_COLORS = {};
+
+// ---- requests (column table from explorer.py) and trajectories ----
+function reqs(run) {
+  if (run._R) return run._R;
+  const q = run.req, n = q.n;
+  const f = k => { const a = new Float64Array(n), src = q[k]; for (let i = 0; i < n; i++) { const v = src ? src[i] : null; a[i] = v == null ? NaN : v; } return a; };
+  const R = {n, rep: Int32Array.from(q.rep || []), ts: f("ts"), dur: f("dur"), admit: f("admit"), first: f("first"), inp: f("in"), out: f("out"), wv: f("wv"),
+    cached: q.cached ? f("cached") : null, stop: Int32Array.from(q.stop || []), stopNames: q.stop_names || [],
+    sid: q.sid ? Int32Array.from(q.sid) : null, sidNames: q.sid_names || [], rid: q.rid ? Int32Array.from(q.rid) : null, ridNames: q.rid_names || []};
+  R.abortCode = R.stopNames.indexOf("abort");
+  R.bt = q.bt ? f("bt") : null;  // batch = first-turn weight version of the turn's trajectory
+  R.end = new Float64Array(n); for (let i = 0; i < n; i++) R.end[i] = R.ts[i] + R.dur[i];
+  return (run._R = R);
+}
+function heapPush(h, item) { h.push(item); let i = h.length - 1; while (i > 0) { const p = (i - 1) >> 1; if (h[p][0] <= h[i][0]) break; [h[p], h[i]] = [h[i], h[p]]; i = p; } }
+function heapPop(h) {
+  const top = h[0], last = h.pop();
+  if (h.length) { h[0] = last; let i = 0; for (;;) { const l = 2 * i + 1, r = l + 1; let m = i; if (l < h.length && h[l][0] < h[m][0]) m = l; if (r < h.length && h[r][0] < h[m][0]) m = r; if (m === i) break; [h[m], h[i]] = [h[i], h[m]]; i = m; } }
+  return top;
+}
+function packIntervals(items, start, end) {  // greedy: reuse the row that frees up first -> array of rows (arrays of items)
+  const rows = [], heap = [];
+  for (const it of items) {
+    if (heap.length && heap[0][0] <= start(it)) { const [, r] = heapPop(heap); rows[r].push(it); heapPush(heap, [end(it), r]); }
+    else { rows.push([it]); heapPush(heap, [end(it), rows.length - 1]); }
+  }
+  return rows;
+}
+function trajectories(run) {
+  // Trajectories per replica: requests grouped by sid (else rid); if that groups nothing, requests packed greedily
+  // into non-overlapping rows (a waterfall). R.traj / R.turn give each request's trajectory and turn index.
+  if (run._T) return run._T;
+  const R = reqs(run), list = [];
+  let mode = R.sid ? "sid" : R.rid ? "rid" : "pack";
+  const keys = R.sid || R.rid, names = R.sid ? R.sidNames : R.ridNames;
+  if (keys) {
+    const m = new Map();
+    for (let i = 0; i < R.n; i++) {
+      const k = keys[i], key = k < 0 ? "#" + i : R.rep[i] + ":" + k;
+      let t = m.get(key);
+      if (!t) { t = {key: k < 0 ? null : names[k], rep: R.rep[i], idx: []}; m.set(key, t); }
+      t.idx.push(i);
+    }
+    if (m.size < R.n) list.push(...m.values()); else mode = "pack";
+  }
+  if (mode === "pack") {
+    const byRep = new Map();
+    for (let i = 0; i < R.n; i++) { if (!byRep.has(R.rep[i])) byRep.set(R.rep[i], []); byRep.get(R.rep[i]).push(i); }
+    for (const [rep, idx] of byRep) {
+      idx.sort((a, b) => R.ts[a] - R.ts[b]);
+      packIntervals(idx, i => R.ts[i], i => R.end[i]).forEach((row, j) => list.push({key: null, label: `row ${j}`, rep, idx: row}));
+    }
+  }
+  R.traj = new Int32Array(R.n).fill(-1); R.turn = new Int32Array(R.n); R.bk = new Array(R.n).fill("");
+  const wins = Object.values(run.windows || {});
+  const firstStepStart = wins.length ? Math.min(...wins.map(w => w[0])) : -Infinity;
+  const testWins = wins.filter(w => w[2] - w[1] > 5);
+  list.forEach((t, j) => {
+    t.idx.sort((a, b) => R.ts[a] - R.ts[b]);
+    t.a = R.ts[t.idx[0]]; t.b = Math.max(...t.idx.map(i => R.end[i]));
+    t.id = j; t.n = t.idx.length;
+    t.kind = (t.a < firstStepStart - 1 || testWins.some(w => t.a >= w[1] - 1 && t.a <= w[2] + 1)) ? "val" : "";
+    t.idx.forEach((i, k) => { R.traj[i] = j; R.turn[i] = k; });
+  });
+  // Distinguish initial warmup burst (first wv=0 training wave right after step 1 start, before a >30 s start gap)
+  if (R.bt && firstStepStart > -Infinity) {
+    const w0 = list.filter(t => !t.kind && R.bt[t.idx[0]] === 0 && t.a >= firstStepStart - 1).sort((p, q) => p.a - q.a);
+    let cut = w0.length;
+    for (let i = 1; i < w0.length; i++) if (w0[i].a - w0[i - 1].a > 30) { cut = i; break; }
+    if (cut > 0 && cut < w0.length) for (let i = 0; i < cut; i++) w0[i].kind = "warmup";
+    else if (w0.length >= 256) for (const t of w0) t.kind = "warmup";
+  }
+  for (const t of list) if (t.kind) for (const i of t.idx) R.bk[i] = t.kind;
+  const byRep = new Map();
+  for (const t of list) { if (!byRep.has(t.rep)) byRep.set(t.rep, []); byRep.get(t.rep).push(t); }
+  for (const ts of byRep.values()) ts.sort((p, q) => p.a - q.a);
+  return (run._T = {mode, list, byRep});
+}
+// ---- agent-side spans (tool / sandbox / setup / reward), drawn in the gaps between model turns ----
+const AGENT_SPEC = {tool: ["--text2", 0.5], sandbox: ["--s4", 0.9], setup: ["--s5", 0.85], reward: ["--s6", 0.85]};
+function agentColor(name) { const [v, a] = AGENT_SPEC[name] || ["--muted", 0.7]; return rgba(UI[v.slice(2)] || UI.muted, a); }
+function agentTab(run) {
+  if (run._A !== undefined) return run._A;
+  const q = run.agent_spans;
+  if (!q || !q.n) return (run._A = null);
+  const A = {n: q.n, ts: Float64Array.from(q.ts), dur: Float64Array.from(q.dur), name: q.name, names: q.name_names, sid: q.sid, sids: q.sid_names,
+    tool: q.tool, tools: q.tool_names, status: q.status, statuses: q.status_names, turn: q.turn, bySid: new Map()};
+  for (let i = 0; i < A.n; i++) { const k = A.sids[A.sid[i]]; if (!A.bySid.has(k)) A.bySid.set(k, []); A.bySid.get(k).push(i); }
+  for (const v of A.bySid.values()) v.sort((p, q2) => A.ts[p] - A.ts[q2]);
+  return (run._A = A);
+}
+function mergeAgent(run, src) {
+  if (!src || !src.n) return;
+  const dst = run.agent_spans || (run.agent_spans = {n: 0, ts: [], dur: [], turn: [], name: [], sid: [], tool: [], status: [], name_names: [], sid_names: [], tool_names: [], status_names: []});
+  for (const k of ["ts", "dur", "turn"]) for (const v of src[k]) dst[k].push(v);
+  for (const [key, nk] of [["name", "name_names"], ["sid", "sid_names"], ["tool", "tool_names"], ["status", "status_names"]]) {
+    const idx = dst["_" + nk] || (dst["_" + nk] = new Map(dst[nk].map((n, i) => [n, i])));
+    for (const c of src[key]) {
+      if (c < 0) { dst[key].push(-1); continue; }
+      const name = src[nk][c]; let j = idx.get(name);
+      if (j === undefined) { j = dst[nk].length; dst[nk].push(name); idx.set(name, j); }
+      dst[key].push(j);
+    }
+  }
+  dst.n += src.n; run._A = undefined;
+}
+function drawAgentSpans(lane, y, h) {
+  const A = lane.run ? agentTab(lane.run) : agentTab(TL.run);
+  if (!A || !lane.trajs) return;
+  const ctx = TL.ctx, off = lane.off || 0, lo = TL.t0 + off, hi = TL.t1 + off;
+  for (const t of lane.trajs) {
+    const ids = t.key && A.bySid.get(t.key); if (!ids) continue;
+    for (const i of ids) {
+      const a = A.ts[i], e = a + A.dur[i];
+      if (e < lo || a > hi) continue;
+      const nm = A.names[A.name[i]], x0 = tlX(a - off), x1 = Math.max(tlX(e - off), x0 + 1);
+      const inset = nm === "tool" ? 1 : 0;
+      ctx.fillStyle = agentColor(nm); ctx.fillRect(x0, y + inset, x1 - x0, Math.max(2, h - 2 - 2 * inset));
+      if (nm === "tool" && A.statuses[A.status[i]] && A.statuses[A.status[i]] !== "ok") { ctx.fillStyle = UI.s8; ctx.fillRect(x0, y + h - 3, x1 - x0, 2); }
+    }
+  }
+}
+function agentHit(run, lane, t, tol) {
+  const A = agentTab(lane.run || run);
+  if (!A || !lane.trajs) return null;
+  for (const tr of lane.trajs) {
+    const ids = tr.key && A.bySid.get(tr.key); if (!ids) continue;
+    for (const i of ids) {
+      if (t >= A.ts[i] - tol && t <= A.ts[i] + A.dur[i] + tol) {
+        const nm = A.names[A.name[i]];
+        return `<b>${esc(nm)}${nm === "tool" ? ": " + esc(A.tools[A.tool[i]] ?? "?") : ""}</b>${A.turn[i] != null ? ` (turn ${A.turn[i]})` : ""}\n` +
+          `${fmtNum(A.ts[i])} → ${fmtNum(A.ts[i] + A.dur[i])} s = ${fmtDur(A.dur[i])} [M VERL_TIMELINE agent span]` +
+          (A.status[i] >= 0 ? `\nstatus ${esc(A.statuses[A.status[i]])}` : "") + `\ntrajectory ${esc(tr.key)}`;
+      }
+    }
+  }
+  return null;
+}
+function makeLane(trajs, R) {
+  const idx = [];
+  for (const t of trajs) idx.push(...t.idx);
+  idx.sort((a, b) => R.ts[a] - R.ts[b]);
+  const starts = new Float64Array(idx.length);
+  let maxDur = 0;
+  idx.forEach((i, k) => { starts[k] = R.ts[i]; maxDur = Math.max(maxDur, R.dur[i]); });
+  return {idx: Int32Array.from(idx), starts, maxDur, trajs};
+}
+function stepWindowOf(run, step) { const w = run.windows[step]; return w ? [w[0], w[2]] : null; }
+function batchOf(R, t) {
+  const b = R.bt && isNum(R.bt[t.idx[0]]) ? R.bt[t.idx[0]] : null;
+  if (t.kind === "val") return `val:${b ?? ""}`;
+  if (t.kind === "warmup") return `warmup:${b ?? 0}`;
+  return b;
+}
+function batchOrder(k) {
+  if (k == null) return 1e12;
+  if (typeof k === "string") {
+    const [kind, num] = k.split(":"), v = num === "" ? 0 : +num;
+    if (kind === "val") return v === 0 ? -1 : v + 0.5;
+    if (kind === "warmup") return v - 0.2;
+  }
+  return +k;
+}
+function groupByBatch(R, ts) {  // [[batch, trajectories sorted by start]] in batch order (no batch last)
+  const g = new Map();
+  for (const t of ts) { const b = batchOf(R, t); if (!g.has(b)) g.set(b, []); g.get(b).push(t); }
+  return [...g.entries()].sort((p, q) => batchOrder(p[0]) - batchOrder(q[0])).map(([b, xs]) => [b, xs.sort((p, q) => p.a - q.a)]);
+}
+function sepLane(b, n) {  // thin separator lane naming a batch group
+  let label;
+  if (b == null) label = `no batch · ${n} traj`;
+  else if (typeof b === "string" && b.startsWith("val:")) label = `validation (wv ${b.slice(4) || "?"}) · ${n} traj`;
+  else if (typeof b === "string" && b.startsWith("warmup:")) label = `warmup (wv ${b.slice(7)}) · ${n} traj`;
+  else label = `batch wv ${b} · ${n} traj`;
+  return {sep: true, batch: b, label, idx: new Int32Array(0), starts: new Float64Array(0), maxDur: 0, trajs: []};
+}
+function trajLanes(run, rep, win, oneRow) {
+  const T = trajectories(run), R = reqs(run);
+  let ts = T.byRep.get(rep) || [];
+  if (win) ts = ts.filter(t => t.b >= win[0] && t.a <= win[1]);
+  const pack = xs => (oneRow || T.mode === "pack" ? xs.map(t => [t]) : packIntervals(xs, t => t.a, t => t.b));
+  if (TL.groupBatch && R.bt && T.mode !== "pack") {  // trajectories of the same batch on adjacent rows
+    const out = [];
+    for (const [b, xs] of groupByBatch(R, ts)) { out.push(sepLane(b, xs.length)); for (const r of pack(xs)) out.push(makeLane(r, R)); }
+    return out;
+  }
+  return pack(ts).map(r => makeLane(r, R));
+}
+function versionColor(wv) { return isNum(wv) ? `hsl(${(140 + wv * 67) % 360},55%,40%)` : "#999"; }  // wv 0 = green, never the gate red
+function abortPattern(ctx) {
+  if (TL._abortPat && TL._abortPatColor === UI.s8) return TL._abortPat;
+  const c = document.createElement("canvas"); c.width = c.height = 6;
+  const g = c.getContext("2d"); g.strokeStyle = UI.s8; g.lineWidth = 1.6;
+  g.beginPath(); g.moveTo(-1, 7); g.lineTo(7, -1); g.moveTo(5, 7); g.lineTo(7, 5); g.moveTo(-1, 1); g.lineTo(1, -1); g.stroke();
+  TL._abortPat = ctx.createPattern(c, "repeat"); TL._abortPatColor = UI.s8;
+  return TL._abortPat;
+}
+function drawAbortBlock(ctx, x, y, w, h) {
+  ctx.fillStyle = rgba(UI.s8, 0.22); ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = abortPattern(ctx); ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = UI.s8; ctx.fillRect(x, y, w, Math.min(2, h));
+}
+function batchColor(b, kind) {  // categorical colour of a batch (val = purple, warmup = teal, train = golden-angle hues)
+  const dark = getComputedStyle(document.documentElement).colorScheme.includes("dark");
+  const k = kind || (typeof b === "string" ? b.split(":")[0] : "");
+  if (k === "val") return dark ? "#a78bfa" : "#7c3aed";
+  if (k === "warmup") return dark ? "#2dd4bf" : "#0d9488";
+  if (!isNum(b)) return UI.muted;
+  return `hsl(${(b * 137.508 + 210) % 360},${dark ? 55 : 62}%,${dark ? 58 : 50}%)`;
+}
+function colorByBatch(R) { return TL.colorBy !== "phase" && R && R.bt; }
+function drawSepLane(lane, y, h) {
+  const ctx = TL.ctx, c = batchColor(lane.batch);
+  ctx.fillStyle = c; ctx.fillRect(TL.labelW, y + h - 1, TL.width - TL.labelW, 1);
+  ctx.save(); ctx.font = "600 9px system-ui, sans-serif"; ctx.fillStyle = c; ctx.fillText(lane.label, TL.labelW + 4, y + h - 2); ctx.restore();
+}
+function drawTurnLane(lane, y, h, R) {
+  if (lane.sep) { drawSepLane(lane, y, h); return; }
+  R = lane.R || R;
+  const ctx = TL.ctx, n = lane.idx.length, off = lane.off || 0;
+  if (!n) return;
+  const X = t => tlX(t - off), byBatch = colorByBatch(R);
+  drawAgentSpans(lane, y, h);
+  let i = Math.max(0, lowerBound(lane.starts, TL.t0 + off - lane.maxDur) - 1);
+  let lastPx = -1e9;
+  const mid = y + h / 2;
+  for (; i < n && lane.starts[i] <= TL.t1 + off; i++) {
+    const r = lane.idx[i], a = R.ts[r], e = R.end[r];
+    if (e < TL.t0 + off) continue;
+    if (i > 0 && R.traj[lane.idx[i - 1]] === R.traj[r]) {  // tool / env gap between two turns of a trajectory
+      const pe = R.end[lane.idx[i - 1]], gx0 = X(pe), gx1 = X(a);
+      if (gx1 - gx0 > 1) { ctx.fillStyle = TURN_COLORS.gap; ctx.fillRect(gx0, mid, gx1 - gx0, 1); }
+    }
+    const x0 = X(a), x3 = X(e);
+    // sub-pixel turns that land on an already drawn pixel (aborted turns are always drawn: they are short and rare)
+    if (x3 < lastPx + 1 && x3 - x0 < 1 && R.stop[r] !== R.abortCode) continue;
+    const admit = R.admit[r] || 0, first = Math.max(R.first[r] || 0, admit);
+    const x1 = X(a + admit), x2 = X(a + first), aborted = R.stop[r] === R.abortCode;
+    const bh = h >= 7 ? h - 2 : h;
+    if (aborted) {  // aborted by a weight sync: red-hatched "aborted" block in both colour modes
+      drawAbortBlock(ctx, x0, y, Math.max(1, x3 - x0), bh);
+      if (byBatch && h >= 7) { ctx.fillStyle = batchColor(R.bt[r], R.bk && R.bk[r]); ctx.fillRect(x0, y + bh, Math.max(1, x3 - x0), 2); }
+    } else if (byBatch) {  // phase blocks: gate wait (red), prefill (amber), decode = batch colour
+      const bc = batchColor(R.bt[r], R.bk && R.bk[r]);
+      if (x3 - x0 < 1.5) { ctx.fillStyle = bc; ctx.fillRect(x0, y, 1, bh); }
+      else {
+        if (x1 - x0 >= 0.5) { ctx.fillStyle = TURN_COLORS.gate; ctx.fillRect(x0, y, x1 - x0, bh); }
+        if (x2 - x1 >= 0.5) { ctx.fillStyle = TURN_COLORS.prefill; ctx.fillRect(x1, y, x2 - x1, bh); }
+        ctx.fillStyle = bc; ctx.fillRect(x2, y, Math.max(1, x3 - x2), bh);
+      }
+      if (h >= 7) { ctx.fillStyle = bc; ctx.fillRect(x0, y + bh, Math.max(1, x3 - x0), 2); }
+    } else {
+      if (x3 - x0 < 1.5) { ctx.fillStyle = aborted ? TURN_COLORS.abortMark : TURN_COLORS.decode; ctx.fillRect(x0, y, 1, bh); }
+      else {
+        if (x1 - x0 >= 0.5) { ctx.fillStyle = TURN_COLORS.gate; ctx.fillRect(x0, y, x1 - x0, bh); }
+        if (x2 - x1 >= 0.5) { ctx.fillStyle = TURN_COLORS.prefill; ctx.fillRect(x1, y, x2 - x1, bh); }
+        ctx.fillStyle = aborted ? TURN_COLORS.aborted : TURN_COLORS.decode; ctx.fillRect(x2, y, Math.max(1, x3 - x2), bh);
+        if (aborted) { ctx.fillStyle = TURN_COLORS.abortMark; ctx.fillRect(x0, y, x3 - x0, 2); }
+      }
+      if (h >= 7) { ctx.fillStyle = versionColor(R.wv[r]); ctx.fillRect(x0, y + bh, Math.max(1, x3 - x0), 2); }
+    }
+    lastPx = x3;
+  }
+}
+function turnTip(run, R, r) {
+  const t = trajectories(run).list[R.traj[r]] || {n: 1};
+  const dec = R.dur[r] - Math.max(R.first[r] || 0, R.admit[r] || 0), out = R.out[r];
+  const lines = [
+    `<b>turn ${R.turn[r] + 1} of ${t.n}</b> — replica ${R.rep[r]}`,
+    t.key ? `trajectory ${esc(t.key)}` : `(no sid/rid grouping: ${esc(t.label || "packed row")})`,
+    `${fmtNum(R.ts[r])} → ${fmtNum(R.end[r])} s = ${fmtDur(R.dur[r])} [M request span]`,
+    `gate wait ${fmtDur(R.admit[r])} [M args.admit] · TTFT ${fmtDur(R.first[r])} [M args.first] · decode ${fmtDur(dec)} [D]`,
+    `in ${fmtNum(R.inp[r], "in_tok")} tok · out ${fmtNum(out, "out_tok")} tok [M]` + (R.cached && isNum(R.cached[r]) ? ` · cached ${fmtNum(R.cached[r], "cached_tok")} (${(100 * R.cached[r] / Math.max(1, R.inp[r])).toFixed(1)}%) [M]` : ""),
+    `decode ${out > 1 && dec > 1e-3 ? fmtNum((out - 1) / dec) : "–"} tok/s [D (out−1)/(dur−first)]`,
+    `stop ${esc(R.stopNames[R.stop[r]] ?? "–")}${R.stop[r] === R.abortCode ? " (aborted by a weight sync, resumed)" : ""} · weights wv ${isNum(R.wv[r]) ? R.wv[r] : "–"} [M args.wv]`,
+  ];
+  if (R.bt) lines.push(`batch: wv ${isNum(R.bt[r]) ? R.bt[r] : "–"} = weight version of the trajectory's first turn [M]; the consuming training step is not logged (a later step, ≥ wv + 1)`);
+  return lines.join("\n");
+}
+function laneHit(run, lane, t, tol) {
+  if (lane.sep) return `<b>${esc(lane.label)}</b>\nbatch = weight version of each trajectory's first turn (M); the rows below it are this batch's trajectories, sorted by start`;
+  run = lane.run || run; t += lane.off || 0;
+  const R = lane.R || reqs(run), n = lane.idx.length;
+  const ag = agentHit(run, lane, t, tol / 3);
+  if (ag && !(n && (() => { const i = Math.min(n - 1, lowerBound(lane.starts, t)); for (let k = i; k >= 0 && lane.starts[k] >= t - lane.maxDur; k--) if (t >= R.ts[lane.idx[k]] && t <= R.end[lane.idx[k]]) return true; return false; })())) return ag;
+  let i = Math.min(n - 1, lowerBound(lane.starts, t + tol));
+  for (; i >= 0 && lane.starts[i] >= t - lane.maxDur - tol; i--) {
+    const r = lane.idx[i];
+    if (t >= R.ts[r] - tol && t <= R.end[r] + tol) return turnTip(run, R, r);
+    if (i + 1 < n && R.end[r] <= t && R.ts[lane.idx[i + 1]] >= t && R.traj[lane.idx[i + 1]] === R.traj[r]) {
+      const nx = lane.idx[i + 1];
+      return `<b>gap between turns ${R.turn[r] + 1} and ${R.turn[nx] + 1}</b> of trajectory ${esc(trajectories(run).list[R.traj[r]].key ?? "")}\n${fmtDur(R.ts[nx] - R.end[r])} with no request on the server (tool / env / agent time) [D]`;
+    }
+  }
+  return null;
+}
+
+// ---- rows ----
+function tlBuildRows(run) {
+  if (state.view === "compare") return tlBuildCmpRows();
+  return state.view === "traj" ? tlBuildTrajRows(run) : tlBuildTimelineRows(run);
+}
+function layoutRows(rows) {
+  let y = AXIS_H;
+  for (const r of rows) { r.y = y; y += r.h + (r.kind === "turns" && state.view === "traj" ? 1 : 3); }
+  TL.height = y + 4;
+  return rows;
+}
+function tlBuildTimelineRows(run) {
+  const rows = [];
+  const ROW = 18, SUB = 14;
+  rows.push({kind: "steps", label: run.label, h: 16, strong: true});
+  rows.push({kind: "spans", label: "trainer loop (timing_s)", h: ROW, spans: run.loop.map(s => ({...s, d: 0})), src: s => `${s.n}: duration measured (${s.src}); position derived (laid out back from the step's update_weights)`, tagOf: s => s.n === "other" ? "D" : "M"});
+  const sync = run.sync.map(s => ({...s, d: s.n.startsWith("sync.") ? 1 : 0}));
+  if (sync.length) rows.push({kind: "spans", label: "weight sync (driver)", h: ROW + SUB, spans: sync, depthH: [ROW, SUB], src: s => `VERL_TIMELINE trainer/loop ${s.n} span`, tagOf: () => "M"});
+  for (const [lane, spans] of Object.entries(run.ranks)) {
+    const maxD = Math.min(2, Math.max(0, ...spans.map(s => s.d)));
+    rows.push({kind: "spans", label: "trainer " + lane, h: ROW + maxD * SUB, spans: spans.filter(s => s.d <= 2), depthH: [ROW, SUB, SUB], src: s => `VERL_TIMELINE trainer_workers/${lane} ${s.n} span`, tagOf: () => "M"});
+  }
+  for (const [g, hb] of Object.entries(run.hbm)) rows.push({kind: "hbm", label: `HBM max/chip ${g.replace("rollout_replica_", "replica ")}`, h: 26, hbm: hb});
+  const lazy = SERVED && run.info.n_requests > 0;  // turns are fetched per step shard when a replica is expanded
+  const T = run.req.n || lazy ? trajectories(run) : null;
+  const win = TL.stepFilter !== "" ? stepWindowOf(run, TL.stepFilter) : null;
+  for (const rep of run.replicas) {
+    if (TL.repFilter !== "" && String(rep.index) !== TL.repFilter) continue;
+    const maxSeqs = rep.meta.max_num_seqs || Math.max(1, ...rep.conc[1]);
+    const ivs = {paused: rep.ivs.paused || [], gen: rep.ivs.generating || []};
+    rows.push({kind: "conc", label: `replica ${rep.index} in-flight`, h: 18, rep, maxSeqs, ivs, strong: true});
+    if (rep.queue[0].length) rows.push({kind: "queue", label: `replica ${rep.index} queued @gate`, h: 8, rep});
+    rows.push({kind: "spans", label: `replica ${rep.index} server`, h: 14, spans: rep.server.map(s => ({...s, d: 0})), weights: rep.weights, src: s => `VERL_TIMELINE ${rep.group}/server ${s.n} span`, tagOf: () => "M"});
+    if (!T) continue;
+    const nTraj = (T.byRep.get(rep.index) || []).length, open = !!TL.expanded[rep.index];
+    const what = !run.req.n ? "(loaded for the visible window)" : T.mode === "pack" ? "rows (no sid/rid: packed)" : `trajectories by ${T.mode}${lazy ? " (loaded window)" : ""}`;
+    rows.push({kind: "turnhdr", label: `${open ? "[−]" : "[+]"} turns${run.req.n ? ` · ${nTraj} ${T.mode === "pack" ? "rows" : "traj"}` : ""}`, title: `replica ${rep.index} turns: ${run.req.n ? nTraj : ""} ${what}`, h: 14, rep: rep.index});
+    if (open) {
+      const lanes = trajLanes(run, rep.index, win, TL.oneRowPerTraj);
+      rows.push({kind: "turns", label: `${lanes.length} rows`, h: Math.max(1, lanes.length) * TURN_LH, lh: TURN_LH, lanes, rep: rep.index});
+    }
+  }
+  return layoutRows(rows);
+}
+function tlBuildTrajRows(run) {
+  const rows = [{kind: "steps", label: "steps", h: 16}];
+  if (!run.req.n) return layoutRows(rows);
+  const T = trajectories(run), R = reqs(run);
+  const win = TL.trajStep !== "" ? stepWindowOf(run, TL.trajStep) : null;
+  let ts = TL.trajRep === "" ? T.list.slice() : (T.byRep.get(+TL.trajRep) || []).slice();
+  if (win) ts = ts.filter(t => t.b >= win[0] && t.a <= win[1]);
+  const bOf = t => (R.bt && isNum(R.bt[t.idx[0]]) ? R.bt[t.idx[0]] : 1e6);
+  const key = {start: t => t.a, batch: t => bOf(t) * 1e9 + t.a, duration: t => -(t.b - t.a), turns: t => -t.n, replica: t => t.rep * 1e9 + t.a}[TL.trajSort] || (t => t.a);
+  ts.sort((p, q) => key(p) - key(q));
+  if (TL.groupBatch && R.bt && T.mode !== "pack") {  // batch groups (in batch order), the chosen sort within each group
+    const sorted = [];
+    for (const [b, xs] of groupByBatch(R, ts)) {
+      xs.sort((p, q) => key(p) - key(q));
+      sorted.push({sep: sepLane(b, xs.length)}, ...xs);
+    }
+    ts = sorted;
+  }
+  let nTraj = 0;
+  for (const t of ts) {
+    if (t.sep) { rows.push({kind: "turns", label: "", h: 11, lh: 12, lanes: [t.sep], sepRow: true}); continue; }
+    nTraj++;
+    const name = t.key ? t.key.replace(/^session-/, "") : t.label;
+    const bt = R.bt && isNum(R.bt[t.idx[0]]) ? `w${R.bt[t.idx[0]]} ` : "";
+    rows.push({kind: "turns", label: `${bt}r${t.rep} ${name}`, h: TRAJ_LH - 1, lh: TRAJ_LH, lanes: [makeLane([t], R)], rep: t.rep, traj: t});
+  }
+  TL.trajCount = nTraj;
+  return layoutRows(rows);
+}
+function tlX(t) { return TL.labelW + (t - TL.t0) / (TL.t1 - TL.t0) * (TL.width - TL.labelW); }
+function tlT(x) { return TL.t0 + (x - TL.labelW) / (TL.width - TL.labelW) * (TL.t1 - TL.t0); }
+function tlFit() {
+  const run = TL.run, ws = Object.values(run.windows);
+  let a = 0, b = 1;
+  if (run.cmpSpan != null) { TL.t0 = -0.01 * run.cmpSpan - 0.5; TL.t1 = 1.01 * run.cmpSpan + 0.5; return; }
+  if (ws.length) { a = Math.min(...ws.map(w => w[0])); b = Math.max(...ws.map(w => w[2])); }
+  else if (run.req.n) { const R = reqs(run); a = Infinity; b = -Infinity; for (let i = 0; i < R.n; i++) { a = Math.min(a, R.ts[i]); b = Math.max(b, R.end[i]); } }
+  const pad = (b - a) * 0.01 + 0.1;
+  TL.t0 = a - pad; TL.t1 = b + pad;
+}
+function stepOptions(run, sel) { return `<option value="">all</option>` + run.steps.filter(s => run.windows[s.step]).map(s => `<option${String(s.step) === String(sel) ? " selected" : ""}>${s.step}</option>`).join(""); }
+function batchLegend(run) {
+  const R = run && run.req && run.req.n ? reqs(run) : null;
+  if (!R || !R.bt) return "";
+  const hasVal = R.bk && R.bk.includes("val"), hasWarmup = R.bk && R.bk.includes("warmup");
+  const seen = new Set(); for (let i = 0; i < R.n; i++) if (isNum(R.bt[i]) && (!R.bk || !R.bk[i])) seen.add(R.bt[i]);
+  const bs = [...seen].sort((p, q) => p - q), shown = bs.length > 24 ? bs.filter((_, i) => i % Math.ceil(bs.length / 24) === 0) : bs;
+  const special = (hasVal ? `<span><i style="background:${batchColor(0, "val")}"></i>validation</span>` : "") +
+    (hasWarmup ? `<span><i style="background:${batchColor(0, "warmup")}"></i>warmup (wv 0)</span>` : "");
+  return `<div class="legend" id="batch-legend">${special}${shown.map(b => `<span${tipAttr(run.batch_doc || "")}><i style="background:${batchColor(b)}"></i>batch wv ${b}</span>`).join("")}${bs.length > shown.length ? `<span>… ${bs.length} batches loaded</span>` : ""}</div>` +
+    `<div class="legend-note">Colour = batch (purple = validation, teal = warmup, other hues = training batch by first-turn weight version). Each turn is drawn as full-height phase blocks: gate wait (red), prefill/TTFT (amber), and decode in the batch colour (plus a thin batch-colour underline). Turns aborted by a weight sync (stop=abort) are red-hatched blocks in both colour modes.</div>`;
+}
+function colorToggle() {
+  return `colour by: <span class="tabs"><button data-cb="batch" class="${TL.colorBy !== "phase" ? "on" : ""}">batch</button><button data-cb="phase" class="${TL.colorBy === "phase" ? "on" : ""}">phase</button></span>`;
+}
+function updateBatchLegend(run) {
+  if (run && run.cmpSpan != null) run = RUNS[state.a];  // compare waterfall: batches are aligned, show A's
+  const el = document.getElementById("batch-legend-box"); if (el) el.innerHTML = TL.colorBy === "phase" ? "" : batchLegend(run);
+}
+function turnLegend() {
+  return `<span><i style="background:${agentColor("tool")}"></i>tool call (agent span; red underline = tool error)</span><span><i style="background:${agentColor("sandbox")}"></i>sandbox startup</span><span><i style="background:${agentColor("setup")}"></i>env setup</span><span><i style="background:${agentColor("reward")}"></i>reward</span>`;
+}
+function turnLegendPhases() {
+  return `<span><i style="background:${TURN_COLORS.gate}"></i>turn: gate wait</span><span><i style="background:${TURN_COLORS.prefill}"></i>prefill / TTFT</span><span><i style="background:${TURN_COLORS.decode}"></i>decode</span><span><i style="background:repeating-linear-gradient(45deg,${UI.s8} 0 2px,${rgba(UI.s8, 0.22)} 2px 4px);border-top:2px solid ${UI.s8}"></i>turn aborted by a weight sync (stop=abort)</span><span><i style="background:${versionColor(1)}"></i>underline = weight version (wv)</span><span><i style="background:${TURN_COLORS.gap};height:2px"></i>gap between turns (tool/env)</span>`;
+}
+function renderTimeline() {
+  const run = RUNS[state.run];
+  let h = `<h2>Timeline</h2><p class="sub">Trainer loop, weight sync, trainer rank work and every rollout replica on one wall-clock axis (seconds from the first step's start). Wheel = zoom, drag = pan, shift+wheel or the scrollbar = scroll rows, double-click = fit. Click a "▸ replica … turns" label to show every turn of that replica.</p>`;
+  h += `<details><summary>About this view</summary><ul>
+    <li><b>steps</b>: step windows (start → next start); grey = testing/validation after the step.</li>
+    <li><b>trainer loop</b>: verl phases rebuilt from <code>timing_s/*</code> (durations measured, positions derived). <b>gen</b> = trainer waiting for rollouts.</li>
+    <li><b>weight sync (driver)</b>: the plugin's <code>update_weights</code> span and its <code>sync.*</code> phases (measured). With the async sync it overlaps the next step.</li>
+    <li><b>trainer rankN</b>: what the trainer rank runs on its chips (update_actor → fwd_bwd/optimizer_step, compute_log_prob, update_weights → gather/bind/d2h).</li>
+    <li><b>replica in-flight</b>: heat strip of admitted requests in the engine (darker = more, relative to max_num_seqs); orange = paused for a weight sync; light grey hatch = idle bubble (no request). <b>queued @gate</b>: requests parked at the closed submission gate. <b>server</b>: drain / paused / rpc.* spans; green ticks = new weight version (wv).</li>
+    <li><b>replica turns</b> (expand): every request (turn) as a block from submit to finish: gate wait, prefill (to the first token), decode. Rows are trajectories (requests grouped by <code>sid</code>, else <code>rid</code>); trajectories that do not overlap in time share a row unless "one row per trajectory" is on. Without sid/rid the requests are packed into non-overlapping rows. Thin grey lines join the turns of a trajectory (time between turns: tool / env / agent).</li></ul></details>`;
+  const leg = ["gen", "old_log_prob", "ref", "adv", "update_actor", "update_weights", "update_weights.wait_prev", "update_weights.uncovered", "other", "fwd_bwd", "optimizer_step", "compute_log_prob", "sync.p2p_transfer", "sync.sampler_install", "drain", "paused", "rpc.*"].map(n => `<span><i style="background:${colorFor(n === "rpc.*" ? "rpc.x" : n)}"></i>${n}</span>`).join("") +
+    `<span><i style="background:linear-gradient(90deg,${rgba(UI.s1, 0.12)},${UI.s1})"></i>in-flight requests, darker = more (vs max_num_seqs)</span><span><i style="background:${UI.grid}"></i>idle bubble (no request)</span><span><i style="background:${UI.s8}"></i>queued at the closed admit gate</span>${turnLegendPhases()}${turnLegend()}`;
+  h += `<section><div class="panel"><div class="tl-wrap" id="tl-scroll"><canvas id="tl"></canvas><div id="tl-spacer"></div></div>
+    <div class="readout" id="tl-win"></div>
+    <div class="gantt-toolbar"><button id="tl-fit">fit (0)</button><button id="tl-steady">summary range</button> zoom to step <select id="tl-step">${stepOptions(run, "")}</select> <span class="tag">keys: w/s zoom (or Ctrl+wheel), a/d pan, 0 fit; wheel scrolls</span></div>
+    <div class="gantt-toolbar">turns: <button id="tl-expand">${run.replicas.every(r => TL.expanded[r.index]) ? "collapse all" : "expand all"}</button> replica <select id="tl-rep"><option value="">all</option>${run.replicas.map(r => `<option${String(r.index) === TL.repFilter ? " selected" : ""}>${r.index}</option>`).join("")}</select> only trajectories in step <select id="tl-tstep">${stepOptions(run, TL.stepFilter)}</select> <label><input type="checkbox" id="tl-onerow"${TL.oneRowPerTraj ? " checked" : ""}> one row per trajectory</label> <label${tipAttr("rows of the same batch (first-turn weight version) next to each other, sorted by start within a batch")}><input type="checkbox" class="grp-batch"${TL.groupBatch ? " checked" : ""}> group by batch</label> ${colorToggle()}</div>
+    <div id="batch-legend-box"></div><div class="legend">${leg}</div></div></section><div id="tl-acct"></div>`;
+  if (!run.info.has_timeline) h = `<div class="warn">No VERL_TIMELINE update_weights anchors in this log: steps cannot be placed on the wall clock.</div>` + h;
+  return h;
+}
+function renderTraj() {
+  const run = RUNS[state.run];
+  if (SERVED && !run._trajInit) {  // live runs: start on the latest finished step instead of loading every shard
+    run._trajInit = true;
+    const ks = Object.keys(run.windows).map(Number).sort((p, q) => p - q);
+    if (ks.length && TL.trajStep === "") TL.trajStep = String(ks[ks.length - 1]);
+  }
+  let h = `<h2>Trajectories</h2><p class="sub">Waterfall of trajectories: one row each, every turn (request) a block from submit to finish (gate wait, prefill, decode), thin lines = time between turns. Wheel = scroll, w/s or Ctrl+wheel = zoom, drag or a/d = pan.</p>`;
+  if (!run.req.n && !(SERVED && run.info.n_requests)) return h + `<div class="warn">No request spans in this log.</div>`;
+  const T = trajectories(run);
+  if (SERVED) h += `<p class="sub">Live run: turns are fetched per step shard for the visible window / chosen step.</p>`;
+  if (T.mode === "pack" && run.req.n) h += `<div class="warn">Requests carry no <code>sid</code> / <code>rid</code> that groups them: rows are requests packed greedily into non-overlapping rows per replica, not trajectories.</div>`;
+  h += `<section><div class="panel"><div class="gantt-toolbar">replica <select id="tj-rep"><option value="">all</option>${run.replicas.map(r => `<option${String(r.index) === TL.trajRep ? " selected" : ""}>${r.index}</option>`).join("")}</select> step <select id="tj-step">${stepOptions(run, TL.trajStep)}</select> sort <select id="tj-sort">${["start", "batch", "duration", "turns", "replica"].map(k => `<option${k === TL.trajSort ? " selected" : ""}>${k}</option>`).join("")}</select> <label${tipAttr("rows of the same batch (first-turn weight version) next to each other; the sort applies within each batch")}><input type="checkbox" class="grp-batch"${TL.groupBatch ? " checked" : ""}> group by batch</label> <button id="tl-fit">fit (0)</button> <span id="tj-count" class="tag"></span> ${colorToggle()} <span class="tag">keys: w/s zoom, a/d pan, 0 fit</span></div>
+    <div class="tl-wrap" id="tl-scroll"><canvas id="tl"></canvas><div id="tl-spacer"></div></div>
+    <div class="readout" id="tl-win"></div><div id="batch-legend-box"></div><div class="legend">${turnLegendPhases()}${turnLegend()}</div></div></section>`;
+  h += `<div id="tj-summary">${trajSummary(run)}</div>` + agentBreakdown(run);
+  return h;
+}
+const AGENT_ROWS = [
+  ["total", "trajectory", "trajectory span (M)"], ["sandbox", "sandbox startup", "sandbox span: pod startup / acquire (M)"],
+  ["setup", "env setup", "setup span (M)"], ["model", "model calls", "sum of model spans: LLM calls as the agent sees them (M)"],
+  ["server", "  of which on the rollout server", "sum of the trajectory's request spans on the replicas (M)"],
+  ["tool", "tool calls", "sum of tool spans (M)"], ["overhead", "agent overhead", "agent loop − model − tool: agent-side time between model calls that is not a tool call (D)"],
+  ["reward", "reward", "reward span (M)"], ["other", "other", "trajectory − sandbox − setup − agent loop − reward (D)"],
+];
+function agentBreakdown(run) {
+  const ag = run.agent;
+  let h = `<section><h2>Where trajectory time goes (agent spans)</h2>`;
+  if (!ag || !ag.cols || !ag.cols.sid.length) return h + `<p class="sub">${ag ? `No finished trajectory with agent spans yet (${ag.in_progress || 0} in progress).` : "This log has no agent-side spans (VERL_TIMELINE group \"agent\"): only the rollout-server view is available."}</p></section>`;
+  const c = ag.cols, n = c.sid.length, sumAll = c.total.reduce((p, q) => p + q, 0);
+  h += `<p class="sub">${n} finished trajectories (${ag.in_progress} still running). Model vs tool vs sandbox vs setup vs reward vs agent overhead (time between model calls that is not a tool call).</p>`;
+  h += `<details class="about"><summary>About this panel</summary><ul><li>${esc(ag.doc)}</li></ul></details>`;
+  h += `<div class="panel"><table class="small"><tr><th>component</th><th>p50 s</th><th>p90 s</th><th>sum s</th><th>share of trajectory time</th></tr>`;
+  for (const [k, l, src] of AGENT_ROWS) {
+    const xs = c[k], sm = xs.reduce((p, q) => p + q, 0), tg = /\(D\)/.test(src) ? "D" : "M";
+    h += `<tr><td${tipAttr(src)}>${esc(l)}</td>${cell(quantile(xs, 0.5), "D", "p50 over trajectories of: " + src)}${cell(quantile(xs, 0.9), "D", "p90 over trajectories of: " + src)}${cell(sm, "D", "sum over trajectories of: " + src)}${cell(100 * sm / sumAll, "D", "sum / sum of trajectory spans (%)")}</tr>`;
+  }
+  const mms = c.model.map((v, i) => v - c.server[i]);
+  h += `<tr><td${tipAttr("model − server: time a model call spends outside the rollout server (client / gateway queueing, transport) (D)")}>  model − server</td>${cell(quantile(mms, 0.5), "D", "p50 of model − server")}${cell(quantile(mms, 0.9), "D", "p90 of model − server")}${cell(mms.reduce((p, q) => p + q, 0), "D", "sum of model − server")}${cell(100 * mms.reduce((p, q) => p + q, 0) / sumAll, "D", "share")}</tr>`;
+  const errs = c.n_tool_err.reduce((p, q) => p + q, 0), tools = c.n_tool.reduce((p, q) => p + q, 0);
+  h += `</table><p class="sub">${tools.toLocaleString()} tool calls, ${errs.toLocaleString()} not ok (${(100 * errs / Math.max(1, tools)).toFixed(1)}%); resolved ${c.resolved.filter(v => v === true).length} of ${c.resolved.filter(v => v != null).length} rewarded trajectories.</p></div></section>`;
+  // per step
+  const stat = state.agentStat || "p50";
+  h += `<section><h2>Per step</h2><p class="sub">Trajectories grouped by the step window their trajectory span ends in; ${stat} per component.</p><div class="panel"><div class="gantt-toolbar">statistic <span class="tabs">${["p50", "p90", "sum"].map(k => `<button data-agstat="${k}" class="${k === stat ? "on" : ""}">${k}</button>`).join("")}</span></div><div class="scroll"><table><tr><th>step</th><th>trajectories</th>${AGENT_ROWS.map(([, l, src]) => `<th${tipAttr(src)}>${esc(l.trim())}</th>`).join("")}</tr>`;
+  for (const r of ag.steps) h += `<tr><td>${r.step ?? "before step 1"}</td>${cell(r.n, "D", "finished trajectories", "requests")}${AGENT_ROWS.map(([k, , src]) => cell(r[`${k}_${stat}`], "D", `${stat} over the step's trajectories of: ${src}`)).join("")}</tr>`;
+  h += `</table></div></div></section>`;
+  // sandbox warm-up histogram
+  h += `<section><h2>Sandbox warm-up</h2><p class="sub">Distribution of sandbox startup per trajectory (sandbox span, M): warm pool hits start in about a second, cold starts take much longer.</p><div class="panel">${histSvg(c.sandbox, Math.min(900, innerWidth - 100), 200, "sandbox startup s")}</div></section>`;
+  // slowest trajectories
+  const order = [...c.total.keys()].sort((p, q) => c.total[q] - c.total[p]).slice(0, 30);
+  h += `<section><h2>Per trajectory (slowest 30)</h2><p class="sub">Breakdown of the slowest finished trajectories.</p><div class="panel"><div class="scroll"><table><tr><th>trajectory</th><th>step</th>${AGENT_ROWS.map(([, l, src]) => `<th${tipAttr(src)}>${esc(l.trim())}</th>`).join("")}<th>tools</th><th>tool errors</th><th>resolved</th></tr>`;
+  for (const i of order) h += `<tr><td>${esc(c.sid[i].replace(/^session-/, ""))}</td><td>${c.step[i] ?? "–"}</td>${AGENT_ROWS.map(([k, , src]) => cell(c[k][i], /\(D\)/.test(src) ? "D" : "M", src)).join("")}${cell(c.n_tool[i], "M", "tool spans", "requests")}${cell(c.n_tool_err[i], "D", "tool spans with status != ok", "requests")}<td>${c.resolved[i] == null ? "–" : c.resolved[i] ? "yes" : "no"}</td></tr>`;
+  return h + `</table></div></div></section>`;
+}
+function histSvg(xs, width, height, xl) {
+  const v = xs.filter(x => isNum(x) && x > 0);
+  if (!v.length) return "<p class=sub>no data</p>";
+  const lo = Math.max(0.05, Math.min(...v)), hi = Math.max(...v) * 1.0001, nb = 30;
+  const edges = [...Array(nb + 1).keys()].map(i => lo * Math.pow(hi / lo, i / nb)), cnt = new Array(nb).fill(0);
+  for (const x of v) cnt[Math.min(nb - 1, Math.max(0, Math.floor(Math.log(x / lo) / Math.log(hi / lo) * nb)))]++;
+  const L = 44, B = 28, W = width - L - 10, H = height - B - 6, mx = Math.max(...cnt);
+  let svg = `<svg width="${width}" height="${height}"><line x1="${L}" x2="${L + W}" y1="${6 + H}" y2="${6 + H}" stroke="var(--line)"/>`;
+  cnt.forEach((n, i) => { const x = L + i / nb * W, hh = n / mx * H; svg += `<rect x="${x + 0.5}" y="${6 + H - hh}" width="${W / nb - 1}" height="${hh}" fill="${agentColor("sandbox")}"${tipAttr(`${fmtNum(edges[i])}–${fmtNum(edges[i + 1])} s: ${n} trajectories [D]`)}/>`; });
+  for (const i of [0, 10, 20, 30]) svg += `<text x="${L + i / nb * W}" y="${height - 10}" text-anchor="middle">${fmtNum(edges[i])}</text>`;
+  svg += `<text x="${L - 4}" y="12" text-anchor="end">${mx}</text><text x="${L + W}" y="${height - 1}" text-anchor="end">${esc(xl)} (log scale)</text></svg>`;
+  return svg + `<p class="sub">p50 ${fmtNum(quantile(v, 0.5))} s, p90 ${fmtNum(quantile(v, 0.9))} s, max ${fmtNum(Math.max(...v))} s; ${v.filter(x => x > 5).length} of ${v.length} took over 5 s.</p>`;
+}
+function trajSummary(run) {
+  const T = trajectories(run), R = reqs(run);
+  if (T.mode === "pack" || !T.list.length) return "";
+  const span = T.list.map(t => t.b - t.a), turns = T.list.map(t => t.n);
+  const gen = T.list.map(t => t.idx.reduce((s, i) => s + R.dur[i], 0));
+  const gap = T.list.map((t, j) => span[j] - gen[j]);
+  const row = (l, xs, src, key) => `<tr><td${tipAttr(src)}>${l}</td>${[0.5, 0.9, 1].map(q => cell(quantile(xs, q), "D", `${q === 1 ? "max" : "p" + q * 100} over ${T.list.length} trajectories of: ${src}`, key)).join("")}</tr>`;
+  return `<section><h2>Per trajectory (${T.list.length}, grouped by ${T.mode})</h2><p class="sub">Quantiles over the trajectories of the turns loaded for this view.</p><div class="panel"><table class="small"><tr><th></th><th>p50</th><th>p90</th><th>max</th></tr>` +
+    row("turns", turns, "number of request spans per trajectory", "requests") +
+    row("span s", span, "last turn end − first turn submit") +
+    row("on the server s", gen, "sum of turn (request) durations") +
+    row("between turns s", gap, "span − on the server (tool / env / agent time, plus overlap if turns overlap)") + `</table></div></section>`;
+}
+function bindTraj() {
+  const run = RUNS[state.run];
+  if (!run.req.n && !(SERVED && run.info.n_requests)) return;
+  bindTimeline();
+  if (SERVED && TL.trajStep !== "" && !run._trajZoomed) {
+    run._trajZoomed = true;
+    const w = stepWindowOf(run, TL.trajStep);
+    if (w) { const pad = (w[1] - w[0]) * 0.03; TL.t0 = w[0] - pad; TL.t1 = w[1] + pad; tlDraw(); }
+  }
+  const re = () => { TL.rows = tlBuildRows(run); tlResize(); tlDraw(); updateBatchLegend(run); const c = document.getElementById("tj-count"); if (c) c.textContent = `${TL.trajCount} rows`; };
+  document.getElementById("tj-rep").onchange = ev => { TL.trajRep = ev.target.value; re(); };
+  for (const btn of document.querySelectorAll("button[data-agstat]")) btn.onclick = () => { state.agentStat = btn.dataset.agstat; render(); };
+  document.getElementById("tj-sort").onchange = ev => { TL.trajSort = ev.target.value; re(); };
+  document.getElementById("tj-step").onchange = ev => {
+    TL.trajStep = ev.target.value;
+    const w = stepWindowOf(run, TL.trajStep);
+    if (w) { const pad = (w[1] - w[0]) * 0.03; TL.t0 = w[0] - pad; TL.t1 = w[1] + pad; }
+    re();
+  };
+  re();
+}
+function tlResize() {
+  const c = TL.canvas, sc = document.getElementById("tl-scroll"), sp = document.getElementById("tl-spacer");
+  TL.viewH = Math.min(TL.height, Math.max(300, Math.floor(window.innerHeight * 0.78)));
+  c.width = TL.width * TL.dpr; c.height = TL.viewH * TL.dpr; c.style.width = TL.width + "px"; c.style.height = TL.viewH + "px";
+  sp.style.height = Math.max(0, TL.height - TL.viewH) + "px";
+  sc.style.maxHeight = TL.viewH + 2 + "px";
+  TL.scrollY = Math.min(sc.scrollTop, Math.max(0, TL.height - TL.viewH));
+}
+function bindTimeline(runArg) {
+  const run = runArg || RUNS[state.run];
+  TL.run = run; TL.rows = tlBuildRows(run);
+  if (TL.lastRun !== run) {
+    tlFit(); TL.lastRun = run; TL.expanded = {};
+    if (state.zoom) [TL.t0, TL.t1] = state.zoom;
+    if (state.expandAll) { for (const r of run.replicas) TL.expanded[r.index] = true; TL.rows = tlBuildRows(run); }
+  }
+  const c = document.getElementById("tl"), sc = document.getElementById("tl-scroll");
+  TL.canvas = c; TL.ctx = c.getContext("2d"); TL.dpr = window.devicePixelRatio || 1;
+  TL.width = Math.max(600, sc.clientWidth - 2);
+  tlResize();
+  tlDraw();
+  sc.onscroll = () => { TL.scrollY = Math.min(sc.scrollTop, Math.max(0, TL.height - TL.viewH)); tlDraw(); };
+  c.onwheel = ev => {
+    if (!ev.ctrlKey && !ev.metaKey) return;  // plain wheel scrolls vertically; Ctrl/Cmd+wheel (or w/s) zooms
+    ev.preventDefault();
+    const t = tlT(ev.offsetX), f = Math.exp((ev.deltaY || ev.deltaX) * 0.0015);
+    TL.t0 = t - (t - TL.t0) * f; TL.t1 = t + (TL.t1 - t) * f; tlDraw();
+  };
+  c.onmousedown = ev => { TL.drag = {x: ev.clientX, t0: TL.t0, t1: TL.t1, moved: false}; };
+  window.onmouseup = () => { setTimeout(() => { TL.drag = null; }, 0); };
+  c.onmousemove = ev => {
+    if (TL.drag) {
+      if (Math.abs(ev.clientX - TL.drag.x) > 2) TL.drag.moved = true;
+      const dt = (ev.clientX - TL.drag.x) / (TL.width - TL.labelW) * (TL.drag.t1 - TL.drag.t0);
+      TL.t0 = TL.drag.t0 - dt; TL.t1 = TL.drag.t1 - dt; tlDraw(); hideTip(); return;
+    }
+    const hit = tlHit(ev.offsetX, ev.offsetY);
+    if (hit) showTip(hit, ev.clientX, ev.clientY); else hideTip();
+    TL.cursor = ev.offsetX >= TL.labelW ? tlT(ev.offsetX) : null; tlAccount();
+  };
+  c.onclick = ev => {
+    if (TL.drag && TL.drag.moved) return;
+    const row = tlRowAt(ev.offsetY);
+    if (row && row.kind === "turnhdr") { TL.expanded[row.rep] = !TL.expanded[row.rep]; TL.rows = tlBuildRows(run); tlResize(); tlDraw(); }
+  };
+  c.onmouseleave = () => { hideTip(); TL.cursor = null; tlAccount(); };
+  document.onkeydown = ev => {  // trellis-style keys: w/s zoom, a/d pan, 0 fit
+    const canvasView = ["timeline", "traj"].includes(state.view) || (state.view === "compare" && state.cmpMode === "traj");
+    if (!canvasView || /input|select|textarea/i.test(ev.target.tagName)) return;
+    const span = TL.t1 - TL.t0, mid = TL.cursor != null ? TL.cursor : (TL.t0 + TL.t1) / 2;
+    if (ev.key === "w" || ev.key === "s") { const f = ev.key === "w" ? 0.7 : 1 / 0.7; TL.t0 = mid - (mid - TL.t0) * f; TL.t1 = mid + (TL.t1 - mid) * f; }
+    else if (ev.key === "a" || ev.key === "d") { const d = (ev.key === "a" ? -0.2 : 0.2) * span; TL.t0 += d; TL.t1 += d; }
+    else if (ev.key === "0") tlFit();
+    else return;
+    tlDraw();
+  };
+  c.ondblclick = () => { tlFit(); tlDraw(); };
+  const on = (id, ev, fn) => { const el = document.getElementById(id); if (el) el[ev] = fn; };
+  const rebuild = () => { TL.rows = tlBuildRows(run); tlResize(); tlDraw(); };
+  on("tl-fit", "onclick", () => { tlFit(); tlDraw(); });
+  on("tl-steady", "onclick", () => {
+    const ws = Object.entries(run.windows).filter(([k]) => inRange(run, +k)).map(([, w]) => w);
+    if (ws.length) { TL.t0 = Math.min(...ws.map(w => w[0])) - 1; TL.t1 = Math.max(...ws.map(w => w[2])) + 1; tlDraw(); }
+  });
+  on("tl-step", "onchange", ev => {
+    const w = run.windows[ev.target.value]; if (!w) return;
+    const pad = (w[2] - w[0]) * 0.03; TL.t0 = w[0] - pad; TL.t1 = w[2] + pad; tlDraw();
+  });
+  on("tl-expand", "onclick", ev => {
+    const all = !run.replicas.every(r => TL.expanded[r.index]);
+    for (const r of run.replicas) TL.expanded[r.index] = all;
+    ev.target.textContent = all ? "collapse all" : "expand all"; rebuild();
+  });
+  on("tl-rep", "onchange", ev => { TL.repFilter = ev.target.value; rebuild(); });
+  on("tl-tstep", "onchange", ev => {
+    TL.stepFilter = ev.target.value;
+    const w = stepWindowOf(run, TL.stepFilter);
+    if (w) { const pad = (w[1] - w[0]) * 0.03; TL.t0 = w[0] - pad; TL.t1 = w[1] + pad; }
+    rebuild();
+  });
+  on("tl-onerow", "onchange", ev => { TL.oneRowPerTraj = ev.target.checked; rebuild(); });
+  for (const cb of document.querySelectorAll("input.grp-batch")) cb.onchange = () => {
+    TL.groupBatch = cb.checked; rebuild();
+    const c = document.getElementById("tj-count"); if (c) c.textContent = `${TL.trajCount} rows`;
+  };
+  for (const btn of document.querySelectorAll("button[data-cb]")) btn.onclick = () => {
+    TL.colorBy = btn.dataset.cb;
+    for (const o of document.querySelectorAll("button[data-cb]")) o.classList.toggle("on", o.dataset.cb === TL.colorBy);
+    updateBatchLegend(TL.run); tlDraw();
+  };
+  updateBatchLegend(TL.run);
+}
+function tlRowAt(offsetY) {  // row under a canvas y (rows are sorted by y)
+  if (offsetY < AXIS_H) return null;
+  const y = offsetY + TL.scrollY, rows = TL.rows;
+  let lo = 0, hi = rows.length - 1;
+  while (lo <= hi) { const m = (lo + hi) >> 1; if (rows[m].y > y) hi = m - 1; else if (rows[m].y + rows[m].h < y) lo = m + 1; else return rows[m]; }
+  return null;
+}
+function tlDraw() {
+  const ctx = TL.ctx, run = TL.run, W = TL.width, L = TL.labelW, H = TL.viewH, sy = TL.scrollY;
+  const t0 = performance.now();
+  ctx.setTransform(TL.dpr, 0, 0, TL.dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  ctx.font = "11px system-ui, sans-serif";
+  const span = TL.t1 - TL.t0, tick = niceStep(span, 10);
+  ctx.fillStyle = UI.text2; ctx.strokeStyle = UI.grid;
+  for (let t = Math.ceil(TL.t0 / tick) * tick; t <= TL.t1; t += tick) {
+    const x = tlX(t); ctx.beginPath(); ctx.moveTo(x, 14); ctx.lineTo(x, H); ctx.stroke();
+    ctx.fillText(fmtTick(t) + "s", x + 2, 11);
+  }
+  ctx.strokeStyle = UI.muted;
+  for (const w of Object.values(run.windows)) { const x = tlX(w[0]); if (x >= L) { ctx.beginPath(); ctx.moveTo(x, 14); ctx.lineTo(x, H); ctx.stroke(); } }
+  // visible rows only (binary search on the sorted row offsets)
+  const rows = TL.rows;
+  let lo = 0, hi = rows.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (rows[m].y + rows[m].h < sy + AXIS_H) lo = m + 1; else hi = m; }
+  ctx.save(); ctx.beginPath(); ctx.rect(0, AXIS_H, W, H - AXIS_H); ctx.clip();
+  ctx.translate(0, -sy);
+  for (let k = lo; k < rows.length && rows[k].y < sy + H; k++) {
+    const r = rows[k];
+    ctx.save(); ctx.beginPath(); ctx.rect(L, r.y, W - L, r.h); ctx.clip();
+    if (r.kind === "steps") tlDrawSteps(r); else if (r.kind === "spans") tlDrawSpans(r);
+    else if (r.kind === "conc") tlDrawConc(r); else if (r.kind === "queue") tlDrawQueue(r); else if (r.kind === "hbm") tlDrawHbm(r);
+    else if (r.kind === "turns") tlDrawTurns(r);
+    ctx.restore();
+    if (r.kind === "turnhdr") { ctx.fillStyle = UI.s1; ctx.textAlign = "right"; ctx.fillText(r.label.length > 40 ? r.label.slice(0, 39) + "…" : r.label, L - 6, r.y + 11); ctx.textAlign = "left"; ctx.fillStyle = UI.grid; ctx.fillRect(L, r.y + 6, W - L, 1); continue; }
+    if (r.kind === "turns" && r.h < 12) { ctx.save(); ctx.font = "9px system-ui, sans-serif"; ctx.fillStyle = UI.text2; ctx.textAlign = "right"; ctx.fillText(r.label.length > 34 ? r.label.slice(0, 33) + "…" : r.label, L - 6, r.y + Math.min(r.h, 9)); ctx.restore(); continue; }
+    ctx.fillStyle = r.strong ? UI.text : UI.text2; ctx.font = r.strong ? "600 11px system-ui, sans-serif" : "11px system-ui, sans-serif";
+    ctx.textAlign = "right"; ctx.fillText(r.label.length > 34 ? r.label.slice(0, 33) + "…" : r.label, L - 6, r.y + Math.min(r.h, 14) - 3); ctx.textAlign = "left"; ctx.font = "11px system-ui, sans-serif";
+  }
+  ctx.restore();
+  TL.lastDrawMs = performance.now() - t0;
+  tlAccount();
+  scheduleShardLoad();
+}
+function tlDrawTurns(r) {
+  const R = reqs(TL.run), sy = TL.scrollY;
+  const first = Math.max(0, Math.floor((sy + AXIS_H - r.y) / r.lh)), last = Math.min(r.lanes.length - 1, Math.ceil((sy + TL.viewH - r.y) / r.lh));
+  for (let j = first; j <= last; j++) drawTurnLane(r.lanes[j], r.y + j * r.lh, r.lh - 1, R);
+}
+function tlDrawSteps(r) {
+  const ctx = TL.ctx, run = TL.run;
+  let i = 0;
+  for (const [k, w] of Object.entries(run.windows)) {
+    const x0 = tlX(w[0]), x1 = tlX(w[1]), x2 = tlX(w[2]);
+    ctx.fillStyle = rgba(UI.s1, i++ % 2 ? 0.1 : 0.2); ctx.fillRect(x0, r.y, Math.max(1, x1 - x0), r.h);
+    ctx.fillStyle = UI.grid; ctx.fillRect(x1, r.y, Math.max(0, x2 - x1), r.h);
+    ctx.fillStyle = UI.text; ctx.font = "600 11px system-ui, sans-serif";
+    if (x1 - x0 > 40) ctx.fillText(`step ${k}`, Math.max(x0, TL.labelW) + 3, r.y + 12);
+    ctx.font = "11px system-ui, sans-serif";
+  }
+}
+function tlDrawSpans(r) {
+  const ctx = TL.ctx, dh = r.depthH || [r.h];
+  for (const s of r.spans) {
+    if (s.b < TL.t0 || s.a > TL.t1) continue;
+    const x0 = tlX(s.a), x1 = Math.max(tlX(s.b), x0 + 1);
+    let y = r.y; for (let d = 0; d < s.d; d++) y += dh[d] || 12;
+    const hh = (dh[s.d] || 12) - 1;
+    ctx.fillStyle = colorFor(s.n); ctx.fillRect(x0, y, x1 - x0, hh);
+    if (x1 - x0 > 30) { ctx.fillStyle = UI.text; ctx.fillText(s.n.replace("sync.", "").slice(0, Math.floor((x1 - x0) / 6)), x0 + 2, y + hh - 3); }
+  }
+  if (r.weights) {
+    ctx.fillStyle = UI.text;
+    for (const [t, wv] of r.weights) { const x = tlX(t); if (x < TL.labelW - 2) continue; ctx.fillRect(x - 1, r.y, 2, r.h); if (TL.t1 - TL.t0 < 400) ctx.fillText("wv" + wv, x + 2, r.y + 10); }
+  }
+}
+function concColor(n, max) {  // in-flight count -> trellis blue ramp, darker = more (log scale: 1-4 requests stay visible)
+  const c = Math.max(0, Math.min(1, Math.log1p(n) / Math.log1p(Math.max(1, max))));
+  return rgba(UI.s1, 0.12 + 0.88 * c);
+}
+function tlDrawConc(r) {
+  const ctx = TL.ctx, [ts, ns] = r.rep.conc, L = TL.labelW, W = TL.width;
+  const px = (TL.t1 - TL.t0) / (W - L);
+  for (let x = L; x < W; x++) {
+    const a = TL.t0 + (x - L) * px, b = a + px;
+    const paused = unionLen(r.ivs.paused, a, b);
+    const m = seriesMean(ts, ns, a, b), mx = seriesMax(ts, ns, a, b);
+    let col;
+    if (paused > 0.5 * px) col = PHASE_COLORS.paused;
+    else if (mx === 0) col = (x % 4 < 2) ? UI.grid : UI.panel;
+    else col = concColor(m, r.maxSeqs);
+    ctx.fillStyle = col; ctx.fillRect(x, r.y, 1, r.h);
+  }
+  // time before the first request / outside the run: leave blank
+}
+function tlDrawQueue(r) {
+  const ctx = TL.ctx, [ts, ns] = r.rep.queue, L = TL.labelW, W = TL.width, px = (TL.t1 - TL.t0) / (W - L);
+  for (let x = L; x < W; x++) {
+    const a = TL.t0 + (x - L) * px, mx = seriesMax(ts, ns, a, a + px);
+    if (mx > 0) { ctx.fillStyle = rgba(UI.s8, Math.min(1, 0.3 + mx / 16)); ctx.fillRect(x, r.y, 1, r.h); }
+  }
+}
+function tlDrawHbm(r) {
+  const ctx = TL.ctx, hb = r.hbm, cap = hb.cap || Math.max(...hb.v);
+  ctx.fillStyle = UI.surface; ctx.fillRect(TL.labelW, r.y, TL.width, r.h);
+  ctx.beginPath(); ctx.strokeStyle = UI.s7;
+  let first = true;
+  const i0 = Math.max(0, lowerBound(hb.t, TL.t0) - 1), i1 = Math.min(hb.t.length, lowerBound(hb.t, TL.t1) + 1);
+  for (let i = i0; i < i1; i++) { const x = tlX(hb.t[i]), y = r.y + r.h - hb.v[i] / cap * r.h; if (first) { ctx.moveTo(x, y); first = false; } else ctx.lineTo(x, y); }
+  ctx.stroke();
+}
+function tlHit(x, y) {
+  const run = TL.run, t = tlT(x);
+  const row = tlRowAt(y);
+  if (!row) return null;
+  if (x < TL.labelW) {
+    if (row.kind === "turnhdr") return esc(row.title) + "\nclick to show / hide every turn of this replica";
+    if (row.traj) return `<b>${esc(row.traj.key || row.traj.label)}</b>\nreplica ${row.traj.rep}, ${row.traj.n} turns, ${fmtNum(row.traj.a)} → ${fmtNum(row.traj.b)} s (${fmtDur(row.traj.b - row.traj.a)}) [D]`;
+    return null;
+  }
+  y += TL.scrollY;
+  const tol = 3 * (TL.t1 - TL.t0) / (TL.width - TL.labelW);
+  const head = `<b>t = ${fmtNum(t)} s</b>\n`;
+  if (row.kind === "turns") {
+    const lane = row.lanes[Math.floor((y - row.y) / row.lh)];
+    return lane ? laneHit(run, lane, t, tol) : null;
+  }
+  if (row.kind === "turnhdr") return null;
+  if (row.kind === "steps") {
+    for (const [k, w] of Object.entries(run.windows)) if (t >= w[0] && t < w[2]) {
+      const s = run.steps.find(s => s.step === +k) || {};
+      return head + `<b>step ${k}</b> [${fmtNum(w[0])}, ${fmtNum(w[1])}] s, next start ${fmtNum(w[2])} s\ntiming_s/step ${fmtDur(s.step_s)} [M], start→next ${fmtDur(s.period_s)} [D]\nposition derived: ends at update_weights start + timing_s/update_weights`;
+    }
+    return null;
+  }
+  if (row.kind === "spans") {
+    const dh = row.depthH || [row.h];
+    let depth = 0, yy = row.y; while (depth < dh.length - 1 && y >= yy + dh[depth]) { yy += dh[depth]; depth++; }
+    let best = null;
+    for (const s of row.spans) if (s.d === depth && t >= s.a - tol && t <= s.b + tol) { if (!best || s.b - s.a < best.b - best.a) best = s; }
+    if (row.weights) for (const [wt, wv] of row.weights) if (Math.abs(wt - t) < tol) return head + `<b>weights installed</b> wv=${esc(wv)} at ${fmtNum(wt)} s [M]\nVERL_TIMELINE ${esc(row.label)} weights instant`;
+    if (!best) return null;
+    const args = best.args ? "\nargs: " + esc(JSON.stringify(best.args)) : "";
+    return head + `<b>${esc(best.n)}</b>${best.s != null ? " (step " + best.s + ")" : ""}\n${fmtNum(best.a)} → ${fmtNum(best.b)} s = ${fmtDur(best.b - best.a)} [${row.tagOf(best)}]\n${esc(row.src(best))}${args}`;
+  }
+  if (row.kind === "conc") {
+    const [ts, ns] = row.rep.conc, px = (TL.t1 - TL.t0) / (TL.width - TL.labelW);
+    const i = lowerBound(ts, t + 1e-9) - 1, n = i >= 0 ? ns[i] : 0;
+    const pz = unionLen(row.ivs.paused, t - px / 2, t + px / 2) > 0;
+    const qi = lowerBound(row.rep.queue[0], t + 1e-9) - 1, q = qi >= 0 ? row.rep.queue[1][qi] : 0;
+    return head + `<b>replica ${row.rep.index}</b>${pz ? " — PAUSED (weight sync)" : n === 0 ? " — idle (bubble)" : ""}\nin-flight (admitted) requests: ${n} of max_num_seqs ${row.maxSeqs} [D]\nqueued at gate: ${q} [D]\nmean in-flight over this pixel: ${fmtNum(seriesMean(ts, ns, t - px / 2, t + px / 2))} [D]\nfrom request spans (submit+admit → end)`;
+  }
+  if (row.kind === "queue") {
+    const [ts, ns] = row.rep.queue, i = lowerBound(ts, t + 1e-9) - 1;
+    return head + `replica ${row.rep.index}: ${i >= 0 ? ns[i] : 0} request(s) parked at the closed submission gate [D]\nfrom request args.admit`;
+  }
+  if (row.kind === "hbm") {
+    const i = Math.max(0, lowerBound(row.hbm.t, t) - 1);
+    return head + `HBM max over local chips: ${fmtNum(row.hbm.v[i])} GiB of ${fmtNum(row.hbm.cap)} [M]\nVERL_TIMELINE ph=C hbm counter (tpu_info)`;
+  }
+  return null;
+}
+function tlAccount() {
+  // accounting of the visible window
+  const run = TL.run, a = Math.max(TL.t0, 0), b = TL.t1, el = document.getElementById("tl-acct"), win = document.getElementById("tl-win");
+  if (win) win.textContent = `view ${fmtNum(TL.t0)} … ${fmtNum(TL.t1)} s (${fmtDur(TL.t1 - TL.t0)} wide); ` + (TL.cursor != null ? `cursor t = ${fmtNum(TL.cursor)} s` : "move the mouse over the chart for the cursor readout") + `; drawn in ${(TL.lastDrawMs || 0).toFixed(1)} ms`;
+  if (!el || b <= a) return;
+  const W = b - a;
+  let h = `<section><h2>Visible window accounting</h2><p class="sub">Busy, paused and idle time of every lane inside the zoomed window.</p><div class="panel"><table class="small"><tr><th>lane</th><th>busy</th><th>busy %</th><th>paused</th><th>idle</th><th>idle %</th></tr>`;
+  for (const [lane, spans] of Object.entries(run.ranks)) {
+    const busy = unionLen(union(spans.filter(s => s.d === 0).map(s => [s.a, s.b])), a, b);
+    h += `<tr><td>trainer ${lane}</td>${cell(busy, "D", "union of top-level trainer_workers spans in the visible window")}${cell(100 * busy / W, "D", "busy / window")}<td>–</td>${cell(W - busy, "D", "window − busy")}${cell(100 * (W - busy) / W, "D", "idle / window")}</tr>`;
+  }
+  const sync = union(run.sync.filter(s => !s.n.startsWith("sync.")).map(s => [s.a, s.b]));
+  const sb = unionLen(sync, a, b);
+  h += `<tr><td>weight sync (driver)</td>${cell(sb, "D", "union of trainer/loop update_weights spans in the window")}${cell(100 * sb / W, "D", "sync / window")}<td>–</td><td>–</td><td>–</td></tr>`;
+  for (const rep of run.replicas) {
+    const gen = unionLen(rep.ivs.generating || [], a, b), pz = unionLen(rep.ivs.paused || [], a, b), idle = W - gen - pz;
+    h += `<tr><td>replica ${rep.index}</td>${cell(gen, "D", "≥1 admitted request in the engine (request spans), minus paused")}${cell(100 * gen / W, "D", "generating / window")}${cell(pz, "D", "server paused spans")}${cell(idle, "D", "window − generating − paused (bubble)")}${cell(100 * idle / W, "D", "idle / window")}</tr>`;
+  }
+  el.innerHTML = h + `</table></div></section>`;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Samplers view
+// ---------------------------------------------------------------------------------------------------------------
+const REPLICA_KEYS = Object.keys(COLS.replica);
+Object.assign(COLS.replica, {
+  tok_s_rep: ["gen tok/s per replica", "D", "total gen tok/s (sum over replicas) / number of replicas"],
+  requests_rep: ["requests per replica", "D", "total requests / number of replicas"],
+  out_tok_rep: ["out tok per replica", "D", "total out tok / number of replicas"],
+  conc_total: ["in-flight (all replicas)", "D", "sum over replicas of the time-weighted mean admitted requests"],
+  requests_dev: ["requests per TP device", "D", "total requests / total rollout TP devices (Σ tp × nnodes)"],
+});
+const CMP_REPLICA_KEYS = ["devices", "requests", "requests_rep", "requests_dev", "out_tok", "out_tok_rep", "tok_s", "tok_s_rep", "tok_s_dev", "conc_total", ...REPLICA_KEYS.filter(k => !["devices", "requests", "out_tok", "tok_s", "tok_s_dev", "out_tok_dev"].includes(k))];
+const SUM_KEYS = new Set(["requests", "aborted", "in_tok", "out_tok", "cached_tok", "gated", "tok_s", "devices"]);
+function replicaAgg(run, rng) {
+  // all replicas combined: sums for counts, means for the rest
+  const out = {};
+  for (const k of REPLICA_KEYS) {
+    const xs = run.replicas.map(r => (r.stats[rng] || {})[k]).filter(isNum);
+    out[k] = !xs.length ? NaN : SUM_KEYS.has(k) ? xs.reduce((p, q) => p + q, 0) : k === "conc_max" || k === "gate_max" || k === "lat_max" ? Math.max(...xs) : mean(xs);
+  }
+  const n = run.replicas.length;
+  if (n && isNum(out.devices)) {  // rates normalised per replica and per TP device, for runs with different replica counts
+    out.tok_s_rep = out.tok_s / n; out.requests_rep = out.requests / n; out.out_tok_rep = out.out_tok / n;
+    out.tok_s_dev = out.tok_s / out.devices; out.requests_dev = out.requests / out.devices;
+    out.conc_total = run.replicas.map(r => (r.stats[rng] || {}).conc_mean).filter(isNum).reduce((p, q) => p + q, 0);
+  }
+  return out;
+}
+function renderSamplers() {
+  const run = RUNS[state.run];
+  const rng = run.replicas.length && run.replicas[0].stats[state.samplerRange] ? state.samplerRange : "all";
+  let h = `<h2>Samplers</h2><p class="sub">Per rollout replica: requests, tokens, TTFT, decode speed, gate queueing, concurrency, and the tail requests that end each step.</p>`;
+  h += `<details><summary>About this view</summary><ul>
+    <li>Every number is computed from the replica's <code>request</code> spans (<code>admit</code>, <code>first</code>, <code>in</code>, <code>out</code>, <code>stop</code>, <code>wv</code>) and <code>server</code> spans; a request belongs to the range it ends in.</li>
+    <li>TTFT = submit → first token (includes gate wait, queueing in the engine and prefill). Decode tok/s = (out − 1) / (end − first token), per request.</li>
+    <li>The vLLM engine's own counters (KV usage, preemptions, batch composition) are not in a timeline-only log.</li></ul></details>`;
+  if (!run.replicas.length) return h + `<div class="warn">No rollout_replica_* events in this log.</div>`;
+  h += `<h3>Per replica</h3><p class="sub">Every rollout replica's requests, tokens, latency and occupancy over the chosen range; the last row combines them.</p><div class="toolbar">range <select id="smp-rng"><option value="range"${rng === "range" ? " selected" : ""}>summary range (${rangeText(run)})</option><option value="all"${rng === "all" ? " selected" : ""}>whole run</option></select></div>`;
+  // replica table
+  h += `<div class="scroll"><table><thead><tr><th>replica</th><th>tp</th><th>max_num_seqs</th><th>host</th>` + REPLICA_KEYS.filter(k => run.replicas.some(r => isNum((r.stats[rng] || {})[k]))).map(k => `<th${tipAttr(COLS.replica[k][2])}>${esc(COLS.replica[k][0])}</th>`).join("") + `</tr></thead><tbody>`;
+  const keys = REPLICA_KEYS.filter(k => run.replicas.some(r => isNum((r.stats[rng] || {})[k])));
+  for (const rep of run.replicas) {
+    const s = rep.stats[rng] || {};
+    h += `<tr><td>${rep.index}</td><td${tipAttr("Measured. ph=M rollout_replica args.tp")}>${rep.meta.tp ?? "–"}</td><td>${rep.meta.max_num_seqs ?? "–"}</td><td>${esc(rep.meta.host ?? "–")}</td>` + keys.map(k => cell(s[k], "D", `${COLS.replica[k][2]} — replica ${rep.index}, ${rng === "all" ? "whole run" : rangeText(run)}`, k)).join("") + `</tr>`;
+  }
+  const agg = replicaAgg(run, rng);
+  h += `<tr class="agg"><td>all</td><td></td><td></td><td></td>` + keys.map(k => cell(agg[k], "D", `${SUM_KEYS.has(k) ? "sum" : /max/.test(k) ? "max" : "mean"} over replicas of: ${COLS.replica[k][2]}`, k)).join("") + `</tr></tbody></table></div>`;
+  // concurrency over time
+  h += `<h3>Running requests per replica</h3><p class="sub">One heatmap row per rollout replica on the Timeline axis: admitted requests in the engine per bin, darker = more; amber = paused for a weight sync; step starts marked s<i>N</i>.</p>` + samplerHeatmap(run, rng);
+  h += `<h3>Concurrency over time</h3><p class="sub">Admitted requests in the engine (blue, max per bin), parked at the gate (red); dashed = max_num_seqs; vertical lines = step starts.</p><details><summary>per-replica series</summary>${run.replicas.map(rep => concSvg(run, rep)).join("")}</details>`;
+  // CDFs
+  h += `<h3>Distributions per replica</h3><div class="toolbar">metric <select id="cdf-m">${[["dur", "request latency (s)"], ["first", "TTFT (s)"], ["decode", "decode tok/s"], ["out", "generated tokens"], ["in", "prompt tokens"], ["admit", "gate wait (s)"]].map(([k, l]) => `<option value="${k}"${k === (state.cdf || "dur") ? " selected" : ""}>${l}</option>`).join("")}</select></div><div id="cdf"></div>` + (SERVED ? `<p class="sub">Live run: the distributions use the turn shards loaded so far (${run.req.n.toLocaleString()} turns). <button id="cdf-load">load the turns of the summary range</button></p>` : "");
+  // tails
+  h += `<h3>Tail requests per step</h3><p class="sub">The last requests to finish in each step window (they keep the rollout open). "after step end" &gt; 0 means the request ended after the trainer step itself ended (it is overlapped, async).</p>`;
+  h += tailTable(run);
+  if (run.trajectories.length) {
+    h += `<h3>Slowest trajectories (by request sid)</h3><p class="sub">${run.n_trajectories} trajectories; requests grouped by args.sid.</p><div class="scroll"><table><tr><th>sid</th><th>turns</th><th>start s</th><th>span s</th><th>generating s</th><th>out tok</th><th>replicas</th></tr>` +
+      run.trajectories.slice(0, 30).map(t => `<tr><td>${esc(t[0])}</td>${cell(t[1], "D", "number of request spans with this sid", "requests")}${cell(t[2], "D", "first request submit")}${cell(t[3], "D", "last request end − first request submit")}${cell(t[4], "D", "sum of request durations")}${cell(t[5], "D", "sum of args.out", "out_tok")}<td>${t[6].join(",")}</td></tr>`).join("") + `</table></div>`;
+  }
+  return h;
+}
+function samplerHeatmap(run, rng) {
+  // trellis Samplers look: weight-sync lane on top, one heat row per worker, step markers, summary columns right
+  const width = Math.min(1368, innerWidth - 60), L = 90, RCOL = 210, W = width - L - RCOL - 10, RH = 12, TOP = 30;
+  const ws = Object.entries(run.windows).map(([k, w]) => [+k, w]);
+  const all = run.replicas.flatMap(r => r.conc[0]);
+  if (!all.length) return "<p class=sub>no requests</p>";
+  const a = Math.min(...(ws.length ? ws.map(([, w]) => w[0]) : [Math.min(...all)])), b = Math.max(...(ws.length ? ws.map(([, w]) => w[2]) : [Math.max(...all)]));
+  const x = t => L + (t - a) / ((b - a) || 1) * W, bins = Math.max(20, Math.floor(W / 4)), dt = (b - a) / bins;
+  const H = TOP + run.replicas.length * (RH + 2) + 22;
+  let svg = `<svg width="${width}" height="${H}">`;
+  // weight-sync lane (driver update_weights spans and their phases)
+  svg += `<text x="${L - 6}" y="${12}" text-anchor="end">weight sync</text>`;
+  for (const sp of run.sync) {
+    if (sp.b < a || sp.a > b) continue;
+    const y = sp.n.startsWith("sync.") ? 10 : 3, h = sp.n.startsWith("sync.") ? 6 : 6;
+    svg += `<rect x="${x(sp.a)}" y="${y}" width="${Math.max(1, x(sp.b) - x(sp.a))}" height="${h}" fill="${colorFor(sp.n)}"${tipAttr(`${sp.n} (step ${sp.s}) ${fmtDur(sp.b - sp.a)} [M] VERL_TIMELINE trainer/loop`)}/>`;
+  }
+  for (const [k, w] of ws) svg += `<line x1="${x(w[0])}" x2="${x(w[0])}" y1="2" y2="${H - 20}" stroke="var(--text)"/><text x="${x(w[0]) + 2}" y="${TOP - 4}" style="font-weight:600;fill:var(--text)">s${k}</text>`;
+  const cols = [["requests", "requests"], ["busy_pct", "busy %"], ["tok_s", "tok/s"], ["conc_max", "max"]];
+  cols.forEach(([, l], j) => { svg += `<text x="${L + W + 20 + j * 50}" y="${TOP - 4}">${l}</text>`; });
+  run.replicas.forEach((rep, i) => {
+    const y = TOP + i * (RH + 2), [ts, ns] = rep.conc, max = rep.meta.max_num_seqs || Math.max(1, ...ns);
+    svg += `<text x="${L - 6}" y="${y + RH - 2}" text-anchor="end">replica ${rep.index}</text>`;
+    for (let j = 0; j < bins; j++) {
+      const t0 = a + j * dt, m = seriesMean(ts, ns, t0, t0 + dt), pz = unionLen(rep.ivs.paused || [], t0, t0 + dt);
+      if (pz > dt / 2) svg += `<rect x="${x(t0)}" y="${y}" width="${W / bins + 0.5}" height="${RH}" fill="${PHASE_COLORS.paused}"/>`;
+      else if (m > 0.01) svg += `<rect x="${x(t0)}" y="${y}" width="${W / bins + 0.5}" height="${RH}" fill="${concColor(m, max)}"/>`;
+    }
+    const st = rep.stats[rng] || rep.stats.all || {};
+    cols.forEach(([k], j) => { svg += `<text x="${L + W + 20 + j * 50}" y="${y + RH - 2}"${tipAttr("Derived. " + (COLS.replica[k] || [k, "", k])[2])}>${fmtNum(st[k], k)}</text>`; });
+  });
+  const tick = niceStep(b - a, 10);
+  for (let t = Math.ceil(a / tick) * tick; t <= b; t += tick) svg += `<text x="${x(t)}" y="${H - 6}" text-anchor="middle">${fmtTick(t)} s</text>`;
+  svg += `</svg>`;
+  const leg = `<div class="legend"><span><i style="background:linear-gradient(90deg,${rgba(UI.s1, 0.12)},${UI.s1})"></i>admitted requests (time-weighted mean per bin), darker = more, vs max_num_seqs</span><span><i style="background:${PHASE_COLORS.paused}"></i>paused for a weight sync (server paused span)</span><span><i style="background:${PHASE_COLORS.update_weights}"></i>weight sync (driver update_weights and sync.* phases)</span><span><i style="background:${UI.text};width:3px"></i>step start</span></div>`;
+  return svg + leg;
+}
+function concSvg(run, rep) {
+  const width = Math.min(1400, innerWidth - 60), H = 70, L = 90, W = width - L - 10;
+  const ws = Object.values(run.windows);
+  const [ts, ns] = rep.conc, [qt, qn] = rep.queue;
+  if (!ts.length) return "";
+  const a = ws.length ? Math.min(ts[0], ...ws.map(w => w[0])) : ts[0], b = ws.length ? Math.max(ts[ts.length - 1], ...ws.map(w => w[2])) : ts[ts.length - 1];
+  const bins = Math.floor(W / 2), dt = (b - a) / bins, maxSeqs = rep.meta.max_num_seqs || 0;
+  const vals = [], qv = [];
+  for (let i = 0; i < bins; i++) { vals.push(seriesMax(ts, ns, a + i * dt, a + (i + 1) * dt)); qv.push(seriesMax(qt, qn, a + i * dt, a + (i + 1) * dt)); }
+  const top = Math.max(1, ...vals, maxSeqs ? Math.min(maxSeqs, 2 * Math.max(...vals)) : 0);
+  const x = i => L + i * 2, y = v => H - 14 - v / top * (H - 20);
+  let svg = `<svg width="${width}" height="${H}"><text x="4" y="14">replica ${rep.index}</text><text x="4" y="28">max ${Math.max(...vals)}</text>`;
+  for (const w of ws) { const xx = L + (w[0] - a) / (b - a) * W; svg += `<line x1="${xx}" x2="${xx}" y1="4" y2="${H - 14}" stroke="var(--muted)"/>`; }
+  svg += `<path d="M${vals.map((v, i) => `${x(i)},${y(v)}`).join("L")}" fill="none" stroke="var(--s1)"/>`;
+  if (qv.some(v => v > 0)) svg += `<path d="M${qv.map((v, i) => `${x(i)},${y(v)}`).join("L")}" fill="none" stroke="var(--s8)"/>`;
+  if (maxSeqs && maxSeqs <= top) svg += `<line x1="${L}" x2="${L + W}" y1="${y(maxSeqs)}" y2="${y(maxSeqs)}" stroke="var(--muted)" stroke-dasharray="4 3"/>`;
+  svg += `<text x="${L}" y="${H - 2}">${fmtNum(a)} s</text><text x="${L + W}" y="${H - 2}" text-anchor="end">${fmtNum(b)} s</text></svg>`;
+  return `<div${tipAttr(`Derived. replica ${rep.index}: max admitted requests per ${fmtDur(dt)} bin, from request spans (submit + admit → end); red = parked at the gate (submit → submit + admit)`)}>${svg}</div>`;
+}
+function cdfSvg(run, metric) {
+  const width = Math.min(900, innerWidth - 60), H = 260, L = 50, B = 30, W = width - L - 20;
+  const R = reqs(run);
+  const ws = Object.entries(run.windows).filter(([k]) => inRange(run, +k)).map(([, w]) => w);
+  const ra = state.samplerRange === "range" && ws.length ? Math.min(...ws.map(w => w[0])) : -Infinity;
+  const rb = state.samplerRange === "range" && ws.length ? Math.max(...ws.map(w => w[2])) : Infinity;
+  const per = {};
+  for (let i = 0; i < R.n; i++) {
+    const end = R.end[i]; if (end < ra || end >= rb) continue;
+    let v;
+    if (metric === "decode") { const d = R.dur[i] - R.first[i]; v = R.out[i] > 1 && d > 1e-3 ? (R.out[i] - 1) / d : NaN; }
+    else v = {dur: R.dur, first: R.first, out: R.out, in: R.inp, admit: R.admit}[metric][i];
+    if (!isNum(v)) continue;
+    (per[R.rep[i]] = per[R.rep[i]] || []).push(v);
+  }
+  const all = Object.values(per).flat();
+  if (!all.length) return "<p class=sub>no data</p>";
+  const lo = Math.min(...all), hi = Math.max(...all);
+  const logx = hi > 0 && lo > 0 && hi / lo > 100;
+  const fx = v => logx ? L + (Math.log(v) - Math.log(lo)) / (Math.log(hi) - Math.log(lo) || 1) * W : L + (v - lo) / ((hi - lo) || 1) * W;
+  let svg = `<svg width="${width}" height="${H}"><rect x="${L}" y="5" width="${W}" height="${H - B - 5}" fill="none" stroke="var(--line)"/>`;
+  const colors = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"].map(k => UI[k]);
+  let leg = "";
+  Object.entries(per).forEach(([rep, xs], j) => {
+    xs.sort((a, b) => a - b);
+    const step = Math.max(1, Math.floor(xs.length / 400));
+    const pts = [];
+    for (let i = 0; i < xs.length; i += step) pts.push(`${fx(xs[i]).toFixed(1)},${(5 + (H - B - 5) * (1 - (i + 1) / xs.length)).toFixed(1)}`);
+    pts.push(`${fx(xs[xs.length - 1]).toFixed(1)},5`);
+    const col = colors[j % colors.length];
+    svg += `<path d="M${pts.join("L")}" fill="none" stroke="${col}" stroke-width="1.5"/>`;
+    leg += `<span${tipAttr(`Derived. replica ${rep}: n=${xs.length}, p50=${fmtNum(quantile(xs, 0.5))}, p90=${fmtNum(quantile(xs, 0.9))}, p99=${fmtNum(quantile(xs, 0.99))}, max=${fmtNum(xs[xs.length - 1])}`)}><i style="background:${col}"></i>replica ${rep}: p50 ${fmtNum(quantile(xs, 0.5))}, p90 ${fmtNum(quantile(xs, 0.9))}${tag("D")}</span>`;
+  });
+  for (const q of [0.5, 0.9]) { const y = 5 + (H - B - 5) * (1 - q); svg += `<line x1="${L}" x2="${L + W}" y1="${y}" y2="${y}" stroke="var(--grid)" stroke-dasharray="3 3"/><text x="${L - 4}" y="${y + 4}" text-anchor="end">p${q * 100}</text>`; }
+  const ticks = logx ? [...Array(Math.ceil(Math.log10(hi)) - Math.floor(Math.log10(lo)) + 1).keys()].map(i => Math.pow(10, Math.floor(Math.log10(lo)) + i)).filter(v => v >= lo && v <= hi) : [0, 0.25, 0.5, 0.75, 1].map(f => lo + f * (hi - lo));
+  for (const v of ticks) svg += `<text x="${fx(v)}" y="${H - 12}" text-anchor="middle">${fmtNum(v)}</text>`;
+  svg += `<text x="${L + W / 2}" y="${H - 1}" text-anchor="middle">${logx ? "log scale" : ""}</text></svg>`;
+  return `<div class="legend">${leg}</div>${svg}`;
+}
+function tailTable(run) {
+  const steps = Object.keys(run.tails).map(Number).sort((a, b) => a - b);
+  if (!steps.length) return "<p class=sub>no step windows</p>";
+  let h = `<div class="scroll"><table><tr><th>step</th><th>#</th><th>replica</th><th>start (s into step)</th><th>end (s into step)</th><th>after step end</th><th>latency s</th><th>TTFT s</th><th>gate s</th><th>in tok</th><th>out tok</th><th>stop</th><th>wv</th>${run.info.has_sid ? "<th>sid</th>" : ""}<th>step tail</th></tr>`;
+  for (const k of steps) {
+    const w = run.windows[k], st = run.steps.find(s => s.step === k) || {};
+    run.tails[k].forEach((t, i) => {
+      const [rep, ts, dur, first, admit, nin, nout, stop, wv, sid] = t;
+      h += `<tr class="${inRange(run, k) ? "" : "out"}"><td>${k}</td><td>${i + 1}</td><td>${rep}</td>${cell(ts - w[0], "D", "request submit − step start")}${cell(ts + dur - w[0], "D", "request end − step start")}${cell(ts + dur - w[1], "D", "request end − trainer step end (> 0: ended after the trainer step, i.e. during the next step / testing)")}${cell(dur, "M", "request span dur")}${cell(first, "M", "request args.first")}${cell(admit, "M", "request args.admit")}${cell(nin, "M", "request args.in", "in_tok")}${cell(nout, "M", "request args.out", "out_tok")}<td>${esc(stop ?? "–")}</td><td>${esc(wv ?? "–")}</td>${run.info.has_sid ? `<td>${esc(sid ?? "")}</td>` : ""}${i === 0 ? cell(st.ro_tail_s, "D", COLSPEC.ro_tail_s.src) : "<td></td>"}</tr>`;
+    });
+  }
+  return h + `</table></div>`;
+}
+function bindSamplers() {
+  const run = RUNS[state.run];
+  const sel = document.getElementById("smp-rng");
+  if (sel) sel.onchange = ev => { state.samplerRange = ev.target.value; render(); };
+  const m = document.getElementById("cdf-m"), box = document.getElementById("cdf");
+  if (m && box) { const draw = () => { state.cdf = m.value; box.innerHTML = cdfSvg(run, m.value); }; m.onchange = draw; draw(); }
+  const ld = document.getElementById("cdf-load");
+  if (ld) ld.onclick = async () => {
+    const ws = Object.entries(run.windows).filter(([k]) => inRange(run, +k)).map(([, w]) => w);
+    if (!ws.length) return;
+    LIVE.maxAuto = 1e9; ld.disabled = true;
+    await ensureShards(run, Math.min(...ws.map(w => w[0])), Math.max(...ws.map(w => w[2])));
+    render();
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Compare view
+// ---------------------------------------------------------------------------------------------------------------
+// ---- Compare: trajectories sub-view (inserted before renderCompare) ----
+function cmpToggle() {
+  return `<div class="gantt-toolbar">compare: <span class="tabs"><button data-cm="summary" class="${state.cmpMode !== "traj" ? "on" : ""}">Summary</button><button data-cm="traj" class="${state.cmpMode === "traj" ? "on" : ""}">Trajectories</button></span></div>`;
+}
+const TRAJ_METRICS = [
+  ["n_traj", "trajectories", "trajectories of the batch"], ["turns_p50", "turns p50", "p50 over the batch's trajectories of turns (request spans) per trajectory"],
+  ["turns_p90", "turns p90", "p90 of turns per trajectory"], ["span_p50", "span p50 s", "p50 of trajectory span: last turn end − first turn submit"],
+  ["span_p90", "span p90 s", "p90 of trajectory span"], ["span_max", "span max s", "slowest trajectory of the batch"],
+  ["server_p50", "server p50 s", "p50 of the sum of a trajectory's turn durations (time on the rollout server)"],
+  ["tool_p50", "between turns p50 s", "p50 of span − server time (tool / env / agent time between turns)"],
+  ["gate_p50", "gate wait p50 s", "p50 over the batch's turns of args.admit"], ["ttft_p50", "TTFT p50 s", "p50 over the batch's turns of args.first (aborted excluded)"],
+  ["decode_p50", "decode tok/s p50", "p50 over the batch's turns of (out − 1) / (dur − first)"], ["aborted_turns", "aborted turns", "turns with stop=abort (cut by a weight sync)"],
+  ["cache_hit_pct", "cache hit %", "sum of args.cached / sum of args.in over the batch's turns"],
+];
+function cmpPseudoRun(A, B) { return {label: `${A.label} vs ${B.label}`, windows: {}, ranks: {}, sync: [], replicas: [], steps: [], req: {n: 0}, info: {}, cmpSpan: TL.cmpSpan || 60}; }
+function tlBuildCmpRows() {
+  const A = RUNS[state.a], B = RUNS[state.b], b = TL.cmpBatch, rows = [];
+  let span = 1;
+  for (const [tag, run] of [["A", A], ["B", B]]) {
+    const st = (run.batches || []).find(x => x.batch === b);
+    rows.push({kind: "label", label: `${tag}: ${run.label}`, h: 16, strong: true});
+    if (!st || !run.req.n) continue;
+    const T = trajectories(run), R = reqs(run), off = st.t_first;
+    const ts = T.list.filter(t => R.bt && R.bt[t.idx[0]] === b).sort((p, q) => p.a - q.a);
+    for (const t of ts) {
+      const lane = makeLane([t], R); lane.off = off; lane.R = R; lane.run = run;
+      rows.push({kind: "turns", label: `${tag} r${t.rep} ${(t.key || "").replace(/^session-/, "")}`, h: TRAJ_LH - 1, lh: TRAJ_LH, lanes: [lane], traj: t, run});
+      span = Math.max(span, t.b - off);
+    }
+  }
+  TL.cmpSpan = span;
+  return layoutRows(rows);
+}
+function svgLines(series, width, height, xl, yl) {  // series: [{name, color, pts: [[x, y]]}]
+  const all = series.flatMap(s => s.pts).filter(p => isNum(p[1]));
+  if (!all.length) return "<p class=sub>no data</p>";
+  const L = 56, Bm = 26, W = width - L - 10, H = height - Bm - 6;
+  const x0 = Math.min(...all.map(p => p[0])), x1 = Math.max(...all.map(p => p[0])), y1 = Math.max(...all.map(p => p[1])) * 1.05 || 1;
+  const X = x => L + (x - x0) / ((x1 - x0) || 1) * W, Y = y => 6 + H - y / y1 * H;
+  let svg = `<svg width="${width}" height="${height}">`;
+  for (const f of [0, 0.5, 1]) svg += `<line x1="${L}" x2="${L + W}" y1="${Y(f * y1)}" y2="${Y(f * y1)}" stroke="var(--grid)"/><text x="${L - 4}" y="${Y(f * y1) + 4}" text-anchor="end">${fmtNum(f * y1)}</text>`;
+  for (const s of series) {
+    const pts = s.pts.filter(p => isNum(p[1]));
+    if (pts.length) svg += `<path d="M${pts.map(p => `${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`).join("L")}" fill="none" stroke="${s.color}" stroke-width="1.5"/>`;
+    for (const p of pts) svg += `<circle cx="${X(p[0])}" cy="${Y(p[1])}" r="2" fill="${s.color}"${tipAttr(`${s.name}: ${xl} ${p[0]} → ${fmtNum(p[1])} ${yl} [D]`)}/>`;
+  }
+  const tick = niceStep(x1 - x0 || 1, 10);
+  for (let t = Math.ceil(x0 / tick) * tick; t <= x1; t += tick) svg += `<text x="${X(t)}" y="${height - 8}" text-anchor="middle">${fmtTick(t)}</text>`;
+  return svg + `</svg><div class="legend">${series.map(s => `<span><i style="background:${s.color}"></i>${esc(s.name)}: ${esc(yl)} per ${esc(xl)}</span>`).join("")}</div>`;
+}
+function svgCdf(series, width, height, xl) {  // series: [{name, color, xs}]
+  const all = series.flatMap(s => s.xs).filter(isNum);
+  if (!all.length) return "<p class=sub>no data</p>";
+  const L = 50, Bm = 26, W = width - L - 10, H = height - Bm - 6, hi = Math.max(...all) || 1;
+  const X = x => L + x / hi * W, Y = q => 6 + H * (1 - q);
+  let svg = `<svg width="${width}" height="${height}">`;
+  for (const q of [0.5, 0.9]) svg += `<line x1="${L}" x2="${L + W}" y1="${Y(q)}" y2="${Y(q)}" stroke="var(--grid)" stroke-dasharray="3 3"/><text x="${L - 4}" y="${Y(q) + 4}" text-anchor="end">p${q * 100}</text>`;
+  let leg = "";
+  for (const s of series) {
+    const xs = s.xs.filter(isNum).sort((a, b) => a - b); if (!xs.length) continue;
+    const st = Math.max(1, Math.floor(xs.length / 500)), pts = [];
+    for (let i = 0; i < xs.length; i += st) pts.push(`${X(xs[i]).toFixed(1)},${Y((i + 1) / xs.length).toFixed(1)}`);
+    pts.push(`${X(xs[xs.length - 1]).toFixed(1)},${Y(1)}`);
+    svg += `<path d="M${pts.join("L")}" fill="none" stroke="${s.color}" stroke-width="1.5"/>`;
+    leg += `<span${tipAttr(`Derived. ${s.name}: n=${xs.length}, p50 ${fmtNum(quantile(xs, 0.5))}, p90 ${fmtNum(quantile(xs, 0.9))}, max ${fmtNum(xs[xs.length - 1])}`)}><i style="background:${s.color}"></i>${esc(s.name)}: p50 ${fmtNum(quantile(xs, 0.5))}, p90 ${fmtNum(quantile(xs, 0.9))} ${xl}${tag("D")}</span>`;
+  }
+  const tick = niceStep(hi, 8);
+  for (let t = 0; t <= hi; t += tick) svg += `<text x="${X(t)}" y="${height - 8}" text-anchor="middle">${fmtTick(t)}</text>`;
+  return svg + `</svg><div class="legend">${leg}</div>`;
+}
+function svgScatter(series, width, height, xl, yl) {  // series: [{name, color, pts}]
+  const all = series.flatMap(s => s.pts);
+  if (!all.length) return "<p class=sub>no data</p>";
+  const L = 50, Bm = 26, W = width - L - 10, H = height - Bm - 6;
+  const xm = Math.max(...all.map(p => p[0])) || 1, ym = Math.max(...all.map(p => p[1])) || 1;
+  const X = x => L + x / xm * W, Y = y => 6 + H - y / ym * H;
+  let svg = `<svg width="${width}" height="${height}"><rect x="${L}" y="6" width="${W}" height="${H}" fill="none" stroke="var(--line)"/>`;
+  for (const s of series) {
+    const st = Math.max(1, Math.floor(s.pts.length / 3000));
+    for (let i = 0; i < s.pts.length; i += st) svg += `<circle cx="${X(s.pts[i][0]).toFixed(1)}" cy="${Y(s.pts[i][1]).toFixed(1)}" r="1.6" fill="${s.color}" fill-opacity="0.55"/>`;
+  }
+  svg += `<text x="${L + W}" y="${height - 8}" text-anchor="end">${esc(xl)} (max ${fmtNum(xm)})</text><text x="${L - 4}" y="14" text-anchor="end">${fmtNum(ym)}</text><text x="${L - 4}" y="${6 + H}" text-anchor="end">0</text><text x="${L + 4}" y="18">${esc(yl)}</text></svg>`;
+  return svg + `<div class="legend">${series.map(s => `<span><i style="background:${s.color}"></i>${esc(s.name)} (${s.pts.length} trajectories)</span>`).join("")}</div>`;
+}
+function renderCompareTraj(A, B) {
+  let h = `<h2>Compare</h2><p class="sub">Trajectories of A and B side by side, aligned by batch (the weight version of each trajectory's first turn); every delta is B − A.</p>`;
+  h += `<details><summary>About this view</summary><ul><li>${esc(A.batch_doc || "Batch = weight version of the trajectory's first turn.")}</li><li>The per-batch table, the batch trend, the span CDF and the scatter use every trajectory of both runs (from the run summaries). The mirrored waterfall loads the turns of the chosen batch (in live mode from the step shards that cover it) and draws A above B on one axis: seconds since the batch's first turn in each run.</li></ul></details>`;
+  h += cmpToggle();
+  const bA = new Map((A.batches || []).map(x => [x.batch, x])), bB = new Map((B.batches || []).map(x => [x.batch, x]));
+  if (!bA.size || !bB.size) return h + `<div class="warn">Both runs need request sid fields (trajectory ids) for this view.</div>`;
+  const all = [...new Set([...bA.keys(), ...bB.keys()])].sort((p, q) => p - q);
+  const common = all.filter(b => bA.has(b) && bB.has(b));
+  if (TL.cmpBatch == null || !all.includes(TL.cmpBatch)) TL.cmpBatch = common.length ? common[Math.floor(common.length / 2)] : all[0];
+  const tc = r => r.traj_cols || {};
+  const between = r => (tc(r).span || []).map((v, i) => v - tc(r).server[i]);
+  const rowsAll = [
+    ["trajectories", r => (tc(r).span || []).length, "trajectories with a batch"],
+    ["turns p50", r => quantile(tc(r).turns || [], 0.5), "p50 of turns per trajectory"],
+    ["turns p90", r => quantile(tc(r).turns || [], 0.9), "p90 of turns per trajectory"],
+    ["span p50 s", r => quantile(tc(r).span || [], 0.5), "p50 of trajectory span"],
+    ["span p90 s", r => quantile(tc(r).span || [], 0.9), "p90 of trajectory span"],
+    ["server p50 s", r => quantile(tc(r).server || [], 0.5), "p50 of time on the rollout server per trajectory"],
+    ["between turns p50 s", r => quantile(between(r), 0.5), "p50 of span − server time (tool / env / agent)"],
+    ["aborted turns / trajectory", r => mean(tc(r).abort || []), "mean aborted turns per trajectory"],
+  ];
+  h += `<h3>All trajectories</h3><p class="sub">Every trajectory of each run (a trajectory = the turns sharing a request sid).</p><table class="small"><tr><th>metric</th><th>A ${esc(A.label)}</th><th>B ${esc(B.label)}</th><th>B − A</th><th>%</th></tr>` +
+    rowsAll.map(([l, f, src]) => `<tr><td${tipAttr(src)}>${l}</td>${cell(f(A), "D", src)}${cell(f(B), "D", src)}${deltaCell(f(A), f(B), src, "", /^trajectories$/.test(l) ? undefined : true)}</tr>`).join("") + `</table>`;
+  const keys = state.cmpTrajKeys || ["n_traj", "turns_p50", "span_p50", "server_p50", "tool_p50", "ttft_p50", "decode_p50", "cache_hit_pct"];
+  const spec = Object.fromEntries(TRAJ_METRICS.map(([k, l, src]) => [k, {l, src}]));
+  const tk = state.cmpTrend || "span_p50";
+  h += `<h3>Per batch</h3><p class="sub">Aligned by batch (first-turn weight version); A | B | B − A for each chosen metric; ${common.length} batches in both runs. Click a batch to show it in the mirrored waterfall.</p>`;
+  h += `<div class="gantt-toolbar">metrics <select id="cmp-tkeys" multiple size="4">${TRAJ_METRICS.map(([k, l]) => `<option value="${k}"${keys.includes(k) ? " selected" : ""}>${l}</option>`).join("")}</select> trend of <select id="cmp-trend">${TRAJ_METRICS.map(([k, l]) => `<option value="${k}"${k === tk ? " selected" : ""}>${l}</option>`).join("")}</select></div>`;
+  h += svgLines([{name: `A ${A.label}`, color: UI.s1, pts: all.map(b => [b, (bA.get(b) || {})[tk]])}, {name: `B ${B.label}`, color: UI.s2, pts: all.map(b => [b, (bB.get(b) || {})[tk]])}], Math.min(1340, innerWidth - 90), 200, "batch wv", spec[tk].l);
+  h += `<div class="scroll"><table><tr><th rowspan="2">batch (wv)</th>${keys.map(k => `<th colspan="4"${tipAttr(spec[k].src)}>${esc(spec[k].l)}</th>`).join("")}</tr><tr>${keys.map(() => "<th>A</th><th>B</th><th>B−A</th><th>%</th>").join("")}</tr>`;
+  for (const b of all) {
+    const a = bA.get(b) || {}, c = bB.get(b) || {};
+    h += `<tr${b === TL.cmpBatch ? ' class="agg"' : ""}><td><a href="#" data-batch="${b}"${tipAttr("show this batch in the mirrored waterfall")}>${b}</a></td>` + keys.map(k => { const src = `per batch wv ${b}: ${spec[k].src}`; return cell(a[k], "D", "A " + src, k) + cell(c[k], "D", "B " + src, k) + deltaCell(a[k], c[k], src, k, k === "n_traj" ? undefined : /decode|cache/.test(k) ? false : true); }).join("") + `</tr>`;
+  }
+  h += `</table></div>`;
+  const wHalf = Math.min(660, (innerWidth - 120) / 2);
+  h += `<h3>Trajectory span</h3><p class="sub">CDF of trajectory span (last turn end − first turn submit) and span vs turns, every trajectory of both runs.</p><div class="grid2"><div>${svgCdf([{name: `A ${A.label}`, color: UI.s1, xs: tc(A).span || []}, {name: `B ${B.label}`, color: UI.s2, xs: tc(B).span || []}], wHalf, 240, "s")}</div><div>${svgScatter([{name: `A ${A.label}`, color: UI.s1, pts: (tc(A).span || []).map((v, i) => [v, tc(A).turns[i]])}, {name: `B ${B.label}`, color: UI.s2, pts: (tc(B).span || []).map((v, i) => [v, tc(B).turns[i]])}], wHalf, 240, "span s", "turns")}</div></div>`;
+  h += `<h3>Mirrored waterfall</h3><p class="sub">The chosen batch's trajectories, A above B, on one axis: seconds since the batch's first turn in each run.</p>`;
+  h += `<div class="gantt-toolbar">batch <select id="cmp-batch">${all.map(b => `<option value="${b}"${b === TL.cmpBatch ? " selected" : ""}>wv ${b}${common.includes(b) ? "" : " (one run only)"}</option>`).join("")}</select> <button id="tl-fit">fit (0)</button> ${colorToggle()} <span id="cmp-load" class="tag"></span> <span class="tag">keys: w/s zoom, a/d pan, 0 fit</span></div>`;
+  h += `<div class="tl-wrap" id="tl-scroll"><canvas id="tl"></canvas><div id="tl-spacer"></div></div><div class="readout" id="tl-win"></div><div id="batch-legend-box"></div><div class="legend">${turnLegendPhases()}${turnLegend()}</div>`;
+  return h;
+}
+async function bindCompareTraj() {
+  const A = RUNS[state.a], B = RUNS[state.b];
+  const ks = document.getElementById("cmp-tkeys");
+  if (ks) ks.onchange = () => { state.cmpTrajKeys = [...ks.selectedOptions].map(o => o.value); render(); };
+  const tr = document.getElementById("cmp-trend");
+  if (tr) tr.onchange = () => { state.cmpTrend = tr.value; render(); };
+  const bs = document.getElementById("cmp-batch");
+  if (!bs) return;
+  bs.onchange = () => { TL.cmpBatch = +bs.value; render(); };
+  for (const a of document.querySelectorAll("a[data-batch]")) a.onclick = ev => { ev.preventDefault(); TL.cmpBatch = +a.dataset.batch; render(); };
+  const b = TL.cmpBatch, ld = document.getElementById("cmp-load");
+  if (SERVED) {
+    LIVE.maxAuto = Math.max(LIVE.maxAuto, 40);
+    if (ld) ld.textContent = "loading the batch's turns…";
+    for (const run of [A, B]) { const st = (run.batches || []).find(x => x.batch === b); if (st) await ensureShards(run, st.t_first, st.t_last); }
+    if (ld) ld.textContent = "";
+    if (TL.cmpBatch !== b || state.view !== "compare") return;
+  }
+  TL.lastRun = null;
+  bindTimeline(cmpPseudoRun(A, B));
+  const rowsBuilt = TL.rows;  // rows were built before the pseudo run knew the span: refit
+  TL.run.cmpSpan = TL.cmpSpan; tlFit(); TL.rows = rowsBuilt; tlDraw();
+}
+function renderCompare() {
+  if (RUNS.length < 2) return `<h2>Compare</h2><div class="warn">This page embeds one run. Build it with two logs: <code>explorer.py A.log --label A B.log --label B -o page.html</code>.</div>`;
+  const A = RUNS[state.a], B = RUNS[state.b];
+  if (state.cmpMode === "traj") return renderCompareTraj(A, B);
+  let h = `<h2>Compare</h2><p class="sub">A is the baseline, every delta is B − A (red = worse, green = better for times). Means over each run's own summary range.</p>`;
+  h += cmpToggle();
+  h += `<div class="cards">${runCard(A)}${runCard(B)}</div>`;
+  // config diff
+  const cfg = r => { const m = r.replicas.length ? r.replicas[0].meta : {}; return {"rollout replicas": r.replicas.length, tp: m.tp, "rollout TP devices": r.info.n_rollout_devices, max_num_seqs: m.max_num_seqs, nnodes: m.nnodes, hosts: [...new Set(r.replicas.map(x => x.meta.host))].join(","), "trainer lanes": Object.keys(r.ranks).join(","), "summary range": rangeText(r)}; };
+  const ca = cfg(A), cb = cfg(B);
+  h += `<h3>Settings visible in the logs</h3><table><tr><th>setting</th><th>A</th><th>B</th></tr>` + Object.keys(ca).map(k => `<tr${String(ca[k]) !== String(cb[k]) ? ' style="color:#cf222e"' : ""}><td>${k}</td><td>${esc(ca[k] ?? "–")}</td><td>${esc(cb[k] ?? "–")}</td></tr>`).join("") + `</table>`;
+  // summary
+  const keys = [];
+  for (const [key] of COLS.steps) {
+    if (A.steps.some(r => isNum(r[key])) || B.steps.some(r => isNum(r[key]))) keys.push(key);
+    if (key === "sync_total_s") for (const p of [...new Set([...A.sync_cols, ...B.sync_cols])]) keys.push(p);
+  }
+  const spec = k => COLSPEC[k] || {key: k, label: k.replace("sync.", "sync "), group: "sync", tag: "M", src: `VERL_TIMELINE trainer/loop ${k} span(s) of the step's weight sync`};
+  for (const how of ["mean", "median"]) {
+    if (how === "median") h += `<details><summary>Summary (median over the summary range)</summary>`;
+    else h += `<h3>Summary (mean over the summary range)</h3>`;
+    h += `<div class="scroll"><table><tr><th>metric</th><th>A ${esc(A.label)}</th><th>B ${esc(B.label)}</th><th>B − A</th><th>%</th></tr>`;
+    let grp = null;
+    for (const k of keys) {
+      const c = spec(k), va = rangeAgg(A, k, how), vb = rangeAgg(B, k, how);
+      if (!isNum(va) && !isNum(vb)) continue;
+      if (c.group !== grp) { grp = c.group; h += `<tr><th colspan="5" style="text-align:left">${esc(COLS.groups[grp] || grp)}</th></tr>`; }
+      h += `<tr><td${tipAttr(c.src)}>${esc(c.label)}</td>${cell(va, "D", `${how} over A ${rangeText(A)} of: ${c.src}`, k)}${cell(vb, "D", `${how} over B ${rangeText(B)} of: ${c.src}`, k)}${deltaCell(va, vb, c.src, k, LOWER_IS_BETTER(k) ? true : /tok_s|throughput|busy_pct|mfu/.test(k) ? false : undefined)}</tr>`;
+    }
+    h += `</table></div>`;
+    if (how === "median") h += `</details>`;
+    if (how === "mean") {
+      // samplers summary
+      const sa = replicaAgg(A, A.replicas.length && A.replicas[0].stats.range ? "range" : "all"), sb = replicaAgg(B, B.replicas.length && B.replicas[0].stats.range ? "range" : "all");
+      h += `<h3>Samplers (all replicas, summary range)</h3><table><tr><th>metric</th><th>A</th><th>B</th><th>B − A</th><th>%</th></tr>`;
+      for (const k of CMP_REPLICA_KEYS) {
+        if (!isNum(sa[k]) && !isNum(sb[k])) continue;
+        const d = COLS.replica[k];
+        const agg = /_rep$|_dev$/.test(k) ? "normalised" : SUM_KEYS.has(k) ? "sum" : /max/.test(k) ? "max" : "mean";
+        h += `<tr><td${tipAttr(d[2])}>${esc(d[0])}</td>${cell(sa[k], "D", `${agg} over A's replicas of: ${d[2]}`, k)}${cell(sb[k], "D", `${agg} over B's replicas of: ${d[2]}`, k)}${deltaCell(sa[k], sb[k], d[2], k, /ttft|gate|lat|tpot|idle|paused/.test(k) ? true : /decode|tok_s|busy/.test(k) ? false : undefined)}</tr>`;
+      }
+      h += `</table>`;
+    }
+  }
+  // per step
+  const pk = state.cmpKeys || ["step_s", "gen_s", "update_actor_s", "update_weights_s", "sync_total_s", "r_busy_pct", "ro_busy_pct", "ro_tok_s", "ro_tok_s_rep", "ro_tok_s_dev", "perf/throughput"];
+  const stepsU = [...new Set([...A.steps.map(s => s.step), ...B.steps.map(s => s.step)])].sort((p, q) => p - q);
+  h += `<h3>Per step (aligned by step number)</h3><div class="toolbar">columns <select id="cmp-keys" multiple size="5">${keys.map(k => `<option value="${esc(k)}"${pk.includes(k) ? " selected" : ""}>${esc(spec(k).label)} (${esc(spec(k).group)})</option>`).join("")}</select></div>`;
+  h += `<div class="scroll"><table><tr><th rowspan="2">step</th>${pk.map(k => `<th colspan="4"${tipAttr(spec(k).src)}>${esc(spec(k).label)}</th>`).join("")}</tr><tr>${pk.map(() => "<th>A</th><th>B</th><th>B−A</th><th>%</th>").join("")}</tr>`;
+  for (const st of stepsU) {
+    const ra = A.steps.find(s => s.step === st) || {}, rb = B.steps.find(s => s.step === st) || {};
+    h += `<tr><td>${st}</td>` + pk.map(k => { const c = spec(k); return cell(ra[k], c.tag, `A step ${st}: ${c.src}`, k) + cell(rb[k], c.tag, `B step ${st}: ${c.src}`, k) + deltaCell(ra[k], rb[k], c.src, k, LOWER_IS_BETTER(k) ? true : /tok_s|throughput|busy_pct/.test(k) ? false : undefined); }).join("") + `</tr>`;
+  }
+  h += `</table></div>`;
+  h += `<h3>Step breakup, both runs on one scale</h3>` + breakdownSvg([A, B], Math.min(1400, innerWidth - 60));
+  return h;
+}
+function bindCompare() {
+  for (const btn of document.querySelectorAll("button[data-cm]")) btn.onclick = () => { state.cmpMode = btn.dataset.cm; render(); };
+  if (state.cmpMode === "traj") { bindCompareTraj(); return; }
+  const ks = document.getElementById("cmp-keys");
+  if (ks) ks.onchange = () => { state.cmpKeys = [...ks.selectedOptions].map(o => o.value); render(); };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// What-if view
+// ---------------------------------------------------------------------------------------------------------------
+const WHATIF_KNOBS = ["gen", "reward", "old_log_prob", "ref", "values", "adv", "update_critic", "update_actor", "update_weights", "save_checkpoint", "other"];
+function renderWhatif() {
+  const run = RUNS[state.run];
+  const knobs = WHATIF_KNOBS.filter(k => run.steps.some(r => r[k + "_s"] > 0));
+  state.scales = state.scales || {};
+  let h = `<h2>What-if</h2><p class="sub">First-order model: step time = Σ scale × phase time (verl <code>timing_s/*</code>), averaged over ${rangeText(run)}. Throughput = measured tokens per step / modelled step time.</p>`;
+  h += `<details><summary>About this view</summary><ul><li>Each phase is scaled independently; nothing else moves. In particular, removing <b>gen wait</b> assumes the rollout keeps up (it would not if the replicas are already busy most of the step — see the rollout busy % below).</li><li>All results are derived (D).</li></ul></details>`;
+  h += `<h3>Knobs</h3><p class="sub">Scale one trainer-loop phase at a time; presets set common scenarios.</p><div class="toolbar">presets: <button data-p="nogen">no gen wait</button><button data-p="nosync">weight sync hidden</button><button data-p="actor2">update_actor 2× faster</button><button data-p="reset">reset</button></div>`;
+  for (const k of knobs) {
+    const v = state.scales[k] ?? 1, m = rangeAgg(run, k + "_s", "mean");
+    h += `<div class="slider"><span${tipAttr(COLSPEC[k + "_s"].src)}>${k} (${fmtDur(m)})</span><input type="range" min="0" max="2" step="0.05" value="${v}" data-k="${k}"><span>${v.toFixed(2)}×</span><span></span></div>`;
+  }
+  h += `<h3>Modelled step time</h3><p class="sub">Measured vs modelled step time and throughput over the summary range.</p><div id="wi-out"></div>`;
+  return h;
+}
+function whatifCompute(run) {
+  const knobs = WHATIF_KNOBS.filter(k => run.steps.some(r => r[k + "_s"] > 0));
+  const rows = rangeRows(run).filter(r => isNum(r.step_s));
+  const out = rows.map(r => {
+    let t = r.step_s;
+    for (const k of knobs) t -= (1 - (state.scales[k] ?? 1)) * (r[k + "_s"] || 0);
+    return {step: r.step, meas: r.step_s, model: Math.max(t, 1e-6), tokens: r["perf/total_num_tokens"], busy: r.ro_busy_pct};
+  });
+  return out;
+}
+function drawWhatif() {
+  const run = RUNS[state.run], el = document.getElementById("wi-out"); if (!el) return;
+  const rows = whatifCompute(run);
+  const mMeas = mean(rows.map(r => r.meas)), mMod = mean(rows.map(r => r.model));
+  const tok = mean(rows.map(r => r.tokens));
+  let h = `<div class="tiles"><div class="tile"${tipAttr("Derived. mean timing_s/step over the range")}><div class="v">${fmtDur(mMeas)}${tag("D")}</div><div class="l">measured step (mean)</div></div>` +
+    `<div class="tile"${tipAttr("Derived. mean over the range of timing_s/step − Σ (1 − scale) × timing_s/<phase>")}><div class="v">${fmtDur(mMod)}${tag("D")}</div><div class="l">modelled step (mean)</div></div>` +
+    `<div class="tile"${tipAttr("Derived. modelled / measured − 1")}><div class="v">${isNum(mMod / mMeas) ? ((mMod / mMeas - 1) * 100).toFixed(1) + "%" : "–"}${tag("D")}</div><div class="l">step time change</div></div>` +
+    (isNum(tok) ? `<div class="tile"${tipAttr("Derived. mean perf/total_num_tokens / modelled step time (vs measured)")}><div class="v">${fmtNum(tok / mMod)}${tag("D")}</div><div class="l">tokens/s (measured ${fmtNum(tok / mMeas)})</div></div>` : "") + `</div>`;
+  h += `<table><tr><th>step</th><th>measured</th><th>modelled</th><th>Δ</th><th>rollout busy %</th></tr>` + rows.map(r => `<tr><td>${r.step}</td>${cell(r.meas, "M", "timing_s/step")}${cell(r.model, "D", "timing_s/step − Σ (1 − scale) × timing_s/<phase>")}${cell(r.model - r.meas, "D", "modelled − measured")}${cell(r.busy, "D", COLSPEC.ro_busy_pct.src)}</tr>`).join("") + `</table>`;
+  el.innerHTML = h;
+}
+function bindWhatif() {
+  for (const inp of document.querySelectorAll("input[type=range][data-k]")) {
+    inp.oninput = () => { state.scales[inp.dataset.k] = +inp.value; inp.nextElementSibling.textContent = (+inp.value).toFixed(2) + "×"; drawWhatif(); };
+  }
+  for (const b of document.querySelectorAll("button[data-p]")) b.onclick = () => {
+    const p = b.dataset.p;
+    if (p === "reset") state.scales = {};
+    if (p === "nogen") state.scales.gen = 0;
+    if (p === "nosync") state.scales.update_weights = 0;
+    if (p === "actor2") state.scales.update_actor = 0.5;
+    render();
+  };
+  drawWhatif();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// shell
+// ---------------------------------------------------------------------------------------------------------------
+function readHash() {
+  const p = new URLSearchParams(location.hash.slice(1));
+  if (p.get("view")) state.view = p.get("view");
+  for (const k of ["run", "a", "b"]) if (p.get(k) != null && RUNS[+p.get(k)]) state[k] = +p.get(k);
+  if (p.get("expand") === "all") state.expandAll = true;
+  if (p.get("t0") != null && p.get("t1") != null) state.zoom = [+p.get("t0"), +p.get("t1")];
+  if (p.get("trep") != null) TL.trajRep = p.get("trep");
+  if (p.get("cm")) state.cmpMode = p.get("cm");
+  if (p.get("cb") != null) TL.cmpBatch = +p.get("cb");
+}
+function writeHash() { history.replaceState(null, "", `#view=${state.view}&run=${state.run}&a=${state.a}&b=${state.b}` + (state.view === "compare" && state.cmpMode === "traj" ? `&cm=traj${TL.cmpBatch != null ? "&cb=" + TL.cmpBatch : ""}` : "")); }
+const GLOSSARY = [
+  ["M / D", "M = measured: printed in the log (a verl step metric or a VERL_TIMELINE span / argument). D = derived: arithmetic on measured numbers; the tooltip gives the formula."],
+  ["step window", "From a step's start to the next step's start (start→next); the step itself lasts timing_s/step and ends when update_weights returns (the sync.trainer_send hand-off)."],
+  ["gen wait", "timing_s/gen: how long the trainer waited for rollouts, i.e. the exposed rollout time (near 0 when rollout overlaps training)."],
+  ["update_weights vs sync span", "update_weights (timing_s/update_weights) is the part of the weight sync the trainer blocks on; the sync span is the whole driver-side sync, which with the async sync keeps running while the next step trains."],
+  ["wait prev sync", "Blocking update_weights time spent waiting for the previous asynchronous sync to finish (covered by an earlier step's sync span)."],
+  ["bubble", "A rollout replica that is up with no request in its engine (neither generating nor paused)."],
+  ["turn / trajectory", "A turn is one request span (submit to finish: gate wait, prefill to the first token, decode); a trajectory is the turns sharing a request sid."],
+  ["TP device", "tp × nnodes of a rollout replica; per-device rates divide by the total over replicas (on TPU v7x a device is one TensorCore)."],
+];
+function glossaryHtml() { return `<details class="about glossary"><summary>Glossary</summary><dl>${GLOSSARY.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl></details>`; }
+function structure(main) {
+  // trellis page structure: view head (title, one line, About this view + Glossary side by side), then one
+  // <section> per panel: <h2> title, .sub line, content in a .panel card.
+  const kids = [...main.children];
+  if (kids[0] && kids[0].tagName === "H2") {
+    const sec = document.createElement("section"); sec.className = "viewhead";
+    main.insertBefore(sec, kids[0]); sec.appendChild(kids[0]);
+    let i = 1;
+    if (kids[i] && kids[i].matches("p.sub")) { kids[i].classList.add("head1"); sec.appendChild(kids[i]); i++; }
+    const folds = document.createElement("div"); folds.className = "folds"; sec.appendChild(folds);
+    if (kids[i] && kids[i].tagName === "DETAILS") { kids[i].classList.add("about"); folds.appendChild(kids[i]); }
+    folds.insertAdjacentHTML("beforeend", glossaryHtml());
+  }
+  let cur = null;
+  for (const el of [...main.children]) {
+    if (el.tagName === "H3") {
+      cur = {sec: document.createElement("section"), panel: null};
+      main.insertBefore(cur.sec, el);
+      const h2 = document.createElement("h2"); h2.innerHTML = el.innerHTML; cur.sec.appendChild(h2); el.remove();
+      continue;
+    }
+    if (!cur) continue;
+    if (el.tagName === "SECTION" || el.id === "tl-acct" || el.id === "tj-summary") { cur = null; continue; }
+    if (el.matches("p.sub") && !cur.panel) { cur.sec.appendChild(el); continue; }
+    if (!cur.panel) { cur.panel = document.createElement("div"); cur.panel.className = "panel"; cur.sec.appendChild(cur.panel); }
+    cur.panel.appendChild(el);
+  }
+  for (const d of main.querySelectorAll("details:not(.about)")) d.classList.add("about");
+}
+function headerSource() {
+  const run = RUNS[state.run], A = RUNS[state.a], B = RUNS[state.b];
+  const origin = SERVED ? "origin = first log event" : "origin = first step start";
+  return {
+    runs: `sources: ${run.source}`,
+    compare: A && B ? `compare: ${A.label} (A) vs ${B.label} (B); deltas are B minus A` : "",
+    timeline: `timeline: ${run.label}; ${origin}; keys w/s zoom, a/d pan, 0 fit`,
+    samplers: `samplers: ${run.label}`,
+    traj: `trajectories: ${run.label}; ${origin}; keys w/s zoom, a/d pan, 0 fit`,
+    whatif: `what-if: ${run.label}`,
+  }[state.view] || "";
+}
+function render() {
+  writeHash();
+  document.getElementById("tabs").innerHTML = VIEWS.map(([k, l]) => `<button data-v="${k}" class="${k === state.view ? "on" : ""}">${l}</button>`).join("");
+  for (const b of document.querySelectorAll("#tabs button")) b.onclick = () => { state.view = b.dataset.v; render(); };
+  const rs = document.getElementById("run-sel");
+  rs.innerHTML = RUNS.map((r, i) => `<option value="${i}"${i === state.run ? " selected" : ""}>${esc(r.label)}</option>`).join("");
+  rs.onchange = () => { state.run = +rs.value; render(); };
+  document.getElementById("run-pick").style.display = state.view === "compare" || RUNS.length < 2 ? "none" : "";
+  const pair = document.getElementById("pair-pick");
+  pair.style.display = state.view === "compare" && RUNS.length > 1 ? "" : "none";
+  const opts = sel => RUNS.map((r, i) => `<option value="${i}"${i === sel ? " selected" : ""}>${esc(r.label)}</option>`).join("");
+  const ca = document.getElementById("cmp-a"), cb = document.getElementById("cmp-b");
+  ca.innerHTML = opts(state.a); cb.innerHTML = opts(state.b);
+  ca.onchange = () => { state.a = +ca.value; render(); };
+  cb.onchange = () => { state.b = +cb.value; render(); };
+  document.getElementById("cmp-swap").onclick = () => { [state.a, state.b] = [state.b, state.a]; render(); };
+  document.getElementById("theme").onclick = () => {
+    const root = document.documentElement, dark = getComputedStyle(root).colorScheme.includes("dark");
+    root.dataset.theme = dark ? "light" : "dark";
+    try { localStorage.setItem("rx-theme", root.dataset.theme); } catch (e) { /* storage blocked */ }
+    refreshPalette(); render();
+  };
+  const main = document.getElementById("main");
+  if (!RUNS.length) { main.innerHTML = `<div class="warn">No runs embedded.</div>`; return; }
+  document.getElementById("src").textContent = headerSource();
+  const V = {runs: [renderRuns, bindRuns], timeline: [renderTimeline, bindTimeline], traj: [renderTraj, bindTraj], samplers: [renderSamplers, bindSamplers], compare: [renderCompare, bindCompare], whatif: [renderWhatif, bindWhatif]}[state.view] || [renderRuns, bindRuns];
+  main.innerHTML = V[0]();
+  structure(main);
+  const h2 = main.querySelector(".viewhead h2");
+  if (h2 && state.view !== "compare") h2.textContent += ": " + RUNS[state.run].label;
+  if (h2 && state.view === "compare" && RUNS.length > 1) h2.textContent += `: ${RUNS[state.a].label} (A) vs ${RUNS[state.b].label} (B)`;
+  V[1]();
+}
+// ---------------------------------------------------------------------------------------------------------------
+// served mode: summaries from index.json, turn shards fetched lazily for the visible window
+// ---------------------------------------------------------------------------------------------------------------
+const LIVE = {index: null, loading: "", timer: null, maxAuto: 12};
+async function fetchJson(url) {
+  let bytes;
+  if (window.__BUNDLE__ && window.__BUNDLE__[url]) {
+    const raw = atob(window.__BUNDLE__[url]);
+    bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  } else {
+    const r = await fetch(url + (url.includes("?") ? "&" : "?") + "t=" + Date.now(), {cache: "no-store"});
+    if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+    bytes = new Uint8Array(await r.arrayBuffer());
+  }
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b) {  // .gz served as a plain file (no Content-Encoding) or bundled
+    bytes = new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());
+  }
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+function emptyReq(info) {
+  const q = {n: 0, rep: [], ts: [], dur: [], admit: [], first: [], in: [], out: [], wv: [], stop: [], stop_names: []};
+  if (info.has_sid) { q.sid = []; q.sid_names = []; } else if (info.has_rid) { q.rid = []; q.rid_names = []; }
+  if (info.has_cached) q.cached = [];
+  if (info.has_sid) q.bt = [];
+  return q;
+}
+function mergeTable(dst, src) {
+  const remap = (key, namesKey) => {
+    if (!src[key]) return;
+    dst[key] = dst[key] || []; dst[namesKey] = dst[namesKey] || [];
+    const idx = dst["_" + namesKey] || (dst["_" + namesKey] = new Map(dst[namesKey].map((n, i) => [n, i])));
+    const names = src[namesKey];
+    for (const c of src[key]) {
+      if (c < 0) { dst[key].push(-1); continue; }
+      let j = idx.get(names[c]);
+      if (j === undefined) { j = dst[namesKey].length; dst[namesKey].push(names[c]); idx.set(names[c], j); }
+      dst[key].push(j);
+    }
+  };
+  for (const k of ["rep", "ts", "dur", "admit", "first", "in", "out", "wv", "cached", "bt"]) {
+    if (!src[k]) continue;
+    if (k === "bt" && !dst.bt) dst.bt = new Array(dst.n).fill(null);  // keep the column aligned with earlier shards
+    dst[k] = dst[k] || [];
+    for (const v of src[k]) dst[k].push(v);
+  }
+  remap("stop", "stop_names"); remap("sid", "sid_names"); remap("rid", "rid_names");
+  dst.n += src.n;
+}
+function setLoading(html) { LIVE.loading = html; liveStatus(); }
+function liveStatus() {
+  const el = document.getElementById("live-status"); if (!el || !SERVED || !LIVE.index) return;
+  const idx = LIVE.index, ago = Math.round((Date.now() / 1000 - idx.generated) / 60);
+  const runs = idx.runs.map(e => `${esc(e.label)}: step ${e.latest_step ?? "–"} (${(e.n_requests || 0).toLocaleString()} turns)`).join(" · ");
+  el.innerHTML = `<b>live</b> · updated ${esc(idx.generated_iso)} (${ago} min ago) · ${runs}${LIVE.newer ? ` · <a href="#" id="live-reload">new data at ${esc(LIVE.newer)}: reload</a>` : ""}${LIVE.loading ? " · " + LIVE.loading : ""}`;
+  const rl = document.getElementById("live-reload"); if (rl) rl.onclick = ev => { ev.preventDefault(); location.reload(); };
+  const la = document.getElementById("live-load-anyway"); if (la) la.onclick = ev => { ev.preventDefault(); LIVE.maxAuto = 1e9; scheduleShardLoad(); };
+}
+async function pollIndex() {
+  try { const idx = await fetchJson(CONFIG.index); if (idx.generated !== LIVE.index.generated) LIVE.newer = idx.generated_iso; } catch (e) { /* keep the old status */ }
+  liveStatus();
+}
+async function loadServed() {
+  const idx = await fetchJson(CONFIG.index);
+  LIVE.index = idx;
+  const entries = idx.runs.filter(e => !CONFIG.runs || CONFIG.runs.includes(e.label));
+  const sums = await Promise.all(entries.map(e => fetchJson(e.summary)));
+  sums.forEach((s, i) => { s.req = emptyReq(s.info); s.shards = entries[i].shards; s._loaded = new Set(); RUNS.push(s); });
+  state.b = Math.min(1, RUNS.length - 1);
+  if (CONFIG.view) state.view = CONFIG.view;
+  setInterval(pollIndex, 60000);
+}
+function shardWindow() {  // time window whose turns the current view needs, or null
+  if (state.view === "traj") {
+    const w = TL.trajStep !== "" ? stepWindowOf(TL.run, TL.trajStep) : null;
+    return w ? [Math.max(w[0], TL.t0), Math.min(w[1], TL.t1)] : [TL.t0, TL.t1];
+  }
+  if (state.view === "timeline" && Object.values(TL.expanded).some(Boolean)) return [TL.t0, TL.t1];
+  return null;
+}
+async function ensureShards(run, a, b) {
+  if (!SERVED || !run.shards) return 0;
+  const need = run.shards.filter(s => !run._loaded.has(s.key) && s.n > 0 && s.b >= a && s.a <= b);
+  if (!need.length) return 0;
+  if (need.length > LIVE.maxAuto) {
+    setLoading(`${need.length} turn shards in view: zoom in / pick a step, or <a href="#" id="live-load-anyway">load them anyway</a>`);
+    return 0;
+  }
+  setLoading(`loading ${need.length} turn shard(s)…`);
+  const tabs = await Promise.all(need.map(s => fetchJson(s.file)));
+  need.forEach((s, i) => { if (!run._loaded.has(s.key)) { mergeTable(run.req, tabs[i]); mergeAgent(run, tabs[i].agent); run._loaded.add(s.key); } });
+  run._R = null; run._T = null;
+  setLoading("");
+  return need.length;
+}
+function scheduleShardLoad() {
+  if (!SERVED) return;
+  clearTimeout(LIVE.timer);
+  LIVE.timer = setTimeout(async () => {
+    const run = TL.run, w = run && shardWindow();
+    if (!w) return;
+    const n = await ensureShards(run, w[0], w[1]);
+    if (n && (state.view === "timeline" || state.view === "traj") && TL.run === run) {
+      TL.rows = tlBuildRows(run); tlResize(); tlDraw(); updateBatchLegend(run);
+      const c = document.getElementById("tj-count"); if (c) c.textContent = `${TL.trajCount} rows`;
+      if (state.view === "traj") { const box = document.getElementById("tj-summary"); if (box) box.innerHTML = trajSummary(run); }
+    }
+  }, 250);
+}
+
+try { const t = localStorage.getItem("rx-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) { /* storage blocked */ }
+refreshPalette();
+const BENCH = /bench=1/.test(location.hash);
+if (SERVED) {
+  loadServed().then(() => { readHash(); render(); liveStatus(); }).catch(e => {
+    document.getElementById("main").innerHTML = `<div class="err">Could not load ${esc(CONFIG.index)}: ${esc(e.message)}</div>`;
+  });
+} else {
+  readHash();
+  render();
+}
+if (BENCH) {  // perf self-check: expand every replica and time redraws at a few zoom levels
+  const out = [];
+  const t = performance.now(); state.view = "timeline"; render(); out.push(`timeline render ${(performance.now() - t).toFixed(0)} ms`);
+  let t1 = performance.now(); for (const r of TL.run.replicas) TL.expanded[r.index] = true; TL.rows = tlBuildRows(TL.run); tlResize(); out.push(`expand all ${(performance.now() - t1).toFixed(0)} ms, ${TL.rows.length} rows, ${TL.height} px`);
+  for (const f of [1, 0.1, 0.01]) {
+    tlFit(); const c = (TL.t0 + TL.t1) / 2, hw = (TL.t1 - TL.t0) / 2 * f; TL.t0 = c - hw; TL.t1 = c + hw;
+    for (const sy of [0, Math.max(0, TL.height / 2 - TL.viewH / 2)]) { TL.scrollY = sy; t1 = performance.now(); tlDraw(); out.push(`draw zoom ${f} scroll ${sy.toFixed(0)}: ${(performance.now() - t1).toFixed(1)} ms`); }
+  }
+  t1 = performance.now(); state.view = "traj"; render(); out.push(`trajectories view ${(performance.now() - t1).toFixed(0)} ms, ${TL.rows.length} rows`);
+  document.getElementById("errors").insertAdjacentHTML("beforeend", `<pre id="bench">${out.join("\n")}</pre>`);
+}
+window.addEventListener("resize", () => { if (state.view === "timeline") bindTimeline(); if (state.view === "traj") bindTraj(); });
+</script>
+</body>
+</html>
