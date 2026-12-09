@@ -228,6 +228,7 @@ def test_server_timeline_prints_requests_drain_pause_and_rpcs(timeline_on, capsy
     req0, req1 = (e for e in events if e["name"] == "request")
     assert req0["lane"] == "requests"
     assert {k: req0["args"][k] for k in ("in", "out", "stop", "wv")} == {"in": 4, "out": 3, "stop": "length", "wv": 0}
+    assert req0["args"]["rid"] == "req-0" and "cached" not in req0["args"]  # no extra_fields on this fake output
     assert 0 <= req0["args"]["admit"] <= req0["args"]["first"] <= req0["dur"] + 1e-3
     assert {k: req1["args"][k] for k in ("in", "wv")} == {"in": 1, "wv": 1}
     drain, abort, paused = (next(e for e in events if e["name"] == n) for n in ("drain", "abort", "paused"))
@@ -316,6 +317,57 @@ def test_server_timeline_tracks_add_request_collector_outputs(timeline_on, capsy
     assert {k: request["args"][k] for k in ("in", "out", "stop")} == {"in": 2, "out": 3, "stop": "length"}
     assert 0 <= request["args"]["admit"] <= request["args"]["first"] <= request["dur"] + 1e-3
     assert not server._tl_admit and not server._tl_first and not server._tl_finish
+
+
+def test_server_timeline_records_request_id_and_cached_prompt_tokens(timeline_on, capsys):
+    """``rid`` ties the turns of an agent trajectory together; ``cached`` is vLLM's prefix-cache hit for the request."""
+
+    class _CachedBase(_FakeHttpServer):
+        async def generate(self, prompt_ids, sampling_params, request_id, priority=0):
+            output = await super().generate(prompt_ids, sampling_params, request_id, priority)
+            output.extra_fields = {"global_steps": 0, "num_cached_tokens": 3}
+            return output
+
+    class _CachedServer(vLLMServerTimelineMixin, _CachedBase):
+        pass
+
+    server = _CachedServer()
+
+    async def scenario():
+        await server.launch_server()
+        return await server.generate([5, 6, 7, 8], {}, "session-sample-2-rollout-5-abc")
+
+    asyncio.run(scenario())
+    (request,) = [e for e in _events(capsys.readouterr().out) if e["name"] == "request"]
+    assert request["args"]["rid"] == "session-sample-2-rollout-5-abc"
+    assert (request["args"]["in"], request["args"]["cached"]) == (4, 3)
+
+
+def test_server_timeline_records_the_caller_session_id(timeline_on, capsys):
+    """verl passes a fresh uuid as ``request_id`` but the caller's (uni-agent session) id as ``session_id``."""
+
+    class _SessionBase(_FakeHttpServer):
+        async def generate(self, prompt_ids, sampling_params, request_id, priority=0, session_id=None):
+            return await super().generate(prompt_ids, sampling_params, request_id, priority)
+
+    class _SessionServer(vLLMServerTimelineMixin, _SessionBase):
+        pass
+
+    server = _SessionServer()
+
+    async def scenario():
+        await server.launch_server()
+        await server.generate([5, 6], {}, "uuid-turn-1", session_id="session-sample-2-rollout-5-abc")
+        await server.generate([5, 6, 7], {}, request_id="uuid-turn-2", session_id="session-sample-2-rollout-5-abc")
+        await server.generate([5], {}, "uuid-no-session")
+
+    asyncio.run(scenario())
+    requests = [e["args"] for e in _events(capsys.readouterr().out) if e["name"] == "request"]
+    assert [(a["rid"], a.get("sid")) for a in requests] == [
+        ("uuid-turn-1", "session-sample-2-rollout-5-abc"),
+        ("uuid-turn-2", "session-sample-2-rollout-5-abc"),
+        ("uuid-no-session", None),
+    ]
 
 
 # ----------------------------------------------------------------------------------------------------------------------
