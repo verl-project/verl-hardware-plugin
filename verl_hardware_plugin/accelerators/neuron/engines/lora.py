@@ -5,10 +5,14 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+from math import prod
 
 import torch
+import torch.distributed as dist
+import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
 
+from ..weight_sync.device_buckets import describe, owned_shards, sum_int32
 from .snapshots import _sharded_parameters
 
 # HF projection names verl accepts in model.target_modules, and the TorchTitan
@@ -84,10 +88,67 @@ def lora_modules(model_parts):
                 yield _clean(name), child
 
 
-def _full(parameter):
-    # Adapters are small: gather them on the host, clear of Neuron collective size limits.
-    value = parameter.detach().to("cpu")
-    return value.full_tensor() if isinstance(value, DTensor) else value
+def _factors(model_parts):
+    factors = {}
+    for name, module in lora_modules(model_parts):
+        factors[name + ".lora_a.weight"] = module.lora_a.weight
+        factors[name + ".lora_b.weight"] = module.lora_b.weight
+    return dict(sorted(factors.items()))
+
+
+def _write(words, offset, shard, local):
+    """Place the FP32 bits of one shard in its full factor; column shards are padded to whole rows."""
+    if tuple(local.shape) != shard.sizes:
+        raise ValueError(f"LoRA shard shape {tuple(local.shape)} disagrees with its placement {shard.sizes}")
+    source = local.detach()
+    if source.storage_offset():
+        source = source.clone()
+    source = source.float()
+    (row, column), (rows, columns), width = shard.offsets, shard.sizes, shard.shape[1]
+    if columns != width:
+        source = F.pad(source, (column, width - column - columns))
+    words.narrow(0, offset + row * width, rows * width).copy_(source.reshape(-1).view(torch.int32))
+
+
+class AdapterGather:
+    """Full FP32 LoRA factors from one tiled INT32 sum per mesh axis, instead of one gather per tensor.
+
+    As in the full-weight export, each shard box has one elected owner. Owners write the FP32 bits
+    of their shards into a zeroed buffer of every full factor, so the sums only add zeros to each
+    value and every rank ends with bit-exact factors. The layout is exchanged once and cached.
+    """
+
+    def __init__(self, model_parts, groups, metadata_group, device):
+        local = {name: describe(value) for name, value in _factors(model_parts).items()}
+        if not local:
+            raise ValueError("LoRA is enabled but the actor has no LoRA modules")
+        if any(len(shard.shape) != 2 for shard in local.values()):
+            raise ValueError("LoRA factors must be matrices")
+        if metadata_group is None:
+            metadata, rank = [local], 0
+        else:
+            metadata = [None] * dist.get_world_size(metadata_group)
+            dist.all_gather_object(metadata, local, group=metadata_group)
+            rank = dist.get_rank(metadata_group)
+        if prod(dist.get_world_size(group) for group in groups) != len(metadata):
+            raise ValueError("The reduction groups must span every actor rank exactly once")
+        self.owned = owned_shards(metadata, rank)
+        self.offsets, numel = {}, 0
+        for name, shard in local.items():
+            self.offsets[name] = (numel, shard.shape)
+            numel += prod(shard.shape)
+        self.numel, self.groups, self.device = numel, groups, device
+
+    def __call__(self, model_parts):
+        factors = _factors(model_parts)
+        words = torch.zeros(self.numel, dtype=torch.int32, device=self.device)
+        for name, shard in self.owned.items():
+            value = factors[name]
+            local = value.to_local() if isinstance(value, DTensor) else value
+            _write(words, self.offsets[name][0], shard, local.to(self.device))
+        sum_int32(words, self.groups)
+        values = words.cpu().view(torch.float32)
+        return {name: values[start : start + prod(shape)].view(shape) for name, (start, shape) in self.offsets.items()}
 
 
 def _projections(name, lora_b, hf_config):
@@ -107,15 +168,15 @@ def _projections(name, lora_b, hf_config):
     yield prefix + "wv", rows[:, query + head_dim :].reshape(-1, lora_b.shape[1])
 
 
-def adapter_tensors(model_parts, to_hf, hf_config):
-    """Gather full host BF16 adapters as {HF base}.lora_{A,B}.weight, with alpha/rank folded into B.
+def adapter_tensors(model_parts, factors, to_hf, hf_config):
+    """Full host BF16 adapters as {HF base}.lora_{A,B}.weight, with alpha/rank folded into B.
 
-    Every rank must call this: DTensor gathers follow module order, which is identical across ranks.
+    factors maps each native factor name to its full FP32 value, as AdapterGather returns it.
     """
     exported = {}
     for name, module in lora_modules(model_parts):
-        lora_a = _full(module.lora_a.weight).to(torch.bfloat16)
-        lora_b = _full(module.lora_b.weight).float() * module._lora_scaling
+        lora_a = factors[name + ".lora_a.weight"].to(torch.bfloat16)
+        lora_b = factors[name + ".lora_b.weight"] * module._lora_scaling
         for native, rows in _projections(name, lora_b, hf_config):
             hf_names = list(to_hf({native + ".weight": rows}))
             if len(hf_names) != 1 or not hf_names[0].endswith(".weight"):

@@ -305,6 +305,8 @@ RUN_DIR="$NEURON_EXAMPLE_DIR/runs/lora-$(date +%Y%m%d-%H%M%S)" \
   adapters disabled, so no separate reference engine starts.
 - `neuron_nixl` sends only the adapters (`<module>.lora_A.weight` and
   `<module>.lora_B.weight`, with `lora_alpha / lora_rank` folded into B). The
+  actor gathers all of them at once on the NeuronCores, with one tiled sum per
+  training mesh axis instead of one collective per tensor. The
   pinned vLLM-Neuron has no LoRA support for Qwen3, so each rollout TP worker
   keeps a device copy of the base weights that LoRA changes and computes
   `W0 + B @ A` for its own shard on the NeuronCore, writing it into the

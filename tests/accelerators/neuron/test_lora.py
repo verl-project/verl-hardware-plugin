@@ -18,8 +18,10 @@ from torch import nn
 from torch.fx.experimental.proxy_tensor import make_fx
 
 from verl_hardware_plugin.accelerators.neuron.engines.lora import (
+    AdapterGather,
     adapter_tensors,
     disabled_adapters,
+    lora_modules,
     lora_spec,
 )
 from verl_hardware_plugin.accelerators.neuron.engines.snapshots import restore_model_parts, save_model_parts
@@ -130,6 +132,12 @@ def to_hf(state_dict):
     return converted
 
 
+def export(model_parts, hf_config=HF_CONFIG, convert=to_hf):
+    """The trainer's adapter export in a single process."""
+    factors = AdapterGather(model_parts, [], None, "cpu")(model_parts)
+    return adapter_tensors(model_parts, factors, convert, hf_config)
+
+
 def split_fused_rows(fused):
     """Independent oracle for the fused wqkv row order: (groups, q_per_group + 2, head_dim) rows."""
     rows = fused.reshape(GROUPS, HEADS // GROUPS + 2, HEAD_DIM, -1)
@@ -179,7 +187,7 @@ def resident_layout(weights, rank, size):
 
 def test_adapter_export_uses_peft_names_folds_scale_and_splits_fused_qkv():
     model = fake_actor()
-    exported = adapter_tensors([model], to_hf, HF_CONFIG)
+    exported = export([model])
     projections = [ATTENTION + f"{kind}_proj" for kind in "qkvo"] + [
         MLP + f"{kind}_proj" for kind in ("down", "gate", "up")
     ]
@@ -197,7 +205,7 @@ def test_adapter_export_uses_peft_names_folds_scale_and_splits_fused_qkv():
 def test_adapter_export_rejects_a_fused_shape_that_disagrees_with_the_config():
     config = SimpleNamespace(**{**vars(HF_CONFIG), "num_key_value_heads": 1})
     with pytest.raises(ValueError, match="Fused QKV adapter shape"):
-        adapter_tensors([fake_actor()], to_hf, config)
+        export([fake_actor()], config)
 
 
 def test_adapter_bases_recognize_only_complete_adapter_schedules():
@@ -273,9 +281,7 @@ def test_adapter_only_sync_merges_into_resident_shards_without_replacing_storage
     monkeypatch.setattr(torch.distributed, "barrier", lambda **kwargs: None)
     initial = fake_actor(seed=0)
     base = hf_weights(initial, merged=False)
-    schedule = [
-        (name, tuple(value.shape), "bfloat16") for name, value in adapter_tensors([initial], to_hf, HF_CONFIG).items()
-    ]
+    schedule = [(name, tuple(value.shape), "bfloat16") for name, value in export([initial]).items()]
     adapter_numel = sum(torch.Size(shape).numel() for name, shape, dtype in schedule)
     assert adapter_numel < sum(value.numel() for value in base.values()) / 2
     for tp_rank in range(tp_size):
@@ -299,7 +305,7 @@ def test_adapter_only_sync_merges_into_resident_shards_without_replacing_storage
                     with torch.no_grad():
                         module.lora_b.weight.mul_(seed)
             sizes.clear()
-            exported = adapter_tensors([actor], to_hf, HF_CONFIG)
+            exported = export([actor])
             asyncio.run(checkpoint_engine.NeuronNixlCheckpointEngine.send_weights(engine, exported.items()))
             applied = NeuronWorkerExtension.weight_sync_recv(worker, schedule, 64)
             assert not payloads
@@ -315,7 +321,7 @@ def test_adapter_only_sync_merges_into_resident_shards_without_replacing_storage
 @pytest.mark.parametrize("tp_size", [1, 2])
 def test_device_merge_is_one_static_graph_per_resident_tensor_over_a_separate_base(tp_size):
     actor = fake_actor(seed=0)
-    exported = adapter_tensors([actor], to_hf, HF_CONFIG)
+    exported = export([actor])
     schedule = [(name, tuple(value.shape), "bfloat16") for name, value in exported.items()]
     for tp_rank in range(tp_size):
         resident = resident_layout(hf_weights(actor, merged=False), tp_rank, tp_size)
@@ -361,10 +367,7 @@ def test_receiver_publishes_adapter_inventory_only_for_adapter_schedules(monkeyp
     monkeypatch.setattr(worker_extension, "NixlEndpoint", lambda *args, **kwargs: endpoint)
     monkeypatch.setenv("NEURON_RT_VISIBLE_CORES", "0")
     worker = SimpleNamespace(device="neuron:0", rank=1, model_runner=SimpleNamespace(model=model))
-    schedule = [
-        (name, tuple(value.shape), "bfloat16")
-        for name, value in adapter_tensors([fake_actor()], to_hf, HF_CONFIG).items()
-    ]
+    schedule = [(name, tuple(value.shape), "bfloat16") for name, value in export([fake_actor()]).items()]
     if not lora:
         schedule = [(name, tuple(value.shape), "bfloat16") for name, value in hf_weights(fake_actor(), False).items()]
     spec = {"store_host": "localhost", "store_port": 1, "rollout_tp": 2, "timeout_s": 30, "replicas": 1, "replica": 0}
@@ -433,7 +436,7 @@ def test_native_qwen3_lora_export_matches_torchtitan_fused_qkv_layout():
         head_dim=attention.head_dim,
         hidden_size=model_spec.model.dim,
     )
-    exported = adapter_tensors([model], Qwen3StateDictAdapter(model_spec.model, None).to_hf, hf)
+    exported = export([model], hf, Qwen3StateDictAdapter(model_spec.model, None).to_hf)
     fused = attention.qkv_linear
     assert isinstance(fused, FusedQKVLinear)
     effective = fused.wqkv.weight + fused.wqkv._lora_scaling * fused.wqkv.lora_b.weight @ fused.wqkv.lora_a.weight
@@ -448,18 +451,51 @@ def test_native_qwen3_lora_export_matches_torchtitan_fused_qkv_layout():
         torch.testing.assert_close(base[name] + delta, split[name], rtol=2e-2, atol=2e-2)
 
 
-def test_adapter_shards_are_gathered_on_the_host():
-    from unittest.mock import Mock
+def _check_sharded_gather(rank, world_size, rendezvous):
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
 
-    from torch.distributed.tensor import DTensor
+    from verl_hardware_plugin.accelerators.neuron.weight_sync import device_buckets
 
-    from verl_hardware_plugin.accelerators.neuron.engines.lora import _full
+    # Small tiles: several per sum, most starting at a nonzero storage offset.
+    device_buckets.ALL_REDUCE_TILE_BYTES = 64
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
+    try:
+        mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("fsdp", "tp"))
+        actor = fake_actor(seed=3)
+        # TorchTitan TP: colwise linears shard B rows, rowwise linears A columns; FSDP shards rows.
+        for name, module in lora_modules([actor]):
+            rowwise = name.endswith((".wo", ".w2"))
+            for factor, tp in (
+                ("lora_a", Shard(1) if rowwise else Replicate()),
+                ("lora_b", Replicate() if rowwise else Shard(0)),
+            ):
+                linear = getattr(module, factor)
+                linear.weight = nn.Parameter(distribute_tensor(linear.weight.detach(), mesh, [Shard(0), tp]))
+        groups = [mesh["tp"].get_group(), mesh["fsdp"].get_group()]
+        gather = AdapterGather([actor], groups, dist.group.WORLD, "cpu")
+        exported = adapter_tensors([actor], gather([actor]), to_hf, HF_CONFIG)
+        expected = export([fake_actor(seed=3)])
+        assert exported.keys() == expected.keys()
+        assert all(torch.equal(exported[name], value) for name, value in expected.items())
+        # A later policy version: the cached layout must read the live shards again.
+        with torch.no_grad():
+            for _, module in lora_modules([actor]):
+                module.lora_b.weight.add_(1)
+        factors = gather([actor])
+        for name, module in lora_modules([actor]):
+            for factor in ("lora_a", "lora_b"):
+                value = getattr(module, factor).weight
+                assert isinstance(value, DTensor)
+                assert torch.equal(factors[f"{name}.{factor}.weight"], value.full_tensor()), name
+        with pytest.raises(ValueError, match="span every actor rank"):
+            AdapterGather([actor], groups[:1], dist.group.WORLD, "cpu")
+    finally:
+        dist.destroy_process_group()
 
-    shard = Mock(spec=DTensor)
-    shard.detach.return_value = shard
-    host = Mock(spec=DTensor)
-    shard.to.return_value = host
-    host.full_tensor.return_value = torch.ones(2, 3)
-    shard.full_tensor.side_effect = AssertionError("adapters must not use a device collective")
-    torch.testing.assert_close(_full(shard), torch.ones(2, 3))
-    shard.to.assert_called_once_with("cpu")
+
+def test_sharded_adapters_are_gathered_bit_exactly_with_one_sum_per_mesh_axis(tmp_path):
+    import torch.multiprocessing as mp
+
+    mp.spawn(_check_sharded_gather, args=(4, f"file://{tmp_path / 'rendezvous'}"), nprocs=4, join=True)

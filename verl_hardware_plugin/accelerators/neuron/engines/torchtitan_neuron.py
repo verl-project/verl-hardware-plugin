@@ -23,11 +23,12 @@ from verl.workers.engine.torchtitan import transformer_impl as titan_impl
 from verl.workers.engine.torchtitan.transformer_impl import TorchTitanEngineWithLMHead
 from verl.workers.engine.utils import detach_tree
 
+from ..weight_sync.device_buckets import mesh_axis_groups
 from .batch import host_jagged, padded_inputs
 from .checkpoint import NeuronCheckpointManager
 from .compat import configure_torch_compile_for_neuron
 from .config import NeuronTorchtitanEngineConfig
-from .lora import adapter_tensors, converter_config, disabled_adapters, lora_spec
+from .lora import AdapterGather, adapter_tensors, converter_config, disabled_adapters, lora_spec
 from .tensor_parallel import token_statistics
 
 _actor_engine: TorchTitanNeuronEngineWithLMHead | None = None
@@ -124,6 +125,7 @@ class TorchTitanNeuronEngineWithLMHead(TorchTitanEngineWithLMHead):
             parallel_dims = _actor_engine.parallel_dims
         # verl computes reference log-probs with the actor's adapters disabled when LoRA is on.
         self.lora = None if engine_config.forward_only else lora_spec(model_config)
+        self.adapter_gather = None
         with native_config_overrides(model_config.hf_config, optimizer_config, parallel_dims, self.lora):
             super().__init__(model_config, engine_config, optimizer_config, checkpoint_config)
 
@@ -222,7 +224,11 @@ class TorchTitanNeuronEngineWithLMHead(TorchTitanEngineWithLMHead):
         return [(name, tuple(value.shape), "bfloat16") for name, value in self.hf_parameters().items()]
 
     def _adapter_tensors(self):
-        return adapter_tensors(self.module, self.checkpointer.sd_adapter.to_hf, self.model_config.hf_config)
+        if self.adapter_gather is None:
+            groups = mesh_axis_groups(self.parallel_dims)
+            self.adapter_gather = AdapterGather(self.module, groups, self.checkpointer.pg, self.trainer.device)
+        factors = self.adapter_gather(self.module)
+        return adapter_tensors(self.module, factors, self.checkpointer.sd_adapter.to_hf, self.model_config.hf_config)
 
     def disable_adapter(self):
         if self.lora is None:
