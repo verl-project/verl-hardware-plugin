@@ -8,8 +8,9 @@ the vLLM request id (``rid``) and the caller's session id (``sid``). uni-agent u
 (``session-sample-<i>-rollout-<j>-<uuid>``) as the caller id of every turn of a trajectory, so grouping the request
 spans by ``sid`` gives each trajectory's turns. (verl's ``LLMServerClient`` passes a fresh uuid per turn as the vLLM
 request id, so ``rid`` alone only groups turns under ``rollout.full_determinism`` or in logs rewritten by
-``remap_rids.py``; spans without ``sid``, from plugins before this change, fall back to ``rid``.) Per turn: queueing at the submission gate, time to first token, decode time, prompt / cached / generated
-tokens and the replica that served it. The gap between two turns is the time the agent spent outside the model
+``remap_rids.py``; spans without ``sid``, from plugins before this change, fall back to ``rid``.) Per turn: queueing
+at the submission gate, time to first token, decode time, prompt / cached / generated tokens and the replica that
+served it. The gap between two turns is the time the agent spent outside the model
 (tool calls, environment, gateway). When the agent framework also prints ``agent`` spans (uni-agent with
 ``DEBUG_INFERENCE_LOGS=1``), those gaps are split into the individual tool calls, and each trajectory gets its sandbox
 startup, setup, agent loop and reward phases.
