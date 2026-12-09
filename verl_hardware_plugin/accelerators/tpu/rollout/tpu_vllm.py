@@ -279,6 +279,34 @@ class TPUvLLMHttpServer(vLLMServerTimelineMixin, vLLMHttpServer):
             return TPU_SYNC_WORKER_EXTENSION_CLS
         return super()._get_worker_extension_cls()
 
+    async def pause_generation_keep_kv(self) -> int:
+        """Pauses generation for a weight sync, keeping the in-flight requests and their KV cache.
+
+        The tpu-sync checkpoint engine calls this instead of ``abort_all_requests`` when
+        ``engine_kwargs.tpu-sync.keep_kv_across_sync`` is set. vLLM's ``keep`` mode freezes the scheduler with the
+        requests in place, and ``clear_cache=False`` keeps their KV blocks and the prefix cache, so after
+        ``resume_generation`` the requests continue decoding with the new weights. Requests that arrive meanwhile are
+        queued by the engine and scheduled after the resume.
+
+        Returns:
+            The number of requests kept in flight (0 on the actors of a multi-node replica that own no engine).
+
+        Raises:
+            RuntimeError: vLLM's ``pause_generation`` takes no ``mode`` (vLLM older than 0.32).
+        """
+        # Only node rank 0 owns AsyncLLM (see vLLMHttpServer.abort_all_requests).
+        if self.node_rank != 0:
+            return 0
+        kept = len(self.engine.output_processor.request_states)
+        try:
+            await self.engine.pause_generation(mode="keep", clear_cache=False)
+        except TypeError as e:
+            raise RuntimeError(
+                "keep_kv_across_sync needs vLLM >= 0.32, whose AsyncLLM.pause_generation takes mode='keep'"
+            ) from e
+        logger.info(f"Paused generation for a weight sync, keeping {kept} requests and their KV cache")
+        return kept
+
 
 class TPUvLLMReplica(vLLMReplica):
     """vLLM rollout replica for TPU: one server actor per host, none of which holds a chip."""
@@ -286,6 +314,14 @@ class TPUvLLMReplica(vLLMReplica):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.server_class = ray.remote(TPUvLLMHttpServer)
+
+    async def pause_generation_keep_kv(self) -> int:
+        """Pauses every server for a weight sync, keeping the in-flight requests and their KV cache.
+
+        ``resume_generation`` resumes them. Returns the number of requests kept in flight.
+        """
+        kept = await asyncio.gather(*[server.pause_generation_keep_kv.remote() for server in self.servers])
+        return sum(kept)
 
     async def init_standalone(self, resource_pool: RayResourcePool | None = None):
         # verl builds a standalone replica's workers with bin_pack=False: Ray's best-effort PACK, which fills the

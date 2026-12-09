@@ -759,6 +759,12 @@ class TPUSyncOptions:
             received with the rollout's own quantizer and writes the live weights and scales (``True``, default).
             ``False`` installs them through vLLM's checkpoint loaders instead (every rank all-gathers every tensor;
             much slower), e.g. to rule out the direct install while debugging.
+        keep_kv_across_sync: Keep the in-flight requests and their KV cache across a weight sync (``False`` by
+            default). The rollout pauses vLLM with ``mode="keep"`` and does not clear its caches, so the requests
+            continue decoding with the new weights after the resume, on top of the KV the old weights computed;
+            no request is aborted or prefilled again. ``False`` aborts the in-flight requests and resets the prefix
+            cache (the client re-submits them and they are prefilled again with the new weights). A request is
+            tagged with the weight version current when it finishes. Needs vLLM >= 0.32.
     """
 
     parallelism: int = TPU_SYNC_DEFAULT_PARALLELISM
@@ -769,6 +775,7 @@ class TPUSyncOptions:
     return_after_d2h: bool = True
     receive_into_vllm: str = "auto"
     direct_install_quantized_moe: bool = True
+    keep_kv_across_sync: bool = False
 
     @property
     def verify_norms(self) -> bool:
@@ -790,6 +797,7 @@ _SYNC_KINDS: dict[str, type] = {
     "receive_into_vllm": ReceiveIntoVllmMode,
     "return_after_d2h": bool,
     "direct_install_quantized_moe": bool,
+    "keep_kv_across_sync": bool,
 }
 assert set(_SYNC_KINDS) == {f.name for f in dataclasses.fields(TPUSyncOptions)}
 
