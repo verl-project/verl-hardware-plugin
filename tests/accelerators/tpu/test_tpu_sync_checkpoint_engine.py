@@ -1892,6 +1892,57 @@ def test_update_tpu_sync_weights_step_0_does_not_pause(fake_tpu_sync, worker_ext
     assert metrics["timing_s/tpu-sync/rollout_paused"] == 0.0
 
 
+def _keep_kv_setup(worker_ext, pause=None):
+    """One replica with ``keep_kv_across_sync`` on; ``pause`` (if set) is its ``pause_generation_keep_kv``."""
+    tp = 2
+    weights = _trainer_weights()
+    samplers = [_make_sampler(worker_ext, rank, tp, _FakeVllmModel(tp)) for rank in range(tp)]
+    events: list = []
+    manager, _ = _make_manager(
+        [_trainer_engine(rank) for rank in range(2)],
+        lambda rank: iter(weights.items()),
+        samplers,
+        events,
+        keep_kv_across_sync=True,
+    )
+    if pause is not None:
+        manager.replicas[0].pause_generation_keep_kv = lambda: pause(events)
+    return manager, events
+
+
+def test_keep_kv_across_sync_pauses_without_aborting(fake_tpu_sync, worker_ext):
+    """With keep_kv_across_sync the rollout pauses in keep mode before the install instead of aborting."""
+
+    async def pause(events):
+        events.append("pause_keep_kv")
+        return 3
+
+    manager, events = _keep_kv_setup(worker_ext, pause)
+    metrics = asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=1))
+    assert "abort" not in events
+    assert events.index("pause_keep_kv") < events.index("install_tpu_sync_weights") < events.index("resume")
+    assert metrics["timing_s/tpu-sync/rollout_paused"] > 0
+
+    # The step-0 sync does not pause the rollout at all.
+    events.clear()
+    asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=0))
+    assert "pause_keep_kv" not in events and "abort" not in events
+
+
+@pytest.mark.parametrize("has_method", [False, True])
+def test_keep_kv_across_sync_falls_back_to_abort(fake_tpu_sync, worker_ext, has_method):
+    """A replica that cannot pause in keep mode (no method, or an old vLLM) makes the sync abort instead; it is not
+    dropped."""
+
+    async def pause(events):
+        raise RuntimeError("keep_kv_across_sync needs vLLM >= 0.32")
+
+    manager, events = _keep_kv_setup(worker_ext, pause if has_method else None)
+    asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=1))
+    assert events.index("abort") < events.index("install_tpu_sync_weights") < events.index("resume")
+    assert tpu_sync_engine._live_replicas(manager) == list(enumerate(manager.replicas))
+
+
 def _return_after_d2h_setup(worker_ext, **engine_kwargs):
     tp = trainer_ranks = 2
     weights = {"current": _trainer_weights(seed=0)}

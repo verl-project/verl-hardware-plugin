@@ -289,6 +289,9 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
     * ``release_buffers_after_sync`` (default True): free the bound send tensors after every transfer
       (``release_sync_buffers``) instead of keeping them resident until the next sync. The deprecated
       environment variable ``VERL_TPU_SYNC_RELEASE_BUFFERS`` still overrides it, with a warning.
+    * ``keep_kv_across_sync`` (default False, read by the driver): pause the rollout in vLLM's ``keep`` mode for
+      the install, keeping the in-flight requests and their KV cache, instead of aborting them and resetting the
+      prefix cache. Needs vLLM >= 0.32; falls back to aborting if a replica cannot pause that way.
 
     The options are parsed by ``options.get_tpu_sync_options`` (``TPUSyncOptions``); unknown keys are an error.
     """
@@ -1047,10 +1050,18 @@ async def update_tpu_sync_weights(manager: Any, global_steps: Optional[int] = No
     }
 
 
-async def _quiesce_rollout(manager: Any, global_steps: Optional[int]) -> float:
-    """Aborts the rollout's requests (from step 1 on); returns how long it took."""
+async def _quiesce_rollout(manager: Any, global_steps: Optional[int], keep_kv: bool = False) -> float:
+    """Pauses the rollout for the install (from step 1 on); returns how long it took.
+
+    By default the in-flight requests are aborted and the prefix cache is reset; the client re-submits them, and they
+    are prefilled again with the new weights. With ``keep_kv`` (``keep_kv_across_sync``) the replicas pause in vLLM's
+    ``keep`` mode instead, so the requests keep their KV cache and continue decoding after the resume. If that pause
+    fails on any replica, the rollout falls back to aborting.
+    """
     t0 = time.perf_counter()
     if global_steps and global_steps > 0:
+        if keep_kv and await _pause_keeping_kv(manager, global_steps):
+            return time.perf_counter() - t0
         try:
             await _run_on_live_replicas(
                 manager,
@@ -1062,6 +1073,28 @@ async def _quiesce_rollout(manager: Any, global_steps: Optional[int]) -> float:
         except Exception as e:
             logger.warning(f"Failed to abort replicas at step {global_steps}: {e}")
     return time.perf_counter() - t0
+
+
+async def _pause_keeping_kv(manager: Any, global_steps: Optional[int]) -> bool:
+    """Pauses every live replica with ``pause_generation_keep_kv``; returns whether all of them paused.
+
+    A replica that cannot (no such method, or vLLM older than 0.32) is not dropped: the caller aborts instead, which
+    also covers the replicas that did pause (an abort on a paused engine aborts its frozen requests).
+    """
+    live = _live_replicas(manager)
+    try:
+        kept = await asyncio.wait_for(
+            asyncio.gather(*[replica.pause_generation_keep_kv() for _, replica in live]),
+            timeout=TPU_SYNC_REPLICA_RPC_TIMEOUT_S,
+        )
+    except Exception as e:
+        logger.warning(
+            f"[TPU-SYNC] Step {global_steps}: keep_kv_across_sync could not pause the rollout "
+            f"({type(e).__name__}: {e}); aborting the in-flight requests instead"
+        )
+        return False
+    logger.info(f"[TPU-SYNC] Step {global_steps}: paused the rollout keeping {sum(kept)} requests and their KV cache")
+    return True
 
 
 async def _finish_tpu_sync(
@@ -1180,7 +1213,7 @@ async def _finish_tpu_sync(
 
     # Pause the rollout for the install: the weights are on the rollout hosts now.
     t_paused_start = time.perf_counter()
-    t_abort = await _quiesce_rollout(manager, global_steps)
+    t_abort = await _quiesce_rollout(manager, global_steps, keep_kv=options.keep_kv_across_sync)
 
     # 5. Rollout workers copy the received weights to TPU HBM and fuse them into vLLM's parameters.
     t_install_start = time.perf_counter()
@@ -1204,7 +1237,8 @@ async def _finish_tpu_sync(
     # Tag new generations with this weight version (the trajectory staleness metrics read it), as the other
     # checkpoint backends do once the new weights are loaded. abort_replicas() already reset the prefix
     # cache, and no request has run since. Generations that finished before the pause ran on the previous
-    # weights and keep the previous tag.
+    # weights and keep the previous tag. With keep_kv_across_sync the requests kept across the pause also get
+    # this tag when they finish, although the tokens they generated before it came from the previous weights.
     t_finalize_start = time.perf_counter()
     if global_steps is not None:
         await _call_live_replicas(

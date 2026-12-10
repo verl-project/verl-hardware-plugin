@@ -265,6 +265,7 @@ def test_tpu_sync_options_are_parsed_and_typed():
         return_after_d2h=True,
         receive_into_vllm="auto",
         direct_install_quantized_moe=True,
+        keep_kv_across_sync=False,
     )
     # Command-line overrides may arrive as strings.
     options = get_tpu_sync_options(
@@ -277,6 +278,7 @@ def test_tpu_sync_options_are_parsed_and_typed():
             "return_after_d2h": "false",
             "receive_into_vllm": "false",
             "direct_install_quantized_moe": "false",
+            "keep_kv_across_sync": "true",
         }
     )
     assert options == TPUSyncOptions(
@@ -288,6 +290,7 @@ def test_tpu_sync_options_are_parsed_and_typed():
         return_after_d2h=False,
         receive_into_vllm="off",
         direct_install_quantized_moe=False,
+        keep_kv_across_sync=True,
     )
 
 

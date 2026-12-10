@@ -178,6 +178,56 @@ def test_replica_uses_tpu_server(tpu_vllm):
     assert replica.args == (0, "config", "model_config")
 
 
+class _FakeEngine:
+    """Stands in for ``AsyncLLM``: records ``pause_generation`` calls; ``old_vllm`` takes no ``mode`` (vLLM < 0.32)."""
+
+    def __init__(self, num_requests=0, old_vllm=False):
+        self.output_processor = SimpleNamespace(request_states={f"req-{i}": None for i in range(num_requests)})
+        self.old_vllm = old_vllm
+        self.pauses = []
+
+    async def pause_generation(self, *, clear_cache=True, **kwargs):
+        if self.old_vllm and "mode" in kwargs:
+            raise TypeError("pause_generation() got an unexpected keyword argument 'mode'")
+        self.pauses.append({**kwargs, "clear_cache": clear_cache})
+
+
+def test_server_pause_generation_keep_kv_keeps_requests_and_cache(tpu_vllm):
+    server = tpu_vllm.TPUvLLMHttpServer()
+    server.node_rank, server.engine = 0, _FakeEngine(num_requests=2)
+    assert asyncio.run(server.pause_generation_keep_kv()) == 2
+    assert server.engine.pauses == [{"mode": "keep", "clear_cache": False}]
+
+
+def test_server_pause_generation_keep_kv_skips_actors_without_engine(tpu_vllm):
+    server = tpu_vllm.TPUvLLMHttpServer()
+    server.node_rank = 1  # a multi-node replica's other actors own no AsyncLLM
+    assert asyncio.run(server.pause_generation_keep_kv()) == 0
+
+
+def test_server_pause_generation_keep_kv_needs_vllm_0_32(tpu_vllm):
+    server = tpu_vllm.TPUvLLMHttpServer()
+    server.node_rank, server.engine = 0, _FakeEngine(old_vllm=True)
+    with pytest.raises(RuntimeError, match="vLLM >= 0.32"):
+        asyncio.run(server.pause_generation_keep_kv())
+
+
+def test_replica_pause_generation_keep_kv_pauses_every_server(tpu_vllm):
+    calls = []
+
+    def server(kept):
+        async def remote():
+            calls.append(kept)
+            return kept
+
+        return SimpleNamespace(pause_generation_keep_kv=SimpleNamespace(remote=remote))
+
+    replica = tpu_vllm.TPUvLLMReplica(0, "config", "model_config")
+    replica.servers = [server(4), server(0)]
+    assert asyncio.run(replica.pause_generation_keep_kv()) == 4
+    assert sorted(calls) == [0, 4]
+
+
 class _FakePool:
     def __init__(self, name, process_on_nodes):
         self.name = name
