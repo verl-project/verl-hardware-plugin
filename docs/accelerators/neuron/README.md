@@ -1,6 +1,7 @@
 # Run verl on AWS Trainium
 
-This experimental backend runs **verl 0.9.1** with native Neuron TorchTitan
+This experimental backend targets **a pinned verl main revision** (see
+[`compat/neuron.json`](../../../compat/neuron.json)) with native Neuron TorchTitan
 training and vLLM-Neuron rollout, with token sampling on CPU. This guide covers
 environment setup and a small GRPO example using Qwen3-0.6B and GSM8K on one
 Trainium2 host.
@@ -69,7 +70,35 @@ continuing.
 
 The [setup script](../../../scripts/accelerators/neuron/setup_neuron_public.sh)
 creates one virtual environment with Python 3.12.13, PyTorch 2.13.0 (CPU wheel),
-verl 0.9.1, Neuron TorchTitan, and vLLM-Neuron. All workers use this environment.
+the fixed verl commit, Neuron TorchTitan, and vLLM-Neuron. All workers use this environment.
+
+### Source compatibility baseline
+
+`compat/neuron.json` pins verl `03b3027d236ac1fa130a9b3bbddba0c64a69df15`,
+Neuron TorchTitan `b7582e986586051d7be85d03956afe169624aeda`, and vLLM-Neuron
+`eb6cb360f7cff6082e22a9437d8ce0ba3891304a`. The newer verl provides the
+`verl.utils.tensor` interfaces used by this plugin. The installer applies one
+explicit source adaptation: import `LRSchedulersContainer` from TorchTitan's
+`components.lr_scheduler`, not `components.optimizer`. The adaptation is
+idempotent and rejects unknown source layouts; it does not modify Python's
+module registry at runtime. Remove it once the selected verl revision provides
+the correct import upstream.
+
+The **Neuron dependency compatibility** CI checks both this fixed combination
+and a resolved immutable snapshot of upstream verl main against the same
+TorchTitan revision, using real CPU dependencies and a mandatory engine import.
+A failed import must fail the job, not skip the engine tests. The existing
+repository-wide **verl Main Compatibility** check remains useful but does not
+install Neuron's TorchTitan dependency, so it cannot replace this check.
+
+Advance these pins through reviewed PRs after the import and CPU engine tests
+pass. A candidate passing CPU CI is not hardware certification: rerun the
+Trainium smoke example, weight synchronization, and checkpoint save/restore
+before calling a new combination hardware-validated. The original public
+hardware recipe used verl 0.9.1; the updated main combination requires renewed
+hardware validation. Keep the previous environment for rollback. Do not install
+floating `main` in production or automatically promote the daily tracking job.
+
 
 Run the following from the plugin checkout. Set `PUBLIC_ENV_ROOT` to an absolute,
 writable path with room for the environment, model weights, and compiler caches.
