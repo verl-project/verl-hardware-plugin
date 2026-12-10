@@ -84,12 +84,12 @@ idempotent and rejects unknown source layouts; it does not modify Python's
 module registry at runtime. Remove it once the selected verl revision provides
 the correct import upstream.
 
-The **Neuron dependency compatibility** CI checks both this fixed combination
-and a resolved immutable snapshot of upstream verl main against the same
-TorchTitan revision, using real CPU dependencies and a mandatory engine import.
-A failed import must fail the job, not skip the engine tests. The existing
-repository-wide **verl Main Compatibility** check remains useful but does not
-install Neuron's TorchTitan dependency, so it cannot replace this check.
+The existing **Tests** (`neuron-engine-import`) and daily **verl Main
+Compatibility** (`neuron_check`) workflows install these real CPU dependencies
+and run `tests/accelerators/neuron/test_installed_stack.py` plus
+`tests/accelerators/neuron/test_engine.py` with `REQUIRE_NEURON_ENGINE_IMPORT=1`.
+A failed import fails the job instead of skipping engine tests. No separate
+workflow file is added.
 
 Advance these pins through reviewed PRs after the import and CPU engine tests
 pass. A candidate passing CPU CI is not hardware certification: rerun the
@@ -154,7 +154,7 @@ mkdir -p "$DATA_DIR" "$CONFIG_PATH"
 
 hf download Qwen/Qwen3-0.6B --local-dir "$MODEL_DIR"
 curl -fsSL \
-  https://raw.githubusercontent.com/verl-project/verl/1876b06d0a3e4e71e06230be10af14492ca8a75b/examples/data_preprocess/gsm8k.py \
+  https://raw.githubusercontent.com/verl-project/verl/03b3027d236ac1fa130a9b3bbddba0c64a69df15/examples/data_preprocess/gsm8k.py \
   -o "$NEURON_EXAMPLE_DIR/prepare_gsm8k.py"
 python "$NEURON_EXAMPLE_DIR/prepare_gsm8k.py" \
   --local_save_dir "$DATA_DIR"
