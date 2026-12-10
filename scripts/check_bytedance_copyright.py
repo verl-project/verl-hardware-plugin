@@ -28,7 +28,7 @@ AMD_MARKER = "Copyright 2026 Advanced Micro Devices, Inc."
 META_MARKER = "Copyright (c) Meta Platforms, Inc. and affiliates."
 
 # A file is valid if it has at least one recognized copyright header.
-# Bytedance, BAAI, Google and AMD copyrights are acceptable independently or together.
+# Each recognized holder line above is acceptable on its own or together with the others.
 
 
 def _git_tracked_py_files() -> set[Path]:
