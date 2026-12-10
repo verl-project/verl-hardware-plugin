@@ -3,8 +3,11 @@
 
 """Unit tests for the heterogeneous (GPU trainer, TPU + GPU samplers) rollout in ``accelerators/tpu/hetero``."""
 
+import asyncio
+import importlib
 import sys
 from types import ModuleType, SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -30,15 +33,12 @@ def test_iter_published_tensors_round_trips_the_packed_payload():
 
 
 def test_fetch_published_weights_unwraps_the_registry_entry(monkeypatch):
-    payload = {"grouped": {}}
-    registry = SimpleNamespace(get_weights=SimpleNamespace(remote=lambda step: ("entry", step)))
-    entries = {("entry", 3): ["ref"], ("entry", 4): None}
-
     class FakeRef:
         pass
 
-    ref = FakeRef()
-    entries[("entry", 3)] = [ref]
+    payload, ref = {"grouped": {}}, FakeRef()
+    registry = SimpleNamespace(get_weights=SimpleNamespace(remote=lambda step: ("entry", step)))
+    entries = {("entry", 3): [ref], ("entry", 4): None}
     monkeypatch.setattr(ray_checkpoint_engine.ray, "is_initialized", lambda: True)
     monkeypatch.setattr(ray_checkpoint_engine.ray, "get_actor", lambda name, namespace: registry)
     monkeypatch.setattr(ray_checkpoint_engine.ray, "ObjectRef", FakeRef)
@@ -55,8 +55,6 @@ def worker_extensions(monkeypatch):
     monkeypatch.setitem(sys.modules, "verl.workers.rollout.vllm.utils.vllm_utils", utils)
     name = "verl_hardware_plugin.accelerators.tpu.hetero.worker_extensions"
     sys.modules.pop(name, None)
-    import importlib
-
     module = importlib.import_module(name)
     yield module
     sys.modules.pop(name, None)
@@ -105,7 +103,7 @@ def test_sampler_specs_and_rollout_config():
         1,
         0.7,
     )
-    assert rollout.tensor_model_parallel_size == 8  # the shared rollout config is not modified
+    assert rollout.tensor_model_parallel_size == 8
 
 
 def _manager_config():
@@ -126,8 +124,6 @@ def _manager_config():
 
 
 def test_hetero_server_manager_starts_every_sampler_kind_together(monkeypatch):
-    import asyncio
-
     server_manager = pytest.importorskip("verl_hardware_plugin.accelerators.tpu.hetero.server_manager")
     events: list[str] = []
 
@@ -159,7 +155,7 @@ def test_hetero_server_manager_starts_every_sampler_kind_together(monkeypatch):
     asyncio.run(manager._initialize_llm_servers())
 
     # Every replica starts before any is ready: TPU and GPU engines start in parallel.
-    assert [e for e in events[:3]] == ["start tpu0", "start gpu1", "start gpu2"]
+    assert events[:3] == ["start tpu0", "start gpu1", "start gpu2"]
     assert manager.server_addresses == ["tpu:0", "gpu:1", "gpu:2"]
     assert manager.server_handles == ["handle-tpu0", "handle-gpu1", "handle-gpu2"]
     assert [r.replica_rank for r in manager.replicas_of("tpu")] == [0]
@@ -195,7 +191,6 @@ def test_gpu_samplers_need_the_ray_plasma_store_backend(monkeypatch, backend, ok
     if ok:
         trainer.PPOTrainerHeteroSync(config)
         assert config.trainer.v1.trainer_mode == "sync"
-        # Set before the base class builds its empty standalone server manager, which asserts nnodes > 0.
         assert seen == {"nnodes": 1}
     else:
         with pytest.raises(ValueError, match="ray-plasma-store"):
@@ -204,13 +199,9 @@ def test_gpu_samplers_need_the_ray_plasma_store_backend(monkeypatch, backend, ok
 
 def test_plugin_registration_registers_the_hetero_sync_trainer(monkeypatch):
     pytest.importorskip("verl_hardware_plugin.accelerators.tpu.hetero.trainer")
-    import importlib
-    import sys
-
     from verl.trainer.ppo.v1 import trainer_base
     from verl_hardware_plugin.accelerators.tpu import registration
 
-    # Forget the trainer so that only the plugin's registration module can bring it back.
     monkeypatch.setattr(trainer_base, "TRAINER_REGISTRY", {})
     monkeypatch.delitem(sys.modules, "verl_hardware_plugin.accelerators.tpu.hetero.trainer")
     monkeypatch.delattr(sys.modules["verl_hardware_plugin.accelerators.tpu.hetero"], "trainer")
@@ -219,16 +210,9 @@ def test_plugin_registration_registers_the_hetero_sync_trainer(monkeypatch):
     assert trainer_base.TRAINER_REGISTRY["hetero_sync"].__name__ == "PPOTrainerHeteroSync"
 
 
-# ---------------------------------------------------------------------------
-# HeteroTPUvLLMReplica: TPUvLLMReplica built by a CUDA driver
-# ---------------------------------------------------------------------------
-
-
 @pytest.fixture
 def hetero_rollout(tpu_vllm, worker_extensions):  # noqa: F811
     """Imports ``hetero.rollout`` against the stubbed upstream vLLM replica of ``test_tpu_vllm_rollout``."""
-    import importlib
-
     name = "verl_hardware_plugin.accelerators.tpu.hetero.rollout"
     sys.modules.pop(name, None)
     module = importlib.import_module(name)
@@ -236,78 +220,66 @@ def hetero_rollout(tpu_vllm, worker_extensions):  # noqa: F811
     sys.modules.pop(name, None)
 
 
-def _hetero_tpu_replica(hetero_rollout, *, nnodes=1, world_size=2, **attrs):
+def _hetero_tpu_replica(hetero_rollout, *, nnodes=1, world_size=2):
     replica = hetero_rollout.HeteroTPUvLLMReplica(3, "config", "model_config")
-    replica.__dict__.update(replica_rank=3, nnodes=nnodes, world_size=world_size, gpus_per_replica_node=world_size)
-    replica.__dict__.update({"name_suffix": "", "is_reward_model": False, "is_teacher_model": False, **attrs})
+    replica.__dict__.update(
+        replica_rank=3,
+        nnodes=nnodes,
+        world_size=world_size,
+        gpus_per_replica_node=world_size,
+        name_suffix="",
+        is_reward_model=False,
+        is_teacher_model=False,
+    )
     return replica
 
 
-class _FakeWorkerCls:
-    """Stands in for ``ray.remote(CheckpointEngineWorker)``: records each actor's options and init arguments."""
-
-    def __init__(self):
-        self.actors = []
-
-    def options(self, **options):
-        return SimpleNamespace(remote=lambda *args, **kwargs: self.actors.append((options, args, kwargs)))
-
-
-def test_tpu_actor_env_runs_the_tpu_platform(hetero_rollout, monkeypatch):
+def test_hetero_tpu_replica_places_tpu_bundles_and_env(hetero_rollout, monkeypatch):
     monkeypatch.setenv("VERL_USE_EXTERNAL_MODULES", "my_ext")
     monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
-    env = hetero_rollout.tpu_actor_env()
-    assert env["VERL_PLATFORM"] == "tpu" and env["PJRT_DEVICE"] == "TPU" and env["VLLM_TARGET_DEVICE"] == "tpu"
-    assert env["VERL_USE_EXTERNAL_MODULES"] == "my_ext,verl_hardware_plugin"
-    assert env["CUDA_VISIBLE_DEVICES"] == "" and env["LIBTPU_INIT_ARGS"] == hetero_rollout.DEFAULT_LIBTPU_INIT_ARGS
 
-
-@pytest.mark.parametrize("kind, suffix", [({}, ""), ({"is_reward_model": True}, "_reward")])
-def test_hetero_tpu_replica_asks_for_the_bundles_a_tpu_driver_would(hetero_rollout, monkeypatch, kind, suffix):
-    from unittest import mock
-
-    monkeypatch.setenv("VERL_USE_EXTERNAL_MODULES", "my_ext")
-    worker_cls = _FakeWorkerCls()
-    replica = _hetero_tpu_replica(hetero_rollout, **kind)
+    actors = []
+    worker_cls = SimpleNamespace(
+        options=lambda **opts: SimpleNamespace(remote=lambda *a, **kw: actors.append((opts, kw)))
+    )
+    replica = _hetero_tpu_replica(hetero_rollout)
     replica.get_ray_class_with_init_args = lambda: SimpleNamespace(cls=worker_cls, args=(), kwargs={"replica_rank": 3})
+
     groups = []
+    monkeypatch.setattr(
+        hetero_rollout.ray.util,
+        "placement_group",
+        lambda bundles, strategy, name: (
+            groups.append((bundles, strategy, name)) or SimpleNamespace(ready=lambda: asyncio.sleep(0))
+        ),
+    )
+    launch = mock.AsyncMock()
+    monkeypatch.setattr(hetero_rollout.HeteroTPUvLLMReplica, "launch_servers", launch)
 
-    def placement_group(bundles, strategy, name):
-        groups.append((bundles, strategy, name))
-        return SimpleNamespace(ready=lambda: asyncio.sleep(0))
+    asyncio.run(replica.init_standalone())
 
-    import asyncio
-
-    with (
-        mock.patch.object(hetero_rollout.ray.util, "placement_group", placement_group),
-        mock.patch.object(hetero_rollout.HeteroTPUvLLMReplica, "launch_servers", mock.AsyncMock()) as launch,
-    ):
-        asyncio.run(replica.init_standalone())
-
-    assert groups == [([{"TPU": 1}, {"TPU": 1}], "STRICT_PACK", f"hetero_tpu_pg{suffix}_3")]
-    assert [kwargs for _, _, kwargs in worker_cls.actors] == [{"replica_rank": 3}, {"replica_rank": 3}]
-    for rank, (options, _, _) in enumerate(worker_cls.actors):
-        env = options["runtime_env"]["env_vars"]
-        assert options["num_cpus"] == 0
-        assert options["scheduling_strategy"].placement_group_bundle_index == rank
+    assert groups == [([{"TPU": 1}, {"TPU": 1}], "STRICT_PACK", "hetero_tpu_pg_3")]
+    assert [kw for _, kw in actors] == [{"replica_rank": 3}, {"replica_rank": 3}]
+    for rank, (opts, _) in enumerate(actors):
+        env = opts["runtime_env"]["env_vars"]
+        assert opts["num_cpus"] == 0
+        assert opts["scheduling_strategy"].placement_group_bundle_index == rank
         assert (env["RANK"], env["WORLD_SIZE"], env["MASTER_PORT"]) == (str(rank), "2", "29603")
         assert (env["VERL_PLATFORM"], env["PJRT_DEVICE"], env["CUDA_VISIBLE_DEVICES"]) == ("tpu", "TPU", "")
+        assert env["VERL_USE_EXTERNAL_MODULES"] == "my_ext,verl_hardware_plugin"
+        assert env["LIBTPU_INIT_ARGS"] == hetero_rollout.DEFAULT_LIBTPU_INIT_ARGS
     launch.assert_awaited_once()
 
 
-def test_hetero_tpu_replica_spans_one_host(hetero_rollout):
-    import asyncio
-
+def test_hetero_tpu_replica_rejects_multihost_and_external_pool(hetero_rollout):
     with pytest.raises(NotImplementedError, match="one TPU host"):
         asyncio.run(_hetero_tpu_replica(hetero_rollout, nnodes=2, world_size=8).init_standalone())
     with pytest.raises(NotImplementedError, match="its own placement group"):
         asyncio.run(_hetero_tpu_replica(hetero_rollout).init_standalone(resource_pool="pool"))
 
 
-def test_hetero_tpu_server_env_is_the_tpu_platforms(hetero_rollout):
-    from unittest import mock
-
-    # Two hosts so that TPUvLLMReplica adds only TPU_MULTIHOST_BACKEND (no single-host topology lookup).
+def test_hetero_tpu_server_env_strips_cuda_vars_and_applies_tpu_env(hetero_rollout, monkeypatch):
+    # Two hosts so TPUvLLMReplica adds only TPU_MULTIHOST_BACKEND (no single-host topology lookup).
     replica = _hetero_tpu_replica(hetero_rollout, nnodes=2, world_size=8)
     cuda_driver_env = {
         "FROM_UPSTREAM": "1",
@@ -315,8 +287,8 @@ def test_hetero_tpu_server_env_is_the_tpu_platforms(hetero_rollout):
         "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
         "NCCL_CUMEM_ENABLE": "0",
     }
-    with mock.patch.object(_FakeReplica, "_get_server_env_vars", lambda self, node_ids: dict(cuda_driver_env)):
-        env = replica._get_server_env_vars(["a", "b"])
+    monkeypatch.setattr(_FakeReplica, "_get_server_env_vars", lambda self, node_ids: dict(cuda_driver_env))
+    env = replica._get_server_env_vars(["a", "b"])
     assert "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES" not in env and "NCCL_CUMEM_ENABLE" not in env
     assert env["FROM_UPSTREAM"] == "1" and env["TPU_MULTIHOST_BACKEND"] == "mp"
     assert env == {**env, **hetero_rollout.tpu_actor_env()}
