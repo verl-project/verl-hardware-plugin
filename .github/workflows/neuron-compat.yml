@@ -17,6 +17,29 @@ permissions:
   contents: read
 
 jobs:
+  plugin-baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      VERL_USE_EXTERNAL_PLUGINS: none
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install the exact proposed plugin baseline
+        run: |
+          SHA=$(python -c 'import json; print(json.load(open("compat/neuron.json"))["verl_commit"])')
+          git init .baseline-verl
+          git -C .baseline-verl fetch --depth=1 https://github.com/verl-project/verl.git "$SHA"
+          git -C .baseline-verl checkout --detach FETCH_HEAD
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -e .baseline-verl -e '.[dev]' einops
+      - name: Check APIs and run the full CPU suite
+        run: |
+          python scripts/check_verl_api.py --verl-root .baseline-verl/verl
+          python -m pytest -q tests
+
   engine-import:
     runs-on: ubuntu-latest
     timeout-minutes: 30
