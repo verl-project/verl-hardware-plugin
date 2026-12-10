@@ -6,6 +6,7 @@
 import ast
 import dataclasses
 import functools
+import importlib
 import json
 import os
 import sys
@@ -791,6 +792,53 @@ def test_auto_assign_accelerator_type_shares_slices_only_within_a_replica_kind()
         assert platform.auto_assign_accelerator_type("rollout_pool_1", None) == "tpu-group-2"
         # A further reward replica round-robins over the reward slices only.
         assert platform.auto_assign_accelerator_type("rollout_pool_reward_1", None) == "tpu-group-1"
+
+
+def _pg(name: str, tpu_slice: str, state: str = "CREATED") -> dict:
+    return {"name": name, "state": state, "bundles": {0: {"CPU": 1.0, "TPU": 1.0, tpu_slice: 0.0001}}}
+
+
+def _ray_placement_group_module() -> types.ModuleType:
+    """``ray.util.placement_group`` the module: ``ray.util`` also exports a function of that name, which a dotted
+    ``mock.patch`` target resolves to on Python < 3.11 (it walks attributes, not ``sys.modules``)."""
+    return importlib.import_module("ray.util.placement_group")
+
+
+def test_auto_assign_accelerator_type_skips_slices_held_by_another_process():
+    # The trainer's pool was assigned in another process (verl's RLTrainer), and this process (e.g. verl's
+    # LLMServerManager actor) assigns the rollout replicas with a fresh platform object. Without reading the placement
+    # group table, the first replica would claim tpu-group-0 again and never be scheduled. Removed groups do not count.
+    platform = PlatformTPU()
+    nodes = [{"Alive": True, "Resources": {"TPU": 8.0, f"tpu-group-{g}": 1.0}} for g in (0, 0, 1, 2)]
+    table = {
+        "a": _pg("global_poolverl_group_8_8:0", "tpu-group-0"),
+        "b": _pg("global_poolverl_group_8_8:1", "tpu-group-0"),
+        "c": _pg("rollout_pool_9verl_group_8:0", "tpu-group-1", state="REMOVED"),
+    }
+    with (
+        mock.patch("ray.is_initialized", return_value=True),
+        mock.patch("ray.nodes", return_value=nodes),
+        mock.patch.object(_ray_placement_group_module(), "placement_group_table", return_value=table),
+    ):
+        assert platform.auto_assign_accelerator_type("rollout_pool_0", None) == "tpu-group-1"
+        assert platform.auto_assign_accelerator_type("rollout_pool_1", None) == "tpu-group-2"
+
+
+def test_auto_assign_accelerator_type_spreads_over_rollout_slices_held_by_another_process():
+    # Another process placed the trainer on tpu-group-0 and a policy replica on tpu-group-1, and every slice is now
+    # claimed: a further policy replica joins its own kind on tpu-group-1, never the trainer's slice.
+    platform = PlatformTPU()
+    nodes = [{"Alive": True, "Resources": {"TPU": 8.0, f"tpu-group-{g}": 1.0}} for g in (0, 1)]
+    table = {
+        "a": _pg("global_poolverl_group_8:0", "tpu-group-0"),
+        "b": _pg("rollout_pool_0verl_group_8:0", "tpu-group-1"),
+    }
+    with (
+        mock.patch("ray.is_initialized", return_value=True),
+        mock.patch("ray.nodes", return_value=nodes),
+        mock.patch.object(_ray_placement_group_module(), "placement_group_table", return_value=table),
+    ):
+        assert platform.auto_assign_accelerator_type("rollout_pool_1", None) == "tpu-group-1"
 
 
 @pytest.mark.parametrize(

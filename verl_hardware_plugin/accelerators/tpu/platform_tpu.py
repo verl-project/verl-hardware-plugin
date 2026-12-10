@@ -86,6 +86,26 @@ def rollout_replica_kind(name_prefix: Optional[str]) -> Optional[str]:
     return match.group(1) + match.group(2) if match else re.sub(r"_\d+$", "", name)
 
 
+def tpu_slices_held_by_placement_groups() -> dict[str, set[str]]:
+    """``{slice: pool names}`` for the ``tpu-group-*`` slices that live placement groups reserve, cluster-wide.
+
+    verl's ``RayResourcePool`` names its placement groups ``<pool>verl_group_<sizes>:<i>``, so the pool is the part
+    of the name before ``verl_group_`` (the whole name for groups named otherwise). Removed groups are skipped.
+    """
+    from ray.util.placement_group import placement_group_table
+
+    held: dict[str, set[str]] = {}
+    for pg in placement_group_table().values():
+        if pg.get("state") == "REMOVED":
+            continue
+        pool = (pg.get("name") or "").split("verl_group_", 1)[0]
+        for bundle in (pg.get("bundles") or {}).values():
+            for res in bundle:
+                if res.startswith("tpu-group-"):
+                    held.setdefault(res, set()).add(pool)
+    return held
+
+
 # TPU slice topology (an ``x,y,z`` chip mesh) keyed by the number of chips in the slice. The vLLM
 # rollout (``rollout/tpu_vllm_patches.py``) resolves its mesh here too, so the trainer and the
 # rollout agree on the physical layout of a given slice size.
@@ -939,6 +959,10 @@ class PlatformTPU(PlatformBase):
         dedicated pool (the trainer's ``global_pool``, ``reward_pool``, ``teacher_pool``) or a replica of
         another kind holds. Other pools, and rollout replicas whose kind holds no slice, share the last
         slice.
+
+        Slices that placement groups of other processes already reserve count as claimed too (see
+        ``_claim_slices_held_elsewhere``), so a pool created in another process than the trainer's (e.g. rollout
+        replicas started inside verl's ``LLMServerManager`` actor) does not claim the trainer's slice again.
         """
         if accelerator_type is not None:
             return accelerator_type
@@ -963,6 +987,7 @@ class PlatformTPU(PlatformBase):
                     ),
                 )
                 kind = rollout_replica_kind(name_prefix)
+                self._claim_slices_held_elsewhere(tpu_slices)
                 for tpu_slice in slices:
                     if tpu_slice not in self._claimed_slices:
                         self._claimed_slices.add(tpu_slice)
@@ -983,6 +1008,30 @@ class PlatformTPU(PlatformBase):
             logger.debug("Could not auto-assign a TPU slice for %r: %s", name_prefix, e)
 
         return accelerator_type
+
+    def _claim_slices_held_elsewhere(self, tpu_slices: set[str]) -> None:
+        """Record the slices that placement groups this process did not create already reserve.
+
+        ``_claimed_slices`` and ``_rollout_slices`` only know the pools this process assigned, and each process has
+        its own platform object. Without this, the first pool assigned in a second process gets ``tpu-group-0``, the
+        trainer's slice, whose devices the trainer already holds, and its placement group is never scheduled.
+        Rollout replica pools found this way count toward their kind, so later replicas of the kind still spread
+        over its slices.
+        """
+        try:
+            held = tpu_slices_held_by_placement_groups()
+        except Exception as e:
+            logger.debug("Could not read the placement group table: %s", e)
+            return
+        for tpu_slice, pools in held.items():
+            if tpu_slice not in tpu_slices or tpu_slice in self._claimed_slices:
+                continue
+            self._claimed_slices.add(tpu_slice)
+            for pool in pools:
+                kind = rollout_replica_kind(pool)
+                if kind is not None:
+                    own = self._rollout_slices.setdefault(kind, {})
+                    own[tpu_slice] = own.get(tpu_slice, 0) + 1
 
     def configure_placement_group_bundle(
         self,
