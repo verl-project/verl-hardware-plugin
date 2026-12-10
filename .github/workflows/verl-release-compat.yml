@@ -96,7 +96,6 @@ jobs:
             [[ "$(git -C .upstream/verl rev-parse HEAD)" == "$UPSTREAM_SHA" ]]
             python -m pip install --upgrade pip
             python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-            python -m pip install -e .upstream/verl
             python -m pip install --no-deps -e '.[dev]'
             python - <<'PY'
           import subprocess
@@ -117,7 +116,23 @@ jobs:
             python -c 'import pathlib, verl; assert pathlib.Path(verl.__file__).resolve().is_relative_to(pathlib.Path(".upstream/verl").resolve())'
           } 2>&1 | tee .compat-work/install.log
 
+      - name: Install real Neuron TorchTitan dependencies
+        if: steps.install.outcome == 'success'
+        run: |
+          set -euo pipefail
+          SHA=$(python -c 'import json; print(json.load(open("compat/neuron.json"))["torchtitan_neuron_commit"])')
+          git init .upstream/torchtitan-neuron
+          git -C .upstream/torchtitan-neuron fetch --depth=1 https://github.com/aws-neuron/torchtitan-neuron.git "$SHA"
+          git -C .upstream/torchtitan-neuron checkout --detach FETCH_HEAD
+          python scripts/accelerators/neuron/patch_verl_scheduler.py .upstream/verl
+          python -m pip install 'torch==2.13.0' --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --no-deps -e '.[dev]'
+          python -m pip install --no-deps -e .upstream/verl[verl-core] .upstream/torchtitan-neuron 'triton==3.8.0'
+
       - name: Run compatibility checks
+        env:
+          REQUIRE_NEURON_ENGINE_IMPORT: '1'
+          TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
         if: steps.install.outcome == 'success'
         id: checks
         continue-on-error: true
