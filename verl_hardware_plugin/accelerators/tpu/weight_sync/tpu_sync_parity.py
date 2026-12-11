@@ -208,12 +208,18 @@ def post_trainer_stats(
     """Posts the trainer side of the parity check for ``step`` to the job's rendezvous.
 
     With local shards (``shard_info`` non-empty) every rank posts the stats of its own shards, and the full tensors
-    (the same on every rank) are counted by rank 0 only, so the sum over ranks counts each element once. Otherwise
-    every rank holds the full model and rank 0's stats describe it.
+    (the same on every rank) are counted by rank 0 only, so the sum over ranks counts each element once. A block that
+    several ranks register (``weight_export.NdShard`` with ``replica`` > 0) is counted by its replica 0 only.
+    Otherwise every rank holds the full model and rank 0's stats describe it.
     """
     try:
         if shard_info:
-            items = [(n, t) for n, t in named_tensors if n in shard_info or is_master]
+            items = [
+                (n, t)
+                for n, t in named_tensors
+                if (n in shard_info and getattr(shard_info[n], "replica", 0) == 0)
+                or (n not in shard_info and is_master)
+            ]
             stats = compute_tensor_stats(items)
             stats["rank"] = rank
             rendezvous.set_rank_stats.remote(step, rank, stats)

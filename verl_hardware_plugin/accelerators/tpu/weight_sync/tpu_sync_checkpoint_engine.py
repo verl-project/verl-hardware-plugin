@@ -34,6 +34,7 @@ import asyncio
 import concurrent.futures
 import gc
 import logging
+import math
 import os
 import threading
 import time
@@ -45,7 +46,7 @@ import torch
 
 from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegistry
 from verl_hardware_plugin.accelerators.tpu.device_api import tpu_synchronize
-from verl_hardware_plugin.accelerators.tpu.engines.weight_export import TrainerWeights
+from verl_hardware_plugin.accelerators.tpu.engines.weight_export import NdShard, TrainerWeights
 from verl_hardware_plugin.accelerators.tpu.options import TPU_SYNC_DEFAULT_PARALLELISM, get_tpu_sync_options
 from verl_hardware_plugin.accelerators.tpu.profilers import timeline
 from verl_hardware_plugin.accelerators.tpu.weight_sync import tpu_sync_api
@@ -242,6 +243,34 @@ def validate_and_sanitize_tensors(
     return sanitized
 
 
+def trainer_variable_sharding(local_shape: Iterable[int], shard: Any, shard_dim: int = 0) -> tuple[list[int], dict]:
+    """``(global_shape, sharding)`` of one tensor a trainer rank registers with tpu-sync.
+
+    ``sharding`` holds the ``VariableMetadataProto`` fields ``mesh_shape`` / ``sharding_spec`` (and
+    ``global_shard_indices`` for a block):
+
+    * ``shard=None``: a full tensor (the same on every rank), ``mesh_shape=[1] * rank``;
+    * ``(num_shards, shard_index)``: block ``shard_index`` of ``num_shards`` equal blocks along ``shard_dim`` (0, or 1
+      for a tensor exported transposed in vLLM's layout);
+    * ``NdShard``: block ``index`` (row-major) of the grid ``mesh_shape`` of equal blocks, which is how tpu-sync's
+      ``global_shard_indices`` index ``mesh_shape`` (``nd_slice_math.compute_nd_shard_slices``).
+    """
+    shape = [int(d) for d in local_shape]
+    if shard is None:
+        return shape, {"mesh_shape": [1] * len(shape), "sharding_spec": [""] * len(shape)}
+    if isinstance(shard, NdShard):
+        return shard.global_shape(shape), {
+            "mesh_shape": list(shard.mesh_shape),
+            "sharding_spec": ["fsdp" if m > 1 else "" for m in shard.mesh_shape],
+            "global_shard_indices": [shard.index],
+        }
+    num_shards, shard_index = shard
+    shape[shard_dim] *= num_shards
+    mesh_shape, spec = [1] * len(shape), [""] * len(shape)
+    mesh_shape[shard_dim], spec[shard_dim] = num_shards, "fsdp"
+    return shape, {"mesh_shape": mesh_shape, "sharding_spec": spec, "global_shard_indices": [shard_index]}
+
+
 def setup_tpu_sync_controller() -> tuple[Any, Any, str, Any, str]:
     """Start a tpu-sync controller server in this process and publish its address in the job's rendezvous actor.
 
@@ -258,6 +287,10 @@ def setup_tpu_sync_controller() -> tuple[Any, Any, str, Any, str]:
     ip = ray.util.get_node_ip_address().strip("[]")
     address = f"{ip}:{port}"
     logger.info(f"tpu-sync controller server started on the driver: {address}")
+    try:
+        logger.info(f"tpu-sync controller: {tpu_sync_api.nd_block_support()[1]}")
+    except Exception as e:  # informational only
+        logger.info(f"tpu-sync controller: n-D block probe raised {type(e).__name__}: {e}")
 
     try:
         # This job's own rendezvous actor: other jobs on the cluster have theirs, and it ends with this job.
@@ -331,8 +364,9 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
         # send_weights with the same signature rebinds instead of re-creating it.
         self._registered_signature: Optional[list[tuple]] = None
         # name -> (num_shards, shard_index) for the tensors of the last send_weights sent as a local shard, and the
-        # dim they are sharded on (0, or 1 for a tensor exported transposed in vLLM's layout).
-        self._shard_info: dict[str, tuple[int, int]] = {}
+        # dim they are sharded on (0, or 1 for a tensor exported transposed in vLLM's layout); or an NdShard for a
+        # block of an n-D grid (TrainerWeights' EP expert blocks, weight_export.ep_local_plan).
+        self._shard_info: dict[str, Any] = {}
         self._shard_dims: dict[str, int] = {}
         # Keeps the bound device buffers alive until release_sync_buffers (the controller-driven push reads
         # them after send_weights returns).
@@ -340,6 +374,8 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
         self._warned_no_unbind = False
         # Set by the driver (set_stage_d2h) when the next transfers may read this rank's weights from host memory.
         self._stage_d2h = False
+        # Whether this tpu-sync was checked to place n-D blocks (tpu_sync_api.nd_block_support), once per process.
+        self._nd_blocks_checked = False
 
     def set_stage_d2h(self, enabled: bool) -> None:
         """Whether ``send_weights`` copies the weights to host memory itself and unbinds them before returning.
@@ -418,6 +454,17 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
 
         # Materialize weights in a single pass and filter tied embeddings
         if isinstance(weights, TrainerWeights):
+            if weights.may_export_nd_blocks and not getattr(self, "_nd_blocks_checked", False):
+                # Fail fast, before the export, if this tpu-sync cannot place the n-D expert blocks.
+                ok, detail = tpu_sync_api.nd_block_support()
+                if not ok:
+                    raise RuntimeError(
+                        f"Trainer Rank {self.rank}: VERL_TPU_EP_EXPORT_LOCAL_SHARDS=1 exports n-D expert blocks, "
+                        f"which this tpu-sync cannot place ({detail}); set VERL_TPU_EP_EXPORT_LOCAL_SHARDS=whole "
+                        "(whole experts, dim-0 blocks) instead"
+                    )
+                logger.info(f"Trainer Rank {self.rank}: {detail}")
+                self._nd_blocks_checked = True
             if weights.needs_moe_quant_probe:
                 published_vllm = await self._get_published_vllm_params()
                 weights.configure_moe_wire(published_vllm)
@@ -607,10 +654,7 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
         )
 
         def full_shape(name: str, p: torch.Tensor) -> list[int]:
-            shape = list(p.shape)
-            if name in self._shard_info:
-                shape[self._shard_dims.get(name, 0)] *= self._shard_info[name][0]
-            return shape
+            return trainer_variable_sharding(p.shape, self._shard_info.get(name), self._shard_dims.get(name, 0))[0]
 
         # Record global shapes in the rendezvous so the sampler can size its receive buffers.
         # TODO(tpu): Move global_shapes registration to a one-time setup step during initialization
@@ -634,24 +678,18 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
         # - a local FSDP shard is block `shard_index` of `num_shards` blocks along its shard dim (dim 0; dim 1 for
         #   a tensor exported transposed in vLLM's layout): mesh_shape has num_shards on that dim and
         #   global_shard_indices=[shard_index], and tpu-sync reshards the blocks of all ranks for the rollout;
+        # - an NdShard is block `index` (row-major) of the grid `mesh_shape` (equal blocks along every dim), which is
+        #   exactly how tpu-sync's global_shard_indices index mesh_shape (nd_slice_math.compute_nd_shard_slices);
         # - a full tensor (the same on every rank) is unsharded: mesh_shape=[1] * rank.
         variable_protos = []
         max_shards = 1
+        num_nd = 0
         for idx, (name, p) in enumerate(valid_weights):
-            shape = full_shape(name, p)
-            if name in self._shard_info:
-                num_shards, shard_index = self._shard_info[name]
-                max_shards = max(max_shards, num_shards)
-                dim = self._shard_dims.get(name, 0)
-                mesh_shape, spec = [1] * len(shape), [""] * len(shape)
-                mesh_shape[dim], spec[dim] = num_shards, "fsdp"
-                sharding: dict[str, Any] = {
-                    "mesh_shape": mesh_shape,
-                    "sharding_spec": spec,
-                    "global_shard_indices": [shard_index],
-                }
-            else:
-                sharding = {"mesh_shape": [1] * len(shape), "sharding_spec": [""] * len(shape)}
+            shard = self._shard_info.get(name)
+            shape, sharding = trainer_variable_sharding(p.shape, shard, self._shard_dims.get(name, 0))
+            if isinstance(shard, NdShard):
+                num_nd += 1
+            max_shards = max(max_shards, math.prod(sharding["mesh_shape"]))
             variable_protos.append(
                 tpu_sync_api.variable_metadata(
                     name=name,
@@ -664,7 +702,7 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
             )
         full_names = [name for name, _ in valid_weights if name not in self._shard_info]
         logger.info(
-            f"Trainer Rank {self.rank}: registering {len(self._shard_info)} local shards and "
+            f"Trainer Rank {self.rank}: registering {len(self._shard_info)} local shards ({num_nd} n-D blocks) and "
             f"{len(full_names)} full tensors (e.g. {full_names[:4]})"
         )
 
