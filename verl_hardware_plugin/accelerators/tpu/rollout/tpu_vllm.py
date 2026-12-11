@@ -270,6 +270,13 @@ class TPUvLLMHttpServer(vLLMServerTimelineMixin, vLLMHttpServer):
         super()._preprocess_engine_kwargs(engine_kwargs)
         # engine_kwargs is merged last into the vLLM CLI args, so this wins over the default.
         engine_kwargs["enable_sleep_mode"] = False
+        # vllm-torchtpu's EP data-parallel workers (tpu_worker.init_device) rendezvous on TORCH_TPU_DP_MASTER_ADDR/PORT,
+        # which must be identical on every host of the replica: derive them from the replica's master address/port.
+        config = getattr(self, "config", None)
+        if getattr(config, "data_parallel_size", 1) > 1 and getattr(self, "_master_address", None):
+            dp_port = int(self._master_port) + 1 if getattr(self, "_master_port", None) else 29600
+            os.environ["TORCH_TPU_DP_MASTER_ADDR"] = str(self._master_address)
+            os.environ["TORCH_TPU_DP_MASTER_PORT"] = str(dp_port)
 
     def _get_worker_extension_cls(self) -> str:
         # The tpu-sync checkpoint engine transfers weights straight into vLLM's workers, which need the
@@ -409,7 +416,11 @@ class TPUvLLMReplica(vLLMReplica):
         return env_vars
 
     async def launch_servers(self):
-        if self.config.data_parallel_size > 1:
+        # Engine-internal DP is supported only as vLLM's expert-parallel DP (EP = DP x TP, e.g. Qwen3.8-2.4T DP=8 x TP=8
+        # on a 32-chip replica), whose DP ranks share one MoE mesh; plain DP groups would each need their own TPU mesh.
+        dp_size = self.config.data_parallel_size
+        ep_size = getattr(self.config, "expert_parallel_size", 1) or 1
+        if dp_size > 1 and not (ep_size > 1 and ep_size == dp_size * self.config.tensor_model_parallel_size):
             raise NotImplementedError(
                 "actor_rollout_ref.rollout.data_parallel_size="
                 f"{self.config.data_parallel_size} is not supported on TPU. The TPU "

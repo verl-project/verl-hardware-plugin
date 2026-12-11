@@ -307,6 +307,16 @@ def _check_parity_norms(trainer_entry: Any, sampler_entry: Any, step_key: int, l
             "collective_rpc must return the worker results for the parity check."
         )
 
+    dp_size = max(int(w.get("dp_size", 1) or 1) for w in sampler_workers)
+    if dp_size > 1:
+        # The workers' replicas count every DP engine, but vLLM's DP client (DPLBAsyncMPClient.call_utility_async)
+        # returns only DP engine 0's results, which hold 1/dp_size of the experts: a norm check would always fail.
+        logger.warning(
+            f"[TPU-SYNC PARITY | Step {step_key}{label}] skipped: the rollout runs DP={dp_size} and collective_rpc "
+            f"returned only {len(sampler_workers)} workers (DP engine 0), which cannot cover expert-parallel tensors"
+        )
+        return
+
     trainer_master = trainer_entry.get("master", trainer_entry)
     trainer_per_tensor = trainer_master.get("per_tensor", {})
     # Gets master list of all model tensor names (e.g., "model.layers.0.self_attn.qkv_proj.weight").
