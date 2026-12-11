@@ -48,7 +48,7 @@ from verl_hardware_plugin.accelerators.tpu.device_api import tpu_synchronize
 from verl_hardware_plugin.accelerators.tpu.engines.weight_export import TrainerWeights
 from verl_hardware_plugin.accelerators.tpu.options import TPU_SYNC_DEFAULT_PARALLELISM, get_tpu_sync_options
 from verl_hardware_plugin.accelerators.tpu.profilers import timeline
-from verl_hardware_plugin.accelerators.tpu.weight_sync import tpu_sync_api
+from verl_hardware_plugin.accelerators.tpu.weight_sync import gpu_trainer, tpu_sync_api
 from verl_hardware_plugin.accelerators.tpu.weight_sync.tpu_sync_parity import (
     post_trainer_stats,
     report_exact_parity,
@@ -87,6 +87,9 @@ TPU_SYNC_DEVICE = "tpu"
 # Set in the metrics a trainer rank returns from send_weights when it staged its weights in host memory itself
 # (set_stage_d2h) and unbound them, so the transfer must not read them from the device (skip_d2h).
 STAGED_D2H_METRIC = "tpu-sync/trainer_staged_d2h"
+# Returned by a CUDA trainer rank, which stages its weights in host memory itself: the transfer reads host memory and
+# the rollout retiles. Unlike STAGED_D2H_METRIC, the sync still finishes before send_weights returns.
+HOST_STAGED_METRIC = "tpu-sync/trainer_host_staged"
 TRAINER_D2H_METRIC = "timing_s/tpu-sync/trainer_d2h"
 RECEIVE_INTO_VLLM_METRIC = "tpu-sync/trainer_receive_into_vllm"
 
@@ -146,6 +149,16 @@ def data_plane_address(ws: Any, fallback_ip: str, index: int) -> str:
     if not endpoints:
         return f"{fallback_ip}:{ws.local_port}"
     return endpoints[index % len(endpoints)]
+
+
+def _trainer_synchronize() -> None:
+    """Waits for the trainer's pending device work (TPU or CUDA)."""
+    from verl_hardware_plugin.accelerators.tpu.device_api import accelerator_is_tpu
+
+    if not accelerator_is_tpu() and torch.cuda.is_available():
+        torch.cuda.synchronize()
+        return
+    tpu_synchronize(strict=True)
 
 
 def _d2h_returns_future() -> bool:
@@ -340,6 +353,8 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
         self._warned_no_unbind = False
         # Set by the driver (set_stage_d2h) when the next transfers may read this rank's weights from host memory.
         self._stage_d2h = False
+        # CUDA trainer only (gpu_trainer.py).
+        self._host_staging: Optional[gpu_trainer.CudaHostStagedSynchronizer] = None
 
     def set_stage_d2h(self, enabled: bool) -> None:
         """Whether ``send_weights`` copies the weights to host memory itself and unbinds them before returning.
@@ -382,6 +397,10 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
         ws, self._trainer_tpu_sync_ws = self._trainer_tpu_sync_ws, None
         self._registered_signature = None
         self._bound_tensors = None
+        staging, self._host_staging = self._host_staging, None
+        if staging is not None:
+            staging.close()
+            return
         close = getattr(ws, "close", None)
         if close is not None:
             try:
@@ -414,7 +433,7 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
         timeline_lane = timeline.trainer_lane()
         t_start = time.time()
         logger.info(f"TPUSyncCheckpointEngine: [Step {step_key}] Start send_weights...")
-        tpu_synchronize(strict=True)
+        _trainer_synchronize()
 
         # Materialize weights in a single pass and filter tied embeddings
         if isinstance(weights, TrainerWeights):
@@ -434,7 +453,9 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
         unfused_weights = {k: _unwrap_tensor(v) for k, v in named_weights}
 
         sorted_weights = sorted(unfused_weights.items(), key=lambda x: x[0])
-        valid_weights = validate_and_sanitize_tensors(sorted_weights, device=torch.device(TPU_SYNC_DEVICE))
+        cuda_device = gpu_trainer.optional_cuda_device(sorted_weights)
+        target_device = cuda_device if cuda_device is not None else torch.device(TPU_SYNC_DEVICE)
+        valid_weights = validate_and_sanitize_tensors(sorted_weights, device=target_device)
         self._shard_info = {name: shard_info[name] for name, _ in valid_weights if name in shard_info}
         self._shard_dims = {}
         if self._effective_receive_into_vllm is not False:
@@ -442,7 +463,7 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
             if exported_vllm is not None:
                 valid_weights = exported_vllm
 
-        tpu_synchronize(strict=True)
+        _trainer_synchronize()
         t_gathered = time.time()
 
         # Reuse the synchronizer when the tensor signature is unchanged: rebinding keeps the pinned host staging
@@ -454,6 +475,23 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
             for name, t in valid_weights
         ]
         rebound = self._trainer_tpu_sync_ws is not None and signature == self._registered_signature
+        if cuda_device is not None:
+            # tpu-sync cannot bind CUDA buffers: copy into the pinned host buffers on every sync.
+            if not rebound:
+                await self._create_and_register(valid_weights, host_staged=True)
+                self._registered_signature = signature
+            assert self._host_staging is not None
+            t_d2h = await asyncio.to_thread(self._host_staging.stage, [t for _, t in valid_weights])
+            cuda_metrics = {HOST_STAGED_METRIC: 1.0, TRAINER_D2H_METRIC: t_d2h}
+            if self._effective_receive_into_vllm:
+                cuda_metrics[RECEIVE_INTO_VLLM_METRIC] = 1.0
+            if self.verify_parity:
+                post_trainer_stats(self.registry, step_key, self.rank, self.is_master, valid_weights, self._shard_info)
+            logger.info(
+                f"Trainer Rank {self.rank} (CUDA): staged {len(valid_weights)} tensors in host memory in "
+                f"{t_d2h:.3f}s ({'rebound' if rebound else 'registered'}, export {t_gathered - t_start:.3f}s)"
+            )
+            return cuda_metrics
         if rebound:
             logger.info(f"Trainer Rank {self.rank}: rebinding {len(valid_weights)} tensors to the WeightSynchronizer")
             self._trainer_tpu_sync_ws.bind_weights([[t] for _, t in valid_weights])
@@ -592,19 +630,34 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
         torch.distributed.all_gather_into_tensor(gathered, local_contig)
         return gathered
 
-    async def _create_and_register(self, valid_weights: list[tuple[str, torch.Tensor]]) -> None:
-        """(Re)creates the WeightSynchronizer over ``valid_weights`` and registers it with the controller."""
+    async def _create_and_register(
+        self, valid_weights: list[tuple[str, torch.Tensor]], host_staged: bool = False
+    ) -> None:
+        """(Re)creates the WeightSynchronizer over ``valid_weights`` and registers it with the controller.
+
+        ``host_staged``: a CUDA trainer's host-only synchronizer, filled by ``send_weights``.
+        """
         self._close_synchronizer()
 
         logger.info(f"Trainer Rank {self.rank}: binding {len(valid_weights)} tensors to WeightSynchronizer")
         # The node IP only serves the control RPCs; the weights go over the data NICs tpu-sync finds itself.
         node_ip = ray.util.get_node_ip_address().strip("[]")
-        self._trainer_tpu_sync_ws = create_torch_weight_synchronizer(
-            [[t] for _, t in valid_weights],
-            local_port=0,
-            listener_port=0,
-            parallelism=self.parallelism,
-        )
+        if host_staged:
+            # The host-only constructor defaults to 127.0.0.1.
+            self._host_staging = gpu_trainer.CudaHostStagedSynchronizer(
+                [t.numel() * t.element_size() for _, t in valid_weights],
+                rank=self.rank,
+                parallelism=self.parallelism,
+                bind_ip=node_ip,
+            )
+            self._trainer_tpu_sync_ws = self._host_staging.ws
+        else:
+            self._trainer_tpu_sync_ws = create_torch_weight_synchronizer(
+                [[t] for _, t in valid_weights],
+                local_port=0,
+                listener_port=0,
+                parallelism=self.parallelism,
+            )
 
         def full_shape(name: str, p: torch.Tensor) -> list[int]:
             shape = list(p.shape)
@@ -726,7 +779,7 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
         Older ``tpu_sync`` builds without ``unbind_weights`` fall back to destroying the synchronizer; the next
         ``send_weights`` then re-creates and re-registers it.
         """
-        if not self.release_buffers_after_sync or self._trainer_tpu_sync_ws is None:
+        if not self.release_buffers_after_sync or self._trainer_tpu_sync_ws is None or self._host_staging is not None:
             return {}
         with timeline.span("release_tpu_sync", group=timeline.TRAINER_WORKERS, lane=timeline.trainer_lane()):
             if hasattr(self._trainer_tpu_sync_ws, "unbind_weights"):
@@ -1013,6 +1066,13 @@ async def update_tpu_sync_weights(manager: Any, global_steps: Optional[int] = No
             "the transfer must read all of them from the same place"
         )
     staged = staged_ranks > 0
+    host_staged_ranks = sum(1 for r in trainer_metrics if r.get(HOST_STAGED_METRIC))
+    if host_staged_ranks and host_staged_ranks != manager.actor_wg.world_size:
+        raise RuntimeError(
+            f"Only {host_staged_ranks} of {manager.actor_wg.world_size} trainer ranks are CUDA trainers staging in "
+            "host memory; every rank must run on the same kind of device"
+        )
+    host_staged = host_staged_ranks > 0
     t_trainer_d2h = max((r.get(TRAINER_D2H_METRIC, 0.0) for r in trainer_metrics), default=0.0)
 
     tail = _finish_tpu_sync(
@@ -1022,7 +1082,8 @@ async def update_tpu_sync_weights(manager: Any, global_steps: Optional[int] = No
         controller,
         src_units,
         dst_units,
-        staged=staged,
+        staged=staged or host_staged,
+        host_staged=host_staged,
         receive_into_vllm=receive_into_vllm,
         t_sync_wall=t_sync_wall,
         t_total_start=t_total_start,
@@ -1106,6 +1167,7 @@ async def _finish_tpu_sync(
     dst_units: list,
     *,
     staged: bool,
+    host_staged: bool = False,
     receive_into_vllm: bool,
     t_sync_wall: float,
     t_total_start: float,
@@ -1120,6 +1182,8 @@ async def _finish_tpu_sync(
 
     ``staged``: the trainer ranks already copied their weights to host memory and unbound them, so the transfer
     reads the host staging buffers (``skip_d2h``) and there is nothing to release afterwards.
+
+    ``host_staged``: CUDA trainer ranks (implies ``staged``); the rollout retiles their row-major bytes.
     """
     verify_parity = options.verify_norms
     # The exact check needs the rollout to still hold the checkpoint vLLM loaded, which is only true for the step-0
@@ -1172,7 +1236,9 @@ async def _finish_tpu_sync(
     #    transfer whose destination holds the units of every replica (see dst_units). With staged, the trainer
     #    ranks already did the device -> host copy.
     t_transfer_start = time.perf_counter()
-    transfer_kwargs = {"skip_d2h": True} if staged else {}
+    transfer_kwargs: dict[str, Any] = {"skip_d2h": True} if staged else {}
+    if host_staged:
+        transfer_kwargs["skip_tiling"] = gpu_trainer.host_staged_skip_tiling(len(global_shapes or {}))
     transfer_future = controller.start_transfer(
         src_units=src_units,
         dst_units=dst_units,
@@ -1285,7 +1351,7 @@ async def _finish_tpu_sync(
 
     logger.info(
         f"[TPU-SYNC TELEMETRY | Orchestrator] Step {global_steps} Completed in {t_total:.4f}s"
-        f"{' (in the background after the trainer D2H)' if staged else ''}:\n"
+        f"{' (in the background after the trainer D2H)' if staged and not host_staged else ''}:\n"
         f"  * Trainer Init           : {t_init_trainer:.4f}s\n"
         f"  * Sampler Init           : {t_init_sampler:.4f}s\n"
         f"  * Barrier Check          : {t_barrier:.4f}s\n"
@@ -1491,3 +1557,4 @@ async def _verify_parity(manager: Any, global_steps: Optional[int]) -> None:
 
 
 apply_checkpoint_engine_manager_hooks()
+gpu_trainer.apply_fsdp_engine_hooks()

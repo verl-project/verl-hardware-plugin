@@ -49,8 +49,14 @@ verl_hardware_plugin/accelerators/tpu/
 │   ├── weight_sync_backends.py       # Weight sync backend names, shared helpers and manager dispatch hook
 │   ├── ray_checkpoint_engine.py      # `ray-plasma-store` weight sync: through the Ray object store
 │   ├── tpu_sync_checkpoint_engine.py # `tpu-sync` weight sync: peer to peer to the vLLM rollout
+│   ├── gpu_trainer.py                # CUDA (GPU) trainer side of `tpu-sync`: host staging, FSDP2 local-shard export
 │   ├── tpu_sync_rendezvous.py        # Per-job actor: controller address, tensor shapes, parity stats
 │   └── tpu_sync_parity.py            # Optional `tpu-sync` parity checks (norms every sync, bit-exact at step 0)
+├── hetero/                           # verl core: verl/trainer/ (trainer_mode=hetero_sync)
+│   ├── trainer.py                    # GPU trainer + dedicated TPU (and GPU) samplers, on-policy
+│   ├── server_manager.py             # One LLMServerManager over the TPU and GPU sampler replicas
+│   ├── rollout.py                    # Remote TPU replica (placement from a CUDA driver) and GPU sampler replica
+│   └── worker_extensions.py          # GPU sampler worker extension (`ray-plasma-store` receive)
 ├── profilers/                        # verl core: verl/utils/profiler/
 │   ├── timeline.py                   # Opt-in `VERL_TPU_TIMELINE` span prints, 1 Hz HBM sampling, and CSV sidecar CLI
 │   ├── tpu_vllm_timeline.py          # vLLM rollout server timeline mixin (requests, drain, pause, RPCs)
@@ -77,7 +83,9 @@ tests/accelerators/tpu/
 ├── test_tpu_timeline.py              # profilers/ (timeline, tpu_vllm_timeline, make_report, index.html)
 ├── test_weight_sync_backends.py      # weight_sync/weight_sync_backends.py
 ├── test_ray_checkpoint_engine.py     # weight_sync/ray_checkpoint_engine.py
-└── test_tpu_sync_checkpoint_engine.py # weight_sync/tpu_sync_*.py and rollout/tpu_sync_worker_extension.py
+├── test_tpu_sync_checkpoint_engine.py # weight_sync/tpu_sync_*.py and rollout/tpu_sync_worker_extension.py
+├── test_tpu_sync_gpu_trainer.py      # weight_sync/gpu_trainer.py (CUDA trainer path, simulated on CPU)
+└── test_hetero_rollout.py            # hetero/ (sampler config, manager, GPU sampler install)
 ```
 
 ```text
@@ -88,6 +96,7 @@ docs/accelerators/tpu/
 ├── engine.md                         # TorchTitan TPU training engine options (engine_kwargs.tpu) and GraphTrainer
 ├── rollout.md                        # Running the vLLM and SGLang rollouts on TPU
 ├── weight_sync.md                    # Choosing and configuring the weight sync (ray-plasma-store / tpu-sync)
+├── hetero.md                         # GPU trainer with TPU (and GPU) samplers: cluster layout and run (hetero_sync)
 └── timeline.md                       # Recording (`VERL_TPU_TIMELINE=1`) and viewing the unified Timeline + HBM report
 ```
 
@@ -98,6 +107,7 @@ docs/accelerators/tpu/
 - [Training Engine](./engine.md) — configure TorchTitan engine options on TPU (`engine_kwargs.tpu`), MoE kernels, and GraphTrainer whole-step compilation
 - [vLLM & SGLang Rollout](./rollout.md) — run GRPO with vLLM / SGLang rollout on TPU
 - [Weight Sync](./weight_sync.md) — send the trainer's weights to the rollout peer to peer with `tpu-sync`
+- [GPU Trainer with TPU Samplers](./hetero.md) — a CUDA FSDP2 trainer driving TPU (and GPU) vLLM samplers (`trainer_mode=hetero_sync`)
 - [RL Timeline & HBM Profiler](./timeline.md) — see what the trainer and rollout chips do and their 1 Hz HBM usage in every step (`VERL_TPU_TIMELINE=1`)
 - [GRPO example](https://github.com/verl-project/verl/tree/main/examples/tpu/grpo) — end-to-end GRPO recipes in verl (`Dockerfile`, KubeRay `RayCluster`, Qwen3-0.6B / Qwen3-4B scripts)
 
