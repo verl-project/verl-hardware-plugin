@@ -113,6 +113,21 @@ def test_launcher_emits_only_valid_hydra_overrides(monkeypatch):
     assert runtime["env_vars"] == expected["env_vars"]
 
 
+@pytest.mark.parametrize("ray_address,status", [("", 1), ("10.0.0.1:6379", 0)])
+def test_launcher_joins_a_running_cluster_only_through_ray_address(tmp_path, ray_address, status):
+    root = Path(__file__).resolve().parents[3]
+    script = (root / "scripts/accelerators/neuron/run_neuron.sh").read_text()
+    check = 'if [[ -n "${RAY_ADDRESS:-}" ]]; then' + script.split('if [[ -n "${RAY_ADDRESS:-}" ]]; then', 1)[1]
+    check = check.split("\nfi\n", 1)[0] + "\nfi\n"
+    pgrep = tmp_path / "pgrep"
+    pgrep.write_text("#!/bin/sh\nexit 0\n")
+    pgrep.chmod(0o755)
+    environment = {"PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "RAY_ADDRESS": ray_address}
+    result = subprocess.run(["bash", "-c", check], env=environment, capture_output=True, text=True)
+    assert result.returncode == status, result.stderr
+    assert ("Joining the Ray cluster" in result.stderr) == bool(ray_address)
+
+
 def test_controller_cannot_import_training_runtime(monkeypatch):
     from verl_hardware_plugin.accelerators.neuron.runtime import ensure_neuron
 

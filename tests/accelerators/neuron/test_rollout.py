@@ -108,6 +108,14 @@ def test_rollout_rejects_missing_sampled_token_logprobs(neuron_vllm):
     neuron_vllm.NeuronVLLMHttpServer._validate_output(output, True)
 
 
+def test_prepare_reports_the_rollout_host_for_nixl_placement(neuron_vllm, monkeypatch):
+    monkeypatch.setattr(neuron_vllm.ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "node-b"))
+    monkeypatch.setattr(neuron_vllm.ray.util, "get_node_ip_address", lambda: "10.0.0.2")
+    instance = SimpleNamespace(config=SimpleNamespace(tensor_model_parallel_size=4))
+    metadata = asyncio.run(neuron_vllm.NeuronVLLMHttpServer.execute_checkpoint_engine(instance, "prepare"))
+    assert metadata == {"role": "rollout", "rollout_tp": 4, "node": "node-b", "host": "10.0.0.2"}
+
+
 def test_collective_rpc_returns_worker_acknowledgements(neuron_vllm):
     instance = SimpleNamespace(engine=SimpleNamespace(collective_rpc=AsyncMock(return_value=[3, 4])))
     result = asyncio.run(neuron_vllm.NeuronVLLMHttpServer.collective_rpc(instance, "weight_sync_recv", timeout=12))

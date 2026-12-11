@@ -253,8 +253,10 @@ The training sequence length is `512 + 512 = 1024`. Keep
 `torchtitan.max_seq_len` equal to the prompt plus response limit and divisible by
 512 when changing these values. This backend uses fixed micro-batches and padded
 inputs. CP, EP, and PP remain one; packed inputs, offloading, MoE, quantization,
-learned critics, multimodal inputs, colocated rollout, and multi-node jobs are
-outside the supported configuration.
+learned critics, multimodal inputs, colocated rollout, and a trainer or rollout
+replica that spans hosts are outside the supported configuration. Running the
+trainer and the rollout replicas on separate hosts is experimental; see
+[Run the trainer and rollout on separate hosts](#run-the-trainer-and-rollout-on-separate-hosts-experimental).
 
 We use CPU sampling because vLLM-Neuron's current on-device sampler limits
 sampling to at most 256 candidates, even with `top_k: -1`.
@@ -268,7 +270,7 @@ bash "$PLUGIN_DIR/scripts/accelerators/neuron/run_neuron.sh"
 ```
 
 The launcher starts verl and writes logs to `$RUN_DIR/train.log`. It refuses an
-existing Ray cluster. Run the environment check in the setup section before
+existing Ray cluster unless `RAY_ADDRESS` points to it. Run the environment check in the setup section before
 launching. Cold native compilation can take more than 15 minutes before training
 starts. Preserve the NKI and vLLM caches at their original paths: compiled graphs
 contain absolute paths to NKI binaries.
@@ -283,4 +285,54 @@ RUN_DIR="$NEURON_EXAMPLE_DIR/runs/longer-$(date +%Y%m%d-%H%M%S)" \
   bash "$PLUGIN_DIR/scripts/accelerators/neuron/run_neuron.sh" \
   data.train_max_samples=-1 data.val_max_samples=32 \
   trainer.total_training_steps=20 trainer.test_freq=5
+```
+
+### Run the trainer and rollout on separate hosts (experimental)
+
+The trainer and each rollout replica still fit on one host each, but they can
+sit on different Trainium2 hosts. `neuron_nixl` then writes every TP slice from
+a trainer rank's HBM to the rollout HBM on the other host over EFA. Each
+receiver is paired with a trainer rank on its own host when one is free;
+receivers on other hosts are spread evenly over the trainer hosts.
+
+Prepare every host the same way, with the same absolute paths for
+`PUBLIC_ENV_ROOT`, the model, the data, and the NKI cache: Ray starts every
+worker with the interpreter and library paths of the host that launches the
+job. The hosts' EFA interfaces must reach each other, for example through a
+security group that allows all traffic to and from itself.
+
+Start Ray from the activated environment, then launch on the head host with
+`RAY_ADDRESS` set. The `neuron_cores` resource limits how many NeuronCores each
+host offers; with two cores per host, the example's trainer and its rollout
+replica land on different hosts:
+
+```bash
+# Head host
+ray start --head --port=6379 --resources='{"neuron_cores": 2}'
+# Second host
+ray start --address=<head-host-ip>:6379 --resources='{"neuron_cores": 2}'
+# Head host
+export RAY_ADDRESS=<head-host-ip>:6379
+bash "$PLUGIN_DIR/scripts/accelerators/neuron/run_neuron.sh"
+```
+
+Without the resource limit, Ray places the trainer and the replicas wherever
+NeuronCores are free; a trainer that takes all 64 cores of one host leaves the
+replicas to the other hosts. `timing_s/neuron_nixl/send` and
+`timing_s/neuron_nixl/receive` in the step metrics give the weight-sync time to
+compare with a one-host run. A receiver that never connects, or an EFA path
+that does not deliver, fails the sync with the replica, TP rank, and host of
+that receiver.
+
+To check the EFA path between two hosts without verl, run the opt-in NIXL
+hardware test with the sender role on one host and the receiver role on the
+other; start the sender first:
+
+```bash
+# Sender host
+RUN_NEURON_NIXL_HOST_ROLE=sender NIXL_STORE_HOST=<sender-host-ip> NIXL_STORE_PORT=29600 \
+  python -m pytest -s tests/accelerators/neuron/test_nixl_hardware.py -k across_hosts
+# Receiver host
+RUN_NEURON_NIXL_HOST_ROLE=receiver NIXL_STORE_HOST=<sender-host-ip> NIXL_STORE_PORT=29600 \
+  python -m pytest -s tests/accelerators/neuron/test_nixl_hardware.py -k across_hosts
 ```
