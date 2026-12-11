@@ -21,6 +21,9 @@ class _FakeHttpServer:
     def _preprocess_engine_kwargs(self, engine_kwargs):
         pass
 
+    def _init_model_config(self, model_config):
+        return model_config
+
 
 @pytest.fixture
 def neuron_vllm():
@@ -162,3 +165,30 @@ def test_update_advances_only_after_all_workers_apply_and_verify(neuron_vllm):
     assert instance.global_steps == 1
     assert result["neuron_nixl/verified_replicated_parameters"] == 1
     instance.engine.reset_prefix_cache.assert_awaited_once()
+
+
+@pytest.mark.parametrize("load_format", ["dummy", "auto"])
+def test_lora_connect_requires_the_loaded_base_checkpoint(neuron_vllm, load_format):
+    schedule = [("model.o_proj.lora_A.weight", (2, 4), "bfloat16"), ("model.o_proj.lora_B.weight", (4, 2), "bfloat16")]
+    spec = SimpleNamespace(timeout_s=30, receiver=lambda replica: {"replica": replica})
+    instance = SimpleNamespace(
+        config=SimpleNamespace(load_format=load_format, tensor_model_parallel_size=1),
+        collective_rpc=AsyncMock(return_value=[{"tp_rank": 0, "device": "neuron"}]),
+    )
+    kwargs = dict(spec=spec, schedule=schedule, checksums={}, bucket_bytes=64, replica_index=0)
+    call = neuron_vllm.NeuronVLLMHttpServer.execute_checkpoint_engine(instance, "init_process_group", **kwargs)
+    if load_format == "dummy":
+        with pytest.raises(ValueError, match="load_format=auto"):
+            asyncio.run(call)
+        instance.collective_rpc.assert_not_called()
+        return
+    asyncio.run(call)
+    instance.collective_rpc.assert_awaited_once_with("weight_sync_connect", timeout=30, args=({"replica": 0}, schedule))
+
+
+@pytest.mark.parametrize("lora_rank,merged", [(0, False), (16, True)])
+def test_lora_rollout_serves_the_merged_model(neuron_vllm, lora_rank, merged):
+    model_config = SimpleNamespace(lora_rank=lora_rank, lora={"type": "lora", "rank": 0})
+    server = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
+    config = server._init_model_config(model_config)
+    assert config.lora.get("merge", False) is merged

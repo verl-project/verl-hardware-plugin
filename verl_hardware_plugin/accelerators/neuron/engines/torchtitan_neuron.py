@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from shutil import rmtree
@@ -23,10 +23,12 @@ from verl.workers.engine.torchtitan import transformer_impl as titan_impl
 from verl.workers.engine.torchtitan.transformer_impl import TorchTitanEngineWithLMHead
 from verl.workers.engine.utils import detach_tree
 
+from ..weight_sync.device_buckets import mesh_axis_groups
 from .batch import host_jagged, padded_inputs
 from .checkpoint import NeuronCheckpointManager
 from .compat import configure_torch_compile_for_neuron
 from .config import NeuronTorchtitanEngineConfig
+from .lora import AdapterGather, adapter_tensors, converter_config, disabled_adapters, lora_spec
 from .tensor_parallel import token_statistics
 
 _actor_engine: TorchTitanNeuronEngineWithLMHead | None = None
@@ -39,13 +41,15 @@ def actor_engine() -> TorchTitanNeuronEngineWithLMHead:
 
 
 @contextmanager
-def native_config_overrides(hf_config, optimizer_config=None, parallel_dims=None):
+def native_config_overrides(hf_config, optimizer_config=None, parallel_dims=None, lora=None):
     """Scope Neuron defaults to construction of this worker's TorchTitan trainer."""
     from torchtitan.models import qwen3
 
     original_registry = qwen3.model_registry
 
     def model_registry(*args, **kwargs):
+        if lora is not None:
+            kwargs["converters"] = [*(kwargs.get("converters") or ()), converter_config(lora)]
         spec = original_registry(*args, **kwargs)
         spec.model.enable_weight_tying = bool(hf_config.tie_word_embeddings)
         return spec
@@ -119,7 +123,10 @@ class TorchTitanNeuronEngineWithLMHead(TorchTitanEngineWithLMHead):
             if any(getattr(engine_config, name) != getattr(_actor_engine.engine_config, name) for name in dimensions):
                 raise ValueError("A colocated Trainium reference must use the actor's parallel dimensions")
             parallel_dims = _actor_engine.parallel_dims
-        with native_config_overrides(model_config.hf_config, optimizer_config, parallel_dims):
+        # verl computes reference log-probs with the actor's adapters disabled when LoRA is on.
+        self.lora = None if engine_config.forward_only else lora_spec(model_config)
+        self.adapter_gather = None
+        with native_config_overrides(model_config.hf_config, optimizer_config, parallel_dims, self.lora):
             super().__init__(model_config, engine_config, optimizer_config, checkpoint_config)
 
     def save_model_to_cpu(self):
@@ -212,9 +219,26 @@ class TorchTitanNeuronEngineWithLMHead(TorchTitanEngineWithLMHead):
         return dict(sorted(converted.items()))
 
     def weight_sync_metadata(self):
+        if self.lora is not None:
+            return [(name, tuple(value.shape), "bfloat16") for name, value in self._adapter_tensors().items()]
         return [(name, tuple(value.shape), "bfloat16") for name, value in self.hf_parameters().items()]
 
+    def _adapter_tensors(self):
+        if self.adapter_gather is None:
+            groups = mesh_axis_groups(self.parallel_dims)
+            self.adapter_gather = AdapterGather(self.module, groups, self.checkpointer.pg, self.trainer.device)
+        factors = self.adapter_gather(self.module)
+        return adapter_tensors(self.module, factors, self.checkpointer.sd_adapter.to_hf, self.model_config.hf_config)
+
+    def disable_adapter(self):
+        if self.lora is None:
+            return nullcontext()
+        return disabled_adapters(self.module)
+
     def get_per_tensor_param(self, **kwargs):
+        if self.lora is not None:
+            # The base is frozen and already resident on every rollout worker.
+            return iter(self._adapter_tensors().items()), None
         cpu_threshold = self.engine_config.weight_sync_cpu_gather_threshold_bytes
 
         def tensors():

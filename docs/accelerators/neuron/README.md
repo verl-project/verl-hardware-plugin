@@ -284,3 +284,36 @@ RUN_DIR="$NEURON_EXAMPLE_DIR/runs/longer-$(date +%Y%m%d-%H%M%S)" \
   data.train_max_samples=-1 data.val_max_samples=32 \
   trainer.total_training_steps=20 trainer.test_freq=5
 ```
+
+## 3. Train LoRA adapters
+
+The same example trains LoRA adapters on a frozen base with three overrides:
+
+```bash
+RUN_DIR="$NEURON_EXAMPLE_DIR/runs/lora-$(date +%Y%m%d-%H%M%S)" \
+  bash "$PLUGIN_DIR/scripts/accelerators/neuron/run_neuron.sh" \
+  actor_rollout_ref.model.lora_rank=16 actor_rollout_ref.model.lora_alpha=32 \
+  actor_rollout_ref.model.target_modules=all-linear
+```
+
+- The actor wraps the target linears with TorchTitan's `LoRAConverter`. Only the
+  adapters are trainable, so the optimizer and the policy snapshots hold only
+  adapter state. `all-linear` covers `q_proj`, `k_proj`, `v_proj`, `o_proj`,
+  `gate_proj`, `up_proj` and `down_proj`. TorchTitan fuses `q_proj`, `k_proj`
+  and `v_proj` into one linear, so a target list names all three or none.
+- With LoRA, verl computes reference log-probabilities on the actor with its
+  adapters disabled, so no separate reference engine starts.
+- `neuron_nixl` sends only the adapters (`<module>.lora_A.weight` and
+  `<module>.lora_B.weight`, with `lora_alpha / lora_rank` folded into B). The
+  actor gathers all of them at once on the NeuronCores, with one tiled sum per
+  training mesh axis instead of one collective per tensor. The
+  pinned vLLM-Neuron has no LoRA support for Qwen3, so each rollout TP worker
+  keeps a device copy of the base weights that LoRA changes and computes
+  `W0 + B @ A` for its own shard on the NeuronCore, writing it into the
+  resident tensors. The tensors keep their storage, so the compiled rollout
+  graphs do not change. The base copy costs one extra copy of the adapted
+  weights' shard in device memory per TP worker, and the first update compiles
+  one small merge graph per resident weight layout.
+- The rollout must load the base checkpoint (`rollout.load_format: auto`).
+  `lora_adapter_path`, `exclude_modules` and `target_parameters` are not
+  supported yet.
