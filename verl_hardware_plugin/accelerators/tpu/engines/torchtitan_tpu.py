@@ -312,25 +312,17 @@ _HF_LOAD_THREADS_ENV = "VERL_TPU_HF_LOAD_THREADS"
 
 
 def _use_threaded_hf_reader(checkpointer: Any) -> None:
-    """Makes the initial HF load pread byte ranges from ``VERL_TPU_HF_LOAD_THREADS`` (default 16) files at a time.
+    """Makes the initial HF load read exact byte ranges, ``VERL_TPU_HF_LOAD_THREADS`` (default 16) files at a time.
 
     torch's reader reads through mmap slices, ~6 MB/s per reader on a gcsfuse mount (hours for a 740 GB checkpoint).
+    ``install_fast_hf_load`` also wraps ``checkpointer._load_checkpoint`` so that fused HF tensors are read straight
+    into their torchtitan parts' shards and replicated targets are read sharded (see engines/hf_range_reader.py), and
+    can read straight from GCS (``VERL_TPU_HF_GCS_DIRECT=1``, see engines/hf_gcs_direct.py).
     """
-    sd_adapter = getattr(checkpointer, "sd_adapter", None)
     threads = int(os.environ.get(_HF_LOAD_THREADS_ENV, "16"))
-    if sd_adapter is None or threads < 1 or not hasattr(sd_adapter, "get_hf_storage_reader"):
-        return
-    original = sd_adapter.get_hf_storage_reader
+    from verl_hardware_plugin.accelerators.tpu.engines.hf_range_reader import install_fast_hf_load
 
-    def get_hf_storage_reader(path: str, from_quantized: bool = False, *args: Any, **kwargs: Any):
-        reader = original(path, from_quantized, *args, **kwargs)
-        if from_quantized or type(reader).__name__ != "HuggingFaceStorageReader":
-            return reader
-        from verl_hardware_plugin.accelerators.tpu.engines.hf_range_reader import make_range_read_hf_storage_reader
-
-        return make_range_read_hf_storage_reader(type(reader), path, threads)
-
-    sd_adapter.get_hf_storage_reader = get_hf_storage_reader
+    install_fast_hf_load(checkpointer, threads)
 
 
 def _param_mesh_key(param: torch.Tensor) -> int | None:
@@ -1766,7 +1758,7 @@ class TorchTitanTPUEngine(BaseEngine):
 
     def _drop_checkpoint_state_dict_cache(self) -> None:
         """Free torchtitan ``ModelWrapper.cached_state_dict`` after checkpoint load or save."""
-        for wrapper in self.checkpointer.states.values():
+        for wrapper in getattr(self.checkpointer, "states", {}).values():
             wrapper.cached_state_dict = {}
 
     def initialize(self):
