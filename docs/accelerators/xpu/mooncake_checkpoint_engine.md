@@ -25,6 +25,7 @@ Only when torch sees an XPU and no CUDA device, and `mooncake` imports. A CUDA n
 | `device="xpu"` set explicitly | kept |
 | protocol `"rdma"` | `"tcp"` when `/sys/class/infiniband` is empty, otherwise `"rdma"` |
 | `MC_USE_TENT` | set to `1` if unset |
+| `RDMAV_FORK_SAFE` | set to `1` if unset while `MC_USE_TENT=1`: TENT aborts with `ibv_fork_init: No such file or directory` inside a verl worker otherwise (B60 to B60 across nodes) |
 
 Overrides: `VERL_XPU_MOONCAKE_DEVICE=cpu|xpu`, `VERL_XPU_MOONCAKE_PROTOCOL=tcp|rdma`.
 

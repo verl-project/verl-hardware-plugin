@@ -51,7 +51,7 @@ def core(monkeypatch):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setitem(sys.modules, "vllm.distributed.utils", vllm_utils)
     monkeypatch.delitem(sys.modules, CORE, raising=False)
-    for env in (xme.DEVICE_ENV, xme.PROTOCOL_ENV, "MC_USE_TENT"):
+    for env in (xme.DEVICE_ENV, xme.PROTOCOL_ENV, "MC_USE_TENT", "RDMAV_FORK_SAFE"):
         monkeypatch.delenv(env, raising=False)
     monkeypatch.setenv("RANK", "0")
     monkeypatch.setattr(xme, "has_rdma_device", lambda: False)
@@ -124,6 +124,15 @@ def test_tent_is_enabled_unless_the_user_set_it(core, monkeypatch):
     monkeypatch.setenv("MC_USE_TENT", "0")
     xme.build_engine_class()
     assert os.environ["MC_USE_TENT"] == "0"
+
+
+def test_fork_safe_is_set_only_with_tent(core, monkeypatch):
+    xme.build_engine_class()
+    assert os.environ["RDMAV_FORK_SAFE"] == "1"
+    monkeypatch.delenv("RDMAV_FORK_SAFE")
+    monkeypatch.setenv("MC_USE_TENT", "0")
+    xme.build_engine_class()
+    assert "RDMAV_FORK_SAFE" not in os.environ
 
 
 def test_core_transfer_engine_is_restored_after_construction(engine_cls):

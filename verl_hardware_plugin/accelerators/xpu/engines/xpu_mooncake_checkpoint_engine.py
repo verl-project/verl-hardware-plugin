@@ -19,7 +19,8 @@ What it changes, and nothing else:
 - protocol: ``"rdma"`` becomes ``"tcp"`` when the host has no RDMA device
   (``/sys/class/infiniband`` empty), so a node without a NIC (for example a devctl pod) still works.
   ``VERL_XPU_MOONCAKE_PROTOCOL`` (``tcp`` or ``rdma``) overrides it.
-- ``MC_USE_TENT=1`` is set if unset. XPU support exists only in Mooncake's TENT transport, and only
+- ``MC_USE_TENT=1`` is set if unset, and with TENT ``RDMAV_FORK_SAFE=1`` (TENT's own ``ibv_fork_init`` fails
+  inside a verl worker). XPU support exists only in Mooncake's TENT transport, and only
   in a wheel built with ``-DUSE_TENT=ON -DUSE_XPU=ON``. The PyPI wheel is CUDA-linked and cannot
   be imported on an XPU host.
 
@@ -106,6 +107,12 @@ class _TransferEngineProxy:
 def build_engine_class():
     """Import verl's mooncake engine and return the XPU subclass (not registered)."""
     os.environ.setdefault("MC_USE_TENT", "1")
+    if os.environ["MC_USE_TENT"] == "1":
+        # TENT calls ibv_fork_init() and aborts if it fails. Inside a verl worker it fails with ENOENT
+        # ("context.cpp: ibv_fork_init: No such file or directory", B60 -> B60 across nodes, 2026-12-11), so
+        # let libibverbs enable fork safety itself. Must be set before anything in the process opens a verbs
+        # device; the plugin registers while verl is imported, before engines or oneCCL start.
+        os.environ.setdefault("RDMAV_FORK_SAFE", "1")
     core = importlib.import_module(_CORE_MODULE)
     real_transfer_engine = core.TransferEngine
 
