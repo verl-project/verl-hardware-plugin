@@ -282,3 +282,150 @@ def test_a_rank_left_out_of_the_group_allocates_nothing(monkeypatch):
     eng.init_process_group(rank=-1, world_size=3, master_metadata=MASTER, num_senders=1)
     assert zeros.calls == []
     assert eng.send_buf is None and eng.recv_buf is None
+
+
+# --- waits: only ever on a stream, never on the whole device ---------------------------------------------------
+# A device-wide wait (torch.xpu.synchronize / empty_cache) also waits on oneCCL's own queues, where a collective only
+# completes once every peer has joined it: a rank waiting for the whole device can block itself and its peers, and the
+# weight sync hung after a few rounds that way. These run the real send/receive code on CPU tensors with a fake
+# process group that copies the bucket from the sender to the receiver, and a torch.xpu that records every wait.
+
+
+class _FakeStream:
+    def __init__(self, log):
+        self.log = log
+
+    def synchronize(self):
+        self.log.append("stream")
+
+
+class _FakeXPU:
+    def __init__(self):
+        self.log = []
+
+    def current_stream(self, device=None):
+        return _FakeStream(self.log)
+
+    def synchronize(self, device=None):
+        raise AssertionError("device-wide torch.xpu.synchronize() in the weight sync path")
+
+    def empty_cache(self):
+        raise AssertionError("torch.xpu.empty_cache() synchronizes the device")
+
+
+class _Work:
+    def wait(self):
+        return True
+
+
+class _WirePG:
+    """Broadcast over a list: the sender appends a copy of each bucket, a receiver pops them in order."""
+
+    def __init__(self, wire, rank):
+        self.wire, self.rank = wire, rank
+
+    def broadcast(self, tensors, opts):
+        (tensor,) = tensors
+        if self.rank == 0:
+            self.wire.append(tensor.clone())
+        else:
+            src = self.wire.pop(0)
+            tensor.copy_(src)
+        return _Work()
+
+
+class _WireSocket:
+    """PUB/SUB over a list of (topic, metadata)."""
+
+    def __init__(self, wire):
+        self.wire = wire
+        self._topic = None
+
+    def send_string(self, topic, flags=0):
+        self._topic = topic
+
+    def send_pyobj(self, obj):
+        self.wire.append((self._topic, obj))
+
+    def recv_string(self):
+        return self.wire[0][0]
+
+    def recv_pyobj(self):
+        return self.wire.pop(0)[1]
+
+
+def _wire_engine(rank, pg, socket, bucket_size, num_senders=1):
+    import torch
+
+    eng = object.__new__(engine.XCCLCheckpointEngine)
+    eng.bucket_size, eng.rank, eng.num_senders = bucket_size, rank, num_senders
+    eng.pg, eng.socket, eng.topic = pg, socket, "bucket_metadata"
+    eng.rebuild_group = False
+    eng.recv_buf = torch.zeros(bucket_size, dtype=torch.uint8)
+    eng.send_buf = torch.zeros(bucket_size, dtype=torch.uint8)
+    return eng
+
+
+def _weights():
+    import torch
+
+    g = torch.Generator().manual_seed(0)
+    return {
+        "a": torch.randn(40, generator=g),
+        "b": torch.randn(3, 5, generator=g).to(torch.bfloat16),
+        "c": torch.randn(70, generator=g),  # larger than a bucket: split into chunks
+        "d": torch.arange(9, dtype=torch.int32),
+    }
+
+
+def test_send_and_receive_round_trip_without_a_device_wide_wait(monkeypatch):
+    import asyncio
+
+    import torch
+
+    fake = _FakeXPU()
+    monkeypatch.setattr(engine.torch, "xpu", fake)
+    bucket_size = 128
+    data, meta = [], []
+    sender = _wire_engine(0, _WirePG(data, 0), _WireSocket(meta), bucket_size)
+    receiver = _wire_engine(1, _WirePG(data, 1), _WireSocket(meta), bucket_size)
+    weights = _weights()
+
+    async def run():
+        await sender.send_weights(iter(weights.items()))
+        assert len(data) > 2, "the test must cover several buckets"
+        return {name: w.clone() async for name, w in receiver.receive_weights()}
+
+    received = asyncio.run(run())
+    assert set(received) == set(weights)
+    for name, w in weights.items():
+        assert torch.equal(received[name], w), name
+    assert fake.log, "the engine must still wait for its copies and broadcasts, on a stream"
+
+
+def test_relay_waits_on_a_stream_only(monkeypatch):
+    import asyncio
+
+    fake = _FakeXPU()
+    monkeypatch.setattr(engine.torch, "xpu", fake)
+    wire = []
+    relay = _wire_engine(1, _WirePG(wire, 0), _WireSocket([]), bucket_size=128, num_senders=2)
+    asyncio.run(relay._relay_weights(iter(_weights().items())))
+    assert wire and fake.log == ["stream"]
+
+
+def test_finalize_does_not_empty_the_cache(monkeypatch):
+    monkeypatch.setattr(engine.torch, "xpu", _FakeXPU())
+    eng = _wire_engine(0, None, None, bucket_size=16)
+    eng.finalize()
+    assert eng.send_buf is None and eng.recv_buf is None
+
+
+def test_engine_source_has_no_device_wide_wait():
+    import inspect
+
+    src = inspect.getsource(engine)
+    code = "\n".join(line.split("#")[0] for line in src.splitlines())
+    # mentions in docstrings are fine; calls are not
+    assert "torch.xpu.synchronize()" not in code.replace("``torch.xpu.synchronize()``", "")
+    assert "empty_cache()" not in code.replace("``torch.xpu.empty_cache()``", "")
