@@ -18,6 +18,8 @@ from __future__ import annotations
 import dataclasses
 import importlib
 import inspect
+import logging
+import os
 import re
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -283,6 +285,28 @@ def write_w2(
 # Bytes of the float32 copy of one requantization chunk (vllm-torchtpu's ``_REQUANT_CHUNK_BYTES`` when it has one).
 _DEFAULT_REQUANT_CHUNK_BYTES = 1 << 30
 VLLM_TORCHTPU_FP8_MODULE = "vllm_torchtpu.layers.adapter.quantization.fp8"
+# Trainer side: bytes of the float32 copy of one chunk of experts that ``format_ep_expert_weight`` quantizes at a time
+# (the chunk's quantization program needs a few times that in scratch). Unset keeps ``_DEFAULT_REQUANT_CHUNK_BYTES``.
+EP_EXPORT_CHUNK_BYTES_ENV = "VERL_TPU_EP_EXPORT_CHUNK_BYTES"
+
+_logger = logging.getLogger(__name__)
+
+
+def ep_export_chunk_bytes() -> int:
+    """The trainer-side requantization chunk size: ``VERL_TPU_EP_EXPORT_CHUNK_BYTES`` if a positive int, else 1 GiB."""
+    raw = os.getenv(EP_EXPORT_CHUNK_BYTES_ENV, "").strip()
+    if not raw:
+        return _DEFAULT_REQUANT_CHUNK_BYTES
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        _logger.warning(
+            f"{EP_EXPORT_CHUNK_BYTES_ENV}={raw!r} is not a positive int; using {_DEFAULT_REQUANT_CHUNK_BYTES} bytes"
+        )
+        return _DEFAULT_REQUANT_CHUNK_BYTES
+    return value
 
 
 @dataclasses.dataclass(frozen=True)
@@ -942,21 +966,67 @@ def _pad_expert_for_gmm(w: torch.Tensor, kind: str, activation: str = "silu") ->
     return w
 
 
+def ep_formatted_shapes(
+    kind: str, shape: Sequence[int], quant: Optional[ExpertWireQuant] = None
+) -> tuple[tuple[int, int, int], Optional[tuple[int, int, int]]]:
+    """Shapes of ``format_ep_expert_weight``'s ``(weight, scale)`` for an HF expert stack of ``shape``.
+
+    ``shape`` is w13's [E, 2I, H] or w2's [E, H, I]; the weight is [E, K, N] (K: the contracting dim, padded to 128 for
+    a quantized w2; N: the output channels, each w13 half padded to 128 when quantized) and the scale
+    [E, K / block or 1, N] (``None`` without ``quant``).
+    """
+    e, n, k = (int(d) for d in shape)
+    if kind not in ("w13", "w2"):
+        raise ValueError(f"unknown expert tensor kind {kind!r}")
+    if quant is None:
+        return (e, k, n), None
+    if kind == "w13":
+        n_out, k_in = 2 * _aligned(n // 2), k
+    else:
+        n_out, k_in = n, _aligned(k)
+    blocks = k_in // quant.block_size if quant.block_size else 1
+    return (e, k_in, n_out), (e, blocks, n_out)
+
+
+def _row_block(t: torch.Tensor, dim: int, parts: int, part: int) -> torch.Tensor:
+    """Block ``part`` of ``parts`` equal blocks of ``t`` along ``dim`` (a view)."""
+    size = int(t.shape[dim])
+    if parts < 1 or not 0 <= part < parts or size % parts:
+        raise ValueError(f"tpu-sync: dim {dim} of size {size} does not split into block {part} of {parts}")
+    rows = size // parts
+    return t.narrow(dim, part * rows, rows)
+
+
 def format_ep_expert_weight(
     weight: torch.Tensor,
     kind: str,
     quant: Optional[ExpertWireQuant] = None,
-    chunk_bytes: int = _DEFAULT_REQUANT_CHUNK_BYTES,
+    chunk_bytes: Optional[int] = None,
+    *,
+    row_parts: int = 1,
+    row_part: int = 0,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Trainer side: formats ``weight`` (``kind="w13"`` [E, 2I, H] or ``"w2"`` [E, H, I]) for zero-copy EP export.
 
     Without ``quant``, returns ``(weight.transpose(1, 2).contiguous(), None)``. With ``quant``, pads to vllm-torchtpu's
-    128-multiple GMM layout and quantizes a few experts at a time (capping float32 temporaries at ``chunk_bytes``),
-    returning ``(q_gmm, scale)`` where ``q_gmm`` is [E, H, 2A] / [E, A, H] in ``quant.quant_dtype`` and ``scale`` is
-    float32 [E, K / block_size (1 per channel), N].
+    128-multiple GMM layout and quantizes a few experts at a time (capping float32 temporaries at ``chunk_bytes``,
+    default ``ep_export_chunk_bytes()``), returning ``(q_gmm, scale)`` where ``q_gmm`` is [E, H, 2A] / [E, A, H] in
+    ``quant.quant_dtype`` and ``scale`` is float32 [E, K / block_size (1 per channel), N].
+
+    ``row_parts`` > 1 returns only block ``row_part`` of ``row_parts`` equal blocks of the formatted weight's dim 1 (the
+    contracting dim: H for w13, the padded intermediate A for w2) and of the scale's dim 2 (the output channels). The
+    experts are quantized whole first (each output channel's scale spans the full contracting dim), so the blocks are
+    bit-identical to the same slices of the full result. Each block is a contiguous run of full-width rows of every
+    expert, which tpu-sync copies without re-tiling when the block height is a multiple of the TPU tile height.
     """
+    if chunk_bytes is None:
+        chunk_bytes = ep_export_chunk_bytes()
     if quant is None:
-        out_w = weight.transpose(-2, -1).contiguous()
+        out_w = weight.transpose(-2, -1)
+        if row_parts > 1:
+            out_w = _row_block(out_w, 1, row_parts, row_part).clone(memory_format=torch.contiguous_format)
+        else:
+            out_w = out_w.contiguous()
         if _is_tpu_tensor(out_w):
             tpu_synchronize([out_w])
         return out_w, None
@@ -969,14 +1039,25 @@ def format_ep_expert_weight(
         padded = _pad_expert_for_gmm(weight[start:end].to(torch.float32), kind, quant.activation)
         q, scale = quantize_expert_stack(padded, quant)
         del padded
-        q_gmm = q.transpose(1, 2).contiguous()
+        q_gmm = q.transpose(1, 2)
+        del q
+        if row_parts > 1:
+            # Copies, so neither block keeps its whole expert's buffer alive (or aliases it, for tpu-sync).
+            q_gmm = _row_block(q_gmm, 1, row_parts, row_part).clone(memory_format=torch.contiguous_format)
+            scale = _row_block(scale, 2, row_parts, row_part).clone(memory_format=torch.contiguous_format)
+        else:
+            q_gmm = q_gmm.contiguous()
         if _is_tpu_tensor(q_gmm):
             tpu_synchronize([q_gmm, scale])
         weights.append(q_gmm)
         scales.append(scale)
+        del q_gmm, scale
     if len(weights) == 1:
         return weights[0], scales[0]
-    cat_w, cat_s = torch.cat(weights, dim=0), torch.cat(scales, dim=0)
+    cat_w = torch.cat(weights, dim=0)
+    weights.clear()
+    cat_s = torch.cat(scales, dim=0)
+    scales.clear()
     if _is_tpu_tensor(cat_w):
         tpu_synchronize([cat_w, cat_s])
     return cat_w, cat_s

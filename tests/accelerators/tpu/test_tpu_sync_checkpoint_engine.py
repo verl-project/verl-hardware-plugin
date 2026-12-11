@@ -15,6 +15,7 @@ import importlib
 import itertools
 import json
 import logging
+import math
 import sys
 import threading
 from collections import namedtuple
@@ -185,7 +186,7 @@ class _FakeTpuSync:
         device tensors.
         """
         full = {}
-        blocks: dict[str, tuple[int, int, dict[int, torch.Tensor]]] = {}
+        blocks: dict[str, tuple[tuple[int, ...], dict[int, torch.Tensor]]] = {}
         for unit in src_units:
             registration = self.registrations[unit]
             ws = self.synchronizer_at(registration.data_addresses[0])
@@ -198,19 +199,21 @@ class _FakeTpuSync:
             for var, tensor in zip(registration.variables, sources, strict=True):
                 indices = getattr(var, "global_shard_indices", None)
                 if indices:
-                    # A local FSDP shard: block `index` of `num_shards` equal blocks of the full tensor along the
-                    # one "fsdp" dim (dim 0, or dim 1 for a tensor sent transposed).
-                    (dim,) = [d for d, axis in enumerate(var.sharding_spec) if axis == "fsdp"]
-                    num_shards = var.mesh_shape[dim]
-                    assert [m for d, m in enumerate(var.mesh_shape) if d != dim] == [1] * (len(var.shape) - 1)
-                    assert var.sharding_spec.count("") == len(var.shape) - 1, var.name
-                    assert registration.mesh_shape[0] >= num_shards, var.name
-                    expected = list(var.shape)
-                    expected[dim] //= num_shards
+                    # A local shard: block `index` (row-major, as tpu-sync's nd_slice_math) of the grid of equal
+                    # blocks `mesh_shape` -- one "fsdp" dim for an FSDP shard (dim 0, or dim 1 for a tensor sent
+                    # transposed), several for an n-D block (TrainerWeights' EP expert blocks).
+                    mesh = tuple(var.mesh_shape)
+                    assert [axis == "fsdp" for axis in var.sharding_spec] == [m > 1 for m in mesh], var.name
+                    assert registration.mesh_shape[0] >= math.prod(mesh), var.name
+                    expected = [s // m for s, m in zip(var.shape, mesh, strict=True)]
                     assert list(tensor.shape) == expected, var.name
                     (index,) = indices
-                    shards = blocks.setdefault(var.name, (dim, num_shards, {}))[2]
-                    assert index not in shards, f"two units registered block {index} of {var.name}"
+                    shards = blocks.setdefault(var.name, (mesh, {}))[1]
+                    if index in shards:
+                        # A replicated source (TrainerWeights' ``whole`` EP blocks): the holders hold the same bytes.
+                        same = shards[index].flatten().view(torch.uint8).equal(tensor.flatten().view(torch.uint8))
+                        assert same, f"two units registered different block {index} of {var.name}"
+                        continue
                     shards[index] = tensor
                 else:
                     # A full, unsharded tensor (the same on every trainer rank).
@@ -218,9 +221,20 @@ class _FakeTpuSync:
                     assert var.sharding_spec == [""] * len(var.shape), var.name
                     assert list(tensor.shape) == list(var.shape), var.name
                     full[var.name] = tensor
-        for name, (dim, num_shards, shards) in blocks.items():
-            assert sorted(shards) == list(range(num_shards)), f"missing blocks of {name}"
-            full[name] = torch.cat([shards[i] for i in range(num_shards)], dim=dim)
+        for name, (mesh, shards) in blocks.items():
+            assert sorted(shards) == list(range(math.prod(mesh))), f"missing blocks of {name}"
+            block = shards[0]
+            out = block.new_empty([s * m for s, m in zip(block.shape, mesh, strict=True)])
+            for index, tensor in shards.items():
+                coords, rest = [], index
+                for size in reversed(mesh):
+                    coords.append(rest % size)
+                    rest //= size
+                region = out
+                for dim, c in enumerate(reversed(coords)):
+                    region = region.narrow(dim, c * block.shape[dim], block.shape[dim])
+                region.copy_(tensor)
+            full[name] = out
         for unit in dst_units:
             registration = self.registrations[unit]
             ws = self.synchronizer_at(registration.data_addresses[0])
@@ -1049,6 +1063,96 @@ def test_send_weights_registers_local_shards(fake_tpu_sync):
     assert len(fake_tpu_sync.synchronizers) == 2
     registration = fake_tpu_sync.registrations[TpuSyncId("trainer", str(rank), "weights")]
     assert {tuple(getattr(var, "global_shard_indices", ())) for var in registration.variables} == {(), (0,)}
+
+
+# ---------------------------------------------------------------------------
+# n-D trainer blocks (TrainerWeights' EP local export, weight_export.NdShard) and replicated sources
+# ---------------------------------------------------------------------------
+
+ND_NAME = "model.layers.0.mlp.experts.w13_ep"  # [4, 8, 6] on a (2, 2, 1) grid: one block per rank
+DUP_NAME = "model.layers.0.mlp.experts.w2_ep"  # [2, 4, 6]: dim-0 blocks, each held by 2 ranks ("whole" mode)
+ND_SHAPES = {ND_NAME: (4, 8, 6), DUP_NAME: (2, 4, 6), "model.norm.weight": (HIDDEN,)}
+
+
+class _NdBlockWeights(_LocalShardWeights):
+    """Trainer rank ``rank`` of 4: an n-D block, a replicated dim-0 block and a full tensor."""
+
+    may_export_nd_blocks = True
+
+    def local_shards(self):
+        from verl_hardware_plugin.accelerators.tpu.engines.weight_export import NdShard
+
+        i, j = divmod(self.rank, 2)
+        nd = self.weights[ND_NAME]
+        yield ND_NAME, nd[2 * i : 2 * i + 2, 4 * j : 4 * j + 4].clone(), NdShard((2, 2, 1), self.rank)
+        yield DUP_NAME, self.weights[DUP_NAME][i : i + 1].clone(), NdShard((2, 1, 1), i, replica=j)
+        yield "model.norm.weight", self.weights["model.norm.weight"], None
+
+
+def test_send_weights_registers_nd_blocks_and_replicated_sources(fake_tpu_sync, monkeypatch):
+    monkeypatch.setattr(tpu_sync_engine.tpu_sync_api, "nd_block_support", lambda: (True, "probe stubbed"))
+    tpu_sync_engine.setup_tpu_sync_controller()
+    world = 4
+    generator = torch.Generator().manual_seed(7)
+    weights = {n: torch.randn(s, generator=generator).to(torch.bfloat16) for n, s in ND_SHAPES.items()}
+    src_units = []
+    for rank in range(world):
+        engine = _trainer_engine(rank=rank, verify_parity=True)
+        asyncio.run(engine.send_weights(_NdBlockWeights(weights, rank, world), global_steps=1))
+        unit = TpuSyncId("trainer", str(rank), "weights")
+        src_units.append(unit)
+        variables = {var.name: var for var in fake_tpu_sync.registrations[unit].variables}
+        nd, dup, norm = variables[ND_NAME], variables[DUP_NAME], variables["model.norm.weight"]
+        # Every variable carries its full shape; a block its grid and its row-major index in it.
+        assert (nd.shape, nd.mesh_shape, nd.global_shard_indices) == ([4, 8, 6], [2, 2, 1], [rank])
+        assert nd.sharding_spec == ["fsdp", "fsdp", ""]
+        assert (dup.shape, dup.mesh_shape, dup.global_shard_indices) == ([2, 4, 6], [2, 1, 1], [rank // 2])
+        assert (norm.mesh_shape, norm.sharding_spec) == ([1], [""])
+        assert fake_tpu_sync.registrations[unit].mesh_shape == [4, 1]
+    assert fake_tpu_sync.registry_state.get_global_shapes() == {n: list(s) for n, s in ND_SHAPES.items()}
+
+    # A rollout unit that receives every tensor whole gets the trainer's tensors back.
+    ws_cls = sys.modules["tpu_sync.api.torch.weight_synchronizer"].WeightSynchronizer
+    names = sorted(ND_SHAPES)
+    ws = ws_cls([[torch.empty(ND_SHAPES[n], dtype=torch.bfloat16)] for n in names])
+    dst = TpuSyncId("sampler0", "0", "weights")
+    tpu_sync_engine.tpu_sync_api.controller_client("ctrl").register_work_unit(
+        dst,
+        [f"10.0.0.2:{ws.local_port}"],
+        "10.0.0.2:1",
+        mesh_shape=[1, 1],
+        variables=[
+            SimpleNamespace(
+                name=n,
+                shape=list(ND_SHAPES[n]),
+                mesh_shape=[1] * len(ND_SHAPES[n]),
+                sharding_spec=[""] * len(ND_SHAPES[n]),
+            )
+            for n in names
+        ],
+        mesh_axes=["fsdp", "tp"],
+    )
+    fake_tpu_sync.transfer(src_units, [dst])
+    for name, received in zip(names, ws.received, strict=True):
+        assert torch.equal(received, weights[name]), name
+
+    # Parity: every element counted once (the replicated block by its replica 0, the full tensor by rank 0).
+    posted = fake_tpu_sync.registry_state.get_stats(1)["ranks"]
+    assert sum(p["total_numel"] for p in posted.values()) == sum(t.numel() for t in weights.values())
+    assert sorted(r for r, p in posted.items() if DUP_NAME in p["per_tensor"]) == [0, 2]
+
+
+def test_send_weights_fails_fast_without_nd_block_support(fake_tpu_sync, monkeypatch):
+    monkeypatch.setattr(tpu_sync_engine.tpu_sync_api, "nd_block_support", lambda: (False, "old tpu-sync"))
+    tpu_sync_engine.setup_tpu_sync_controller()
+
+    class _NeverExported(_NdBlockWeights):
+        def local_shards(self):
+            raise AssertionError("the export must not start when tpu-sync cannot place its blocks")
+
+    engine = _trainer_engine(rank=0)
+    with pytest.raises(RuntimeError, match="VERL_TPU_EP_EXPORT_LOCAL_SHARDS=whole"):
+        asyncio.run(engine.send_weights(_NeverExported({}, 0, 4), global_steps=1))
 
 
 def test_merge_rank_stats_matches_full_tensor_stats():
