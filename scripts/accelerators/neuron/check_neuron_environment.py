@@ -51,7 +51,6 @@ def check(require_hardware=False):
     )
     packages = report["packages"]
     expected = {
-        "verl": "0.9.1",
         "torch": "2.13.0+cpu",
         "ray": "2.55.0",
         "TransferQueue": "0.1.11",
@@ -75,7 +74,15 @@ def check(require_hardware=False):
     for name, version in expected.items():
         if packages.get(name) != version:
             raise SystemExit(f"Expected {name}=={version}, found {packages.get(name)}")
-    reports = {"environment": report}
+    pins = json.loads((Path(__file__).resolve().parents[3] / "compat/neuron.json").read_text())
+    installed_pins = Path(executable).resolve().parent.parent / "neuron-source-revisions.json"
+    if not installed_pins.exists() or json.loads(installed_pins.read_text()) != pins:
+        raise SystemExit("Neuron source revisions do not match compat/neuron.json; rerun setup in a fresh environment")
+    subprocess.check_call(
+        [executable, "-c", "import verl_hardware_plugin.accelerators.neuron.engines.torchtitan_neuron"],
+        env={**os.environ, "TORCH_DEVICE_BACKEND_AUTOLOAD": "0", "VERL_USE_EXTERNAL_PLUGINS": "none"},
+    )
+    reports = {"environment": report, "source_revisions": pins}
     reports["system"] = check_system()
     if require_hardware:
         expected = {

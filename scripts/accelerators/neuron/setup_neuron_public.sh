@@ -29,8 +29,22 @@ checkout_source() {
     git -C "$directory" diff --quiet HEAD || { echo "$name has local changes" >&2; exit 1; }
 }
 
-checkout_source torchtitan-neuron https://github.com/aws-neuron/torchtitan-neuron.git b7582e986586051d7be85d03956afe169624aeda
-checkout_source vllm-neuron https://github.com/vllm-project/vllm-neuron.git eb6cb360f7cff6082e22a9437d8ce0ba3891304a
+readarray -t revisions < <("$VERL_NEURON_PYTHON" - "$ROOT/compat/neuron.json" <<'PY'
+import json
+import sys
+with open(sys.argv[1]) as stream:
+    pins = json.load(stream)
+for key in ("verl_commit", "torchtitan_neuron_commit", "vllm_neuron_commit"):
+    print(pins[key])
+PY
+)
+checkout_source verl https://github.com/verl-project/verl.git "${revisions[0]}"
+checkout_source torchtitan-neuron https://github.com/aws-neuron/torchtitan-neuron.git "${revisions[1]}"
+checkout_source vllm-neuron https://github.com/vllm-project/vllm-neuron.git "${revisions[2]}"
+# Keep the checkout pristine for repeatable installs; patch a separate install tree.
+verl_install=$(mktemp -d "$environment_root/verl-install.XXXXXX")
+git -C "$environment_root/sources/verl" archive HEAD | tar -x -C "$verl_install"
+"$VERL_NEURON_PYTHON" "$ROOT/scripts/accelerators/neuron/patch_verl_scheduler.py" "$verl_install"
 
 excluded_packages=(
     # NIXL's metapackage requests both CUDA variants. Neuron uses only CUDA 12.
@@ -50,14 +64,16 @@ excluded_packages=(
     "torch==2.13.0+cpu" "torch-neuronx==2.13.3.0.283+dc70ffa" \
     "libtorch-neuronx-lite==2.13.0.1.0.3112+653bc48f" \
     "vllm==0.29.0" "torch-xla==2.13.0" "torchvision==0.28.0+cpu" \
-    "verl[verl-core]==0.9.1" "ray==2.55.0" "TransferQueue==0.1.11" \
+    "ray==2.55.0" "TransferQueue==0.1.11" \
     "transformers==5.10.4" "torchdata==0.11.0" "spmd-types==0.2.1" \
     "triton==3.8.0" "protobuf==6.33.6" \
     "neuronx-cc==2.28.7631.0+8f7b0cf5" "nki==0.7.0+37713544100.gfede04bb" \
     "nixl==1.3.2" "nixl-cu12==1.3.2" "nvidia-cuda-runtime-cu12==12.9.79" \
     "setuptools==79.0.1" wheel orjson \
+    -e "$verl_install[verl-core]" \
     -e "$environment_root/sources/torchtitan-neuron" \
     -e "$environment_root/sources/vllm-neuron" -e "$ROOT"
+cp "$ROOT/compat/neuron.json" "$environment/neuron-source-revisions.json"
 "$VERL_NEURON_PYTHON" - <<'PY'
 import sys
 import sysconfig

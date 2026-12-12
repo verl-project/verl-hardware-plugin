@@ -1,0 +1,5 @@
+{
+  "verl_commit": "03b3027d236ac1fa130a9b3bbddba0c64a69df15",
+  "torchtitan_neuron_commit": "b7582e986586051d7be85d03956afe169624aeda",
+  "vllm_neuron_commit": "eb6cb360f7cff6082e22a9437d8ce0ba3891304a"
+}
