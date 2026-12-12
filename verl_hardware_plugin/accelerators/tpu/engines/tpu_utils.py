@@ -994,6 +994,21 @@ def compute_global_batch_num_tokens(data: TensorDict, dp_group: Any, tp_size: in
     return batch_num_tokens.item()
 
 
+# Non-tensor micro-batch key: minimum padded length set by bin-slot packing (see ``bin_slot_min_len``).
+BIN_SLOT_MIN_LEN_KEY = "tpu_bin_slot_min_len"
+
+
+def resolve_shape_bucket(n_tokens: int, shape_buckets: tuple[int, ...]) -> int:
+    """Return the smallest configured bucket >= ``n_tokens`` (ascending unique ``shape_buckets``)."""
+    for bucket in shape_buckets:
+        if bucket >= n_tokens:
+            return bucket
+    raise ValueError(
+        f"Micro-batch needs {n_tokens} packed tokens, which exceeds largest graph_trainer_shape_buckets="
+        f"{shape_buckets[-1]}"
+    )
+
+
 def align_micro_batch_shapes_across_ranks(
     micro_batches: list[TensorDict],
     bucket_size: Optional[int] = None,
@@ -1002,6 +1017,7 @@ def align_micro_batch_shapes_across_ranks(
     gdn_row_slot_len: int = 0,
     num_seqs_bucketing: bool = False,
     static_num_seqs: int = 0,
+    shape_buckets: Optional[tuple[int, ...]] = None,
 ) -> None:
     """Make every rank pad micro-batch ``i`` to the same packed length and response-length bucket.
 
@@ -1013,10 +1029,13 @@ def align_micro_batch_shapes_across_ranks(
 
     ``static_len`` / ``static_response_len`` (``engine_kwargs.tpu.static_micro_batch_len`` /
     ``static_max_response_len``) raise every packed / response length to at least that many tokens (rounded up to
-    the bucket), so the trainer compiles one shape instead of one per bucket it meets. When ``gdn_row_slot_len`` is
-    set, each micro-batch also pads to at least ``num_sequences * gdn_row_slot_len`` (rounded to a multiple of
-    ``lcm(bucket_size, gdn_row_slot_len)``) so ``log_prob_micro_batch_size_per_gpu > ppo_micro_batch_size_per_gpu``
-    allocates one ``gdn_row_slot_len`` row per sequence without overflowing :func:`row_slot_permutation`.
+    the bucket), so the trainer compiles one shape instead of one per bucket it meets. When ``shape_buckets`` is
+    set instead of ``static_len``, each micro-batch's rank-max length rounds up to the smallest configured bucket
+    (preserving cross-rank shape agreement while avoiding worst-case padding on short micro-batches). When
+    ``gdn_row_slot_len`` is set, each micro-batch also pads to at least ``num_sequences * gdn_row_slot_len``
+    (rounded to a multiple of ``lcm(bucket_size, gdn_row_slot_len)``) so
+    ``log_prob_micro_batch_size_per_gpu > ppo_micro_batch_size_per_gpu`` allocates one ``gdn_row_slot_len`` row
+    per sequence without overflowing :func:`row_slot_permutation`.
 
     With ``num_seqs_bucketing``, the same all-reduce also gives every micro-batch a common ``tpu_padded_num_seqs``
     (see :func:`align_micro_batch_num_seqs`).
@@ -1026,21 +1045,32 @@ def align_micro_batch_shapes_across_ranks(
     seq_step = math.lcm(step, slot_len) if slot_len > 0 else step
     static_padded = bucket_length(static_len, seq_step) if static_len > 0 else 0
     static_resp_padded = bucket_length(static_response_len, step) if static_response_len > 0 else 0
+    buckets = tuple(sorted(set(int(b) for b in shape_buckets))) if shape_buckets else ()
 
     def _mb_seq_padded(mb: TensorDict, n_tokens: int) -> int:
+        target = int(tu.get_non_tensor_data(mb, "tpu_precompile_target_len", 0) or 0)
+        # Bin-slot packing with shape buckets: at least as many tokens as the micro-batch's bins need.
+        min_len = int(tu.get_non_tensor_data(mb, BIN_SLOT_MIN_LEN_KEY, 0) or 0)
+        eff_tokens = max(n_tokens, target, min_len)
         if slot_len <= 0:
-            return bucket_length(n_tokens, seq_step)
+            return bucket_length(eff_tokens, seq_step)
         ids = mb["input_ids"]
         n_seqs = (
             int(ids.offsets().numel() - 1)
             if getattr(ids, "is_nested", False)
             else (int(mb.batch_size[0]) if len(mb.batch_size) > 0 else 1)
         )
-        return bucket_length(max(n_tokens, static_len, max(n_seqs, 1) * slot_len), seq_step)
+        return bucket_length(max(eff_tokens, static_len, max(n_seqs, 1) * slot_len), seq_step)
 
     if not torch.distributed.is_initialized() or torch.distributed.get_world_size() == 1:
         for mb in micro_batches:
-            if slot_len > 0:
+            if buckets:
+                ids = mb["input_ids"]
+                n_tokens = ids.values().numel() if getattr(ids, "is_nested", False) else ids.numel()
+                tu.assign_non_tensor_data(
+                    mb, "tpu_padded_seq_len", resolve_shape_bucket(_mb_seq_padded(mb, int(n_tokens)), buckets)
+                )
+            elif slot_len > 0:
                 ids = mb["input_ids"]
                 n_tokens = ids.values().numel() if getattr(ids, "is_nested", False) else ids.numel()
                 tu.assign_non_tensor_data(mb, "tpu_padded_seq_len", _mb_seq_padded(mb, int(n_tokens)))
@@ -1069,7 +1099,10 @@ def align_micro_batch_shapes_across_ranks(
     torch.distributed.all_reduce(lens_tensor, op=torch.distributed.ReduceOp.MAX)
     resolved_lens = lens_tensor.tolist()
     for i, mb in enumerate(micro_batches):
-        tu.assign_non_tensor_data(mb, "tpu_padded_seq_len", max(int(resolved_lens[2 * i]), static_padded))
+        padded_len = max(int(resolved_lens[2 * i]), static_padded)
+        if buckets:
+            padded_len = resolve_shape_bucket(padded_len, buckets)
+        tu.assign_non_tensor_data(mb, "tpu_padded_seq_len", padded_len)
         resp_len = int(resolved_lens[2 * i + 1])
         tu.assign_non_tensor_data(mb, "tpu_max_response_len", max(resp_len, static_resp_padded) if resp_len else 0)
     if num_seqs_bucketing:
@@ -1672,6 +1705,18 @@ def row_slot_permutation(cu_seqlens: torch.Tensor, padded_len: int, slot_len: in
     contig_src = torch.empty_like(slot_src)
     contig_src[slot_src] = torch.arange(padded_len)
     return slot_src, contig_src
+
+
+def bin_slot_min_len(micro_batch: TensorDict, bin_len: int) -> int:
+    """Fewest tokens (a multiple of ``bin_len``) whose bins hold ``micro_batch``'s sequences.
+
+    :func:`bin_slot_permutation` places sequences First-Fit Decreasing into ``padded_len // bin_len`` bins, so a
+    micro-batch needs as many bins as FFD opens, which can be more than ``ceil(tokens / bin_len)``: sequences of
+    1500, 1500 and 800 tokens (3800) need three 2048-token bins, not two. With shape buckets, padding to the smallest
+    bucket >= the token count could leave too few bins; padding to at least this length cannot.
+    """
+    lengths = [int(n) for n in micro_batch["input_ids"].offsets().diff().tolist()]
+    return len(_ffd_pack_indices(list(enumerate(lengths)), int(bin_len))) * int(bin_len)
 
 
 def _ffd_pack_indices(items_with_len: list[tuple[int, int]], bin_cap: int) -> list[list[int]]:

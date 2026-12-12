@@ -1216,7 +1216,11 @@ class TorchTitanTPUEngine(BaseEngine):
                     "optimizer steps the device bf16 parameters (bf16 AdamW moments)"
                 )
         self._graph_policy_loss_config: Optional[graph_trainer_mode.GraphPolicyLossConfig] = None
-        self._graph_trainer_traced_len: Optional[int] = None
+        # Local (per CP rank) padded length of the micro-batch the traced graph step runs now: with one static
+        # shape, the only traced length; with graph_trainer_shape_buckets, the latest micro-batch's bucket.
+        self._graph_trainer_active_len: Optional[int] = None
+        # graph_trainer_shape_buckets only: every local padded length traced so far (one graph each).
+        self._graph_trainer_traced_bucket_lens: set[int] = set()
         # trainer_mode=graph_trainer with kda: the Tokamax KDA document budget pinned on the first step.
         self._kda_pinned_budget: Optional[int] = None
         registry_params = inspect.signature(model_module.model_registry).parameters
@@ -1947,23 +1951,34 @@ class TorchTitanTPUEngine(BaseEngine):
         static_len = int(tpu_options.static_micro_batch_len or 0)
         if forward_only and tpu_options.static_log_prob_micro_batch_len:
             static_len = int(tpu_options.static_log_prob_micro_batch_len)
+        shape_buckets = tpu_options.graph_trainer_shape_buckets if (graph_mode and not forward_only) else None
+        effective_static_len = static_len or (shape_buckets[-1] if shape_buckets else 0)
         bin_slot_len = int(getattr(self, "_bin_slot_len", 0) or 0)
         use_bins = bool(
             bin_slot_len > 0
-            and static_len >= bin_slot_len
-            and static_len % bin_slot_len == 0
+            and effective_static_len >= bin_slot_len
+            and effective_static_len % bin_slot_len == 0
             and getattr(self.engine_config, "use_dynamic_bsz", False)
             and getattr(data["input_ids"], "is_nested", False)
         )
         if use_bins:
-            from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import pack_micro_batches_into_bins
+            from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (
+                BIN_SLOT_MIN_LEN_KEY,
+                bin_slot_min_len,
+                pack_micro_batches_into_bins,
+            )
 
             micro_batches, indices = pack_micro_batches_into_bins(
                 data=data,
                 dp_group=dp_group,
                 bin_len=bin_slot_len,
-                num_bins=static_len // bin_slot_len,
+                num_bins=effective_static_len // bin_slot_len,
             )
+            if shape_buckets:
+                # Each micro-batch fits the largest bucket's bins; make its bucket hold the bins it needs, not just
+                # its token count (align_micro_batch_shapes_across_ranks pads to at least this, MAX across ranks).
+                for mb in micro_batches:
+                    tu.assign_non_tensor_data(mb, BIN_SLOT_MIN_LEN_KEY, bin_slot_min_len(mb, bin_slot_len))
         else:
             micro_batches, indices = prepare_micro_batches(
                 data=data,
@@ -1999,7 +2014,7 @@ class TorchTitanTPUEngine(BaseEngine):
                 micro_batches,
                 indices,
                 auto_slot_len=auto_slot_len,
-                static_len=static_len,
+                static_len=effective_static_len,
                 bucket_size=bucket_sz,
                 forward_only=effective_forward_only,
                 allow_row_slot=allow_auto_row_slot,
@@ -2008,6 +2023,7 @@ class TorchTitanTPUEngine(BaseEngine):
             self._use_simple_fsdp
             or self.parallel_dims.cp_enabled
             or static_len
+            or shape_buckets
             or static_response_len
             or slot_len
             or allow_auto_row_slot
@@ -2020,6 +2036,7 @@ class TorchTitanTPUEngine(BaseEngine):
                 gdn_row_slot_len=slot_len,
                 num_seqs_bucketing=bucket_rows,
                 static_num_seqs=static_num_seqs,
+                shape_buckets=shape_buckets,
             )
         elif bucket_rows:
             align_micro_batch_num_seqs(micro_batches, static_num_seqs=static_num_seqs)
@@ -2235,18 +2252,39 @@ class TorchTitanTPUEngine(BaseEngine):
         cp_enabled = parallel_dims is not None and bool(getattr(parallel_dims, "cp_enabled", False))
         cp_size = int(parallel_dims.cp) if (parallel_dims is not None and cp_enabled) else 1
         full_padded_len = local_padded_len * cp_size
-        if (
-            self._graph_trainer_traced_len is not None
-            and local_padded_len != self._graph_trainer_traced_len
-            and train_step_precompile.reset_provisional_trace(
-                self, f"padded length {self._graph_trainer_traced_len} -> {local_padded_len}"
-            )
-        ):
-            self._ensure_graph_policy_loss(self._graph_step_loss_function, micro_batch)
-        if self._graph_trainer_traced_len is None:
-            self._graph_trainer_traced_len = local_padded_len
-        elif local_padded_len != self._graph_trainer_traced_len:
-            raise graph_trainer_mode.shape_change_error(self._graph_trainer_traced_len, local_padded_len)
+        tpu_options = getattr(self, "_tpu_options", None)
+        if tpu_options is None and getattr(self, "engine_config", None) is not None:
+            tpu_options = get_tpu_engine_options(self.engine_config)
+        configured_buckets = getattr(tpu_options, "graph_trainer_shape_buckets", None)
+        traced_bucket_lens = getattr(self, "_graph_trainer_traced_bucket_lens", None)
+        if configured_buckets:
+            if full_padded_len not in configured_buckets:
+                raise graph_trainer_mode.unexpected_bucket_error(configured_buckets, full_padded_len)
+            self._graph_trainer_active_len = local_padded_len
+            if traced_bucket_lens is not None:
+                if local_padded_len not in traced_bucket_lens:
+                    logger.warning(
+                        "TPU graph_trainer: entering bucket local_padded_len=%d full_padded_len=%d (configured=%s)",
+                        local_padded_len,
+                        full_padded_len,
+                        configured_buckets,
+                    )
+                traced_bucket_lens.add(local_padded_len)
+        else:
+            if (
+                self._graph_trainer_active_len is not None
+                and local_padded_len != self._graph_trainer_active_len
+                and train_step_precompile.reset_provisional_trace(
+                    self, f"padded length {self._graph_trainer_active_len} -> {local_padded_len}"
+                )
+            ):
+                self._ensure_graph_policy_loss(self._graph_step_loss_function, micro_batch)
+            if self._graph_trainer_active_len is None:
+                self._graph_trainer_active_len = local_padded_len
+                if traced_bucket_lens is not None:
+                    traced_bucket_lens.add(local_padded_len)
+            elif local_padded_len != self._graph_trainer_active_len:
+                raise graph_trainer_mode.shape_change_error(self._graph_trainer_active_len, local_padded_len)
 
         old_log_probs, advantages, loss_mask = graph_trainer_mode.pack_rl_loss_targets(micro_batch, full_padded_len)
         slot_src_cpu = output_args.get("gdn_slot_src_cpu")

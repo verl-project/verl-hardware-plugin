@@ -48,7 +48,12 @@ _MISSING = object()
 
 # Engine / trainer attributes pinned by the first traced step: restored when the precompile fails or its trace is
 # dropped.
-_ENGINE_PINNED_ATTRS = ("_graph_policy_loss_config", "_graph_trainer_traced_len", "_kda_pinned_budget")
+_ENGINE_PINNED_ATTRS = (
+    "_graph_policy_loss_config",
+    "_graph_trainer_active_len",
+    "_graph_trainer_traced_bucket_lens",
+    "_kda_pinned_budget",
+)
 _TRAINER_PINNED_ATTRS = ("loss_fn", "_traced_step", "_graph_runner", "active_slot_len")
 # Per-step outputs the synthetic step writes: always restored after it.
 _ENGINE_STEP_OUTPUT_ATTRS = ("_last_micro_batch_metrics",)
@@ -158,10 +163,14 @@ def _restore_attrs(owner: Any, saved: dict[str, Any]) -> None:
 def _save_pinned_state(engine: Any) -> dict[str, Any]:
     trainer = getattr(engine, "trainer", None)
     slot_cache = getattr(trainer, "_slot_cache", None)
+    trace_cache = getattr(trainer, "_trace_cache", None)
+    traced_bucket_lens = getattr(engine, "_graph_trainer_traced_bucket_lens", None)
     return {
         "engine": _save_attrs(engine, _ENGINE_PINNED_ATTRS),
         "trainer": _save_attrs(trainer, _TRAINER_PINNED_ATTRS),
         "slot_cache": dict(slot_cache) if isinstance(slot_cache, dict) else None,
+        "trace_cache": dict(trace_cache) if isinstance(trace_cache, dict) else None,
+        "traced_bucket_lens": set(traced_bucket_lens) if isinstance(traced_bucket_lens, set) else None,
     }
 
 
@@ -169,10 +178,15 @@ def _restore_pinned_state(engine: Any, state: dict[str, Any]) -> None:
     trainer = getattr(engine, "trainer", None)
     _restore_attrs(engine, state["engine"])
     _restore_attrs(trainer, state["trainer"])
-    cache = getattr(trainer, "_slot_cache", None)
-    if state["slot_cache"] is not None and isinstance(cache, dict):
-        cache.clear()
-        cache.update(state["slot_cache"])
+    for owner, attr, key in (
+        (trainer, "_slot_cache", "slot_cache"),
+        (trainer, "_trace_cache", "trace_cache"),
+        (engine, "_graph_trainer_traced_bucket_lens", "traced_bucket_lens"),
+    ):
+        container = getattr(owner, attr, None)
+        if state.get(key) is not None and isinstance(container, dict | set):
+            container.clear()
+            container.update(state[key])
     # The dropped trace holds the compiled PJRT executable; graph modules keep reference cycles, so free it now
     # rather than while the next step compiles its own.
     gc.collect()
@@ -226,7 +240,7 @@ def _skip_reason(engine: Any, loss_function: Optional[Callable], non_tensor: dic
     if loss_function is None:
         return "no loss function installed"
     if getattr(engine, "_graph_policy_loss_config", None) is not None or getattr(
-        engine, "_graph_trainer_traced_len", None
+        engine, "_graph_trainer_active_len", None
     ):
         return "graph step already traced"
     if getattr(getattr(engine, "trainer", None), "_optimizer_in_graph", False):
@@ -262,27 +276,35 @@ def precompile_engine_train_step(engine: Any, loss_function: Optional[Callable],
     reason = _skip_reason(engine, loss_function, non_tensor)
     if reason is not None:
         return {"status": "skipped", "reason": reason}
+    from verl_hardware_plugin.accelerators.tpu.engines import graph_trainer_mode
+
     options = engine._tpu_options
     # Without dynamic batch sizes every micro-batch holds exactly micro_batch_size_per_gpu sequences.
     num_seqs = (
         1 if non_tensor.get("use_dynamic_bsz", True) else max(1, int(non_tensor.get("micro_batch_size_per_gpu") or 1))
     )
-    lengths = synthetic_sequence_lengths(
-        static_len=int(options.static_micro_batch_len or 0),
-        num_seqs=num_seqs,
-        row_slot_len=int(getattr(engine, "_gdn_row_slot_len", 0) or 0),
-        bin_slot_len=int(getattr(engine, "_bin_slot_len", 0) or 0),
-        max_seq_len=int(non_tensor.get("max_token_len_per_gpu") or 0),
-    )
-    if lengths is None:
-        return {"status": "skipped", "reason": f"{num_seqs} synthetic sequences do not fit static_micro_batch_len"}
-    prompt_len, response_len = lengths
-    data = build_synthetic_train_batch(
-        num_seqs=num_seqs, prompt_len=prompt_len, response_len=response_len, vocab_size=_vocab_size(engine)
-    )
-    from verl.utils.tensor import tensordict_utils as tu
+    target_buckets = graph_trainer_mode.resolve_shape_buckets(options) or (int(options.static_micro_batch_len or 0),)
+    synthetic_batches: list[tuple[int, TensorDict, int]] = []
+    for target_len in target_buckets:
+        lengths = synthetic_sequence_lengths(
+            static_len=int(target_len),
+            num_seqs=num_seqs,
+            row_slot_len=int(getattr(engine, "_gdn_row_slot_len", 0) or 0),
+            bin_slot_len=int(getattr(engine, "_bin_slot_len", 0) or 0),
+            max_seq_len=int(non_tensor.get("max_token_len_per_gpu") or 0),
+        )
+        if lengths is None:
+            return {"status": "skipped", "reason": f"{num_seqs} synthetic sequences do not fit static_micro_batch_len"}
+        prompt_len, response_len = lengths
+        data = build_synthetic_train_batch(
+            num_seqs=num_seqs, prompt_len=prompt_len, response_len=response_len, vocab_size=_vocab_size(engine)
+        )
+        from verl.utils.tensor import tensordict_utils as tu
 
-    tu.assign_non_tensor(data, **non_tensor)
+        tu.assign_non_tensor(data, **non_tensor)
+        if options.graph_trainer_shape_buckets:
+            tu.assign_non_tensor_data(data, "tpu_precompile_target_len", int(target_len))
+        synthetic_batches.append((int(target_len), data, num_seqs * (prompt_len + response_len)))
 
     trainer = getattr(engine, "trainer", None)
     untraced = _save_pinned_state(engine)
@@ -294,11 +316,16 @@ def precompile_engine_train_step(engine: Any, loss_function: Optional[Callable],
     result: dict[str, Any]
     with timeline.span("precompile_train_step", group=timeline.TRAINER_WORKERS, lane=timeline.trainer_lane()):
         try:
-            engine.optimizer_zero_grad()
-            engine.forward_backward_batch(data, loss_function, forward_only=False)
-            # Surface a failed (asynchronously dispatched) execution here, while the untraced state can be restored.
-            device_api.tpu_synchronize(wait=True, strict=on_tpu)
-            result = {"status": "ok", "padded_len": getattr(engine, "_graph_trainer_traced_len", None)}
+            for _target_len, data, _syn_toks in synthetic_batches:
+                engine.optimizer_zero_grad()
+                engine.forward_backward_batch(data, loss_function, forward_only=False)
+                # Surface a failed (asynchronously dispatched) execution here, while the untraced state can be restored.
+                device_api.tpu_synchronize(wait=True, strict=on_tpu)
+                _restore_buffers(buffers)
+                _restore_rng_state(rng_state)
+            result = {"status": "ok", "padded_len": getattr(engine, "_graph_trainer_active_len", None)}
+            if options.graph_trainer_shape_buckets:
+                result["padded_lens"] = sorted(getattr(engine, "_graph_trainer_traced_bucket_lens", set()))
         except Exception as exc:  # noqa: BLE001 - the real step must still run; it then traces from scratch.
             logger.warning("trainer precompile failed; the first step will trace as usual: %r", exc, exc_info=True)
             _restore_pinned_state(engine, untraced)
@@ -314,7 +341,7 @@ def precompile_engine_train_step(engine: Any, loss_function: Optional[Callable],
         setattr(engine, _UNTRACED_STATE_ATTR, untraced)
         setattr(engine, PROVISIONAL_ATTR, True)
     result["seconds"] = round(time.perf_counter() - t0, 3)
-    result["synthetic_tokens"] = num_seqs * (prompt_len + response_len)
+    result["synthetic_tokens"] = synthetic_batches[-1][2]
     logger.warning("trainer precompile: %s", result)
     return result
 
