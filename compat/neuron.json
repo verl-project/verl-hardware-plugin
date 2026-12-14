@@ -1,5 +1,9 @@
 {
-  "verl_commit": "03b3027d236ac1fa130a9b3bbddba0c64a69df15",
-  "torchtitan_neuron_commit": "b7582e986586051d7be85d03956afe169624aeda",
-  "vllm_neuron_commit": "eb6cb360f7cff6082e22a9437d8ce0ba3891304a"
+  "neuron_sdk_version": "2.34.0",
+  "verl_ref": "v0.10.0",
+  "verl_commit": "769b3e600203af5257caad7b7cdb4588b75e4e2e",
+  "torchtitan_neuron_ref": "release-2.34.0",
+  "torchtitan_neuron_commit": "42818009f16592c758f4b55cd3e5681912674470",
+  "vllm_neuron_ref": "v0.32.0.1.3.0",
+  "vllm_neuron_commit": "a715d4a934a910f5b16f18bb44d58eb4d22e64f5"
 }

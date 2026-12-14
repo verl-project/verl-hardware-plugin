@@ -100,4 +100,4 @@ jobs:
           python -m pip install 'torch==2.13.0' --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -e '.neuron-deps/verl[verl-core]' -e .neuron-deps/torchtitan-neuron -e '.[dev]' einops 'triton==3.8.0'
       - name: Run mandatory installed-stack and CPU engine tests
-        run: python -m pytest -q tests/accelerators/neuron/test_installed_stack.py tests/accelerators/neuron/test_engine.py
+        run: python -m pytest -q tests/accelerators/neuron
