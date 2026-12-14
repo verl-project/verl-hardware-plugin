@@ -124,7 +124,7 @@ def test_precompile_traces_and_discards_its_effects():
     result = precompile_engine_train_step(engine, _loss_fn(), non_tensor=_non_tensor())
     assert result["status"] == "ok", result
     assert engine.trainer.calls and engine.trainer.calls[0][0] == (48,)
-    assert engine._graph_trainer_traced_len == 48 and engine._graph_policy_loss_config is not None
+    assert engine._graph_trainer_active_len == 48 and engine._graph_policy_loss_config is not None
     assert getattr(engine, train_step_precompile.PROVISIONAL_ATTR) is True
     assert all(p.grad is None for p in model.parameters())
     assert len(zero_calls) == 2
@@ -173,7 +173,7 @@ def test_real_step_with_another_padded_length_retraces():
     tu.assign_non_tensor(mb, batch_num_tokens=tokens)
     with gt._patch_fused_logprobs():
         engine._graph_trainer_forward_backward(mb.copy(), [mb], None, _loss_fn(), tokens)
-    assert engine._graph_trainer_traced_len == 64
+    assert engine._graph_trainer_active_len == 64
     assert getattr(engine, train_step_precompile.PROVISIONAL_ATTR) is False
 
 
@@ -182,7 +182,7 @@ def test_failed_precompile_restores_the_untraced_state():
     engine.trainer.forward_backward_step = mock.Mock(side_effect=RuntimeError("compile OOM"))
     result = precompile_engine_train_step(engine, _loss_fn(), non_tensor=_non_tensor())
     assert result["status"] == "failed" and "compile OOM" in result["error"]
-    assert engine._graph_policy_loss_config is None and engine._graph_trainer_traced_len is None
+    assert engine._graph_policy_loss_config is None and engine._graph_trainer_active_len is None
     assert engine.trainer.loss_fn is None
     assert not getattr(engine, train_step_precompile.PROVISIONAL_ATTR, False)
     assert all(p.grad is None for p in model.parameters())
@@ -221,7 +221,7 @@ def test_precompile_skips_when_not_applicable():
     assert "entropy" in reason(loss_fn=_loss_fn(entropy_coeff=0.01))
     engine._tpu_options = options
     engine._tpu_kernels = frozenset()
-    engine._graph_trainer_traced_len = 48
+    engine._graph_trainer_active_len = 48
     assert reason() == "graph step already traced"
 
 
@@ -263,7 +263,7 @@ def test_real_forward_backward_batch_path(use_dynamic_bsz, micro_batch_size_per_
     assert result["status"] == "ok", result
     assert result["synthetic_tokens"] <= 48 and result["synthetic_tokens"] % num_seqs == 0
     assert len(engine.trainer.calls) == 1 and engine.trainer.calls[0][0] == (48,)
-    assert engine._graph_trainer_traced_len == 48
+    assert engine._graph_trainer_active_len == 48
     assert all(p.grad is None for p in model.parameters())
 
 
@@ -395,3 +395,81 @@ def test_worker_method_is_registered_non_blocking():
     method = engine_workers.ActorRolloutRefWorker.precompile_train_step
     attrs = getattr(method, MAGIC_ATTR)
     assert attrs["blocking"] is False
+
+
+def test_precompile_multiple_shape_buckets_and_restore_on_failure():
+    model = gt._TinyLM()
+    engine = gt._graph_engine(model, 48)
+    engine._graph_trainer_mode = True
+    engine._graph_trainer_traced_bucket_lens = set()
+    engine._tpu_options = gt._options(
+        trainer_mode="graph_trainer", graph_trainer_shape_buckets=(48, 64), precompile_train_step=True
+    )
+    engine.module = [model]
+    engine.model_config = SimpleNamespace(hf_config=SimpleNamespace(vocab_size=100, hidden_size=16))
+    engine.trainer.ntokens_seen = 7
+    engine.optimizer_zero_grad = lambda: [setattr(p, "grad", None) for p in model.parameters()]
+
+    def prepare_bucket_inputs(micro_batch):
+        target_len = int(tu.get_non_tensor_data(micro_batch, "tpu_precompile_target_len", None) or 48)
+        ids = micro_batch["input_ids"].values()
+        n = int(ids.numel())
+        pad = target_len - n
+        return (
+            torch.cat([ids, torch.zeros(pad, dtype=ids.dtype)]),
+            {"positions": torch.cat([micro_batch["position_ids"].values(), torch.zeros(pad, dtype=torch.int64)])},
+            {},
+            {
+                "labels": torch.cat([torch.roll(ids, -1), torch.zeros(pad, dtype=ids.dtype)]),
+                "orig_seq_len": n,
+                "padded_seq_len": target_len,
+            },
+        )
+
+    engine.prepare_model_inputs = prepare_bucket_inputs
+
+    def forward_backward_batch(data, loss_function, forward_only=False):
+        assert int(tu.get_non_tensor_data(data, "tpu_precompile_target_len", 0)) in (48, 64)
+        tokens = float(data["loss_mask"].sum())
+        tu.assign_non_tensor(data, batch_num_tokens=tokens, dp_size=1, use_dynamic_bsz=False)
+        return engine._graph_trainer_forward_backward(data, [data], None, loss_function, tokens)
+
+    engine.forward_backward_batch = forward_backward_batch
+
+    with gt._patch_fused_logprobs():
+        result = precompile_engine_train_step(engine, _loss_fn(), non_tensor=_non_tensor(max_token_len_per_gpu=64))
+    assert result["status"] == "ok", result
+    assert result["padded_lens"] == [48, 64]
+    assert [call[0] for call in engine.trainer.calls] == [(48,), (64,)]
+    assert engine._graph_trainer_traced_bucket_lens == {48, 64}
+    assert getattr(engine, train_step_precompile.PROVISIONAL_ATTR) is True
+
+    # Already traced for every bucket -> skipped.
+    skipped = precompile_engine_train_step(engine, _loss_fn(), non_tensor=_non_tensor(max_token_len_per_gpu=64))
+    assert skipped["status"] == "skipped" and skipped["reason"] == "graph step already traced"
+
+    # Failure on the second bucket restores the initial untraced state.
+    engine._graph_trainer_traced_bucket_lens = set()
+    engine._graph_trainer_active_len = None
+    engine._graph_policy_loss_config = None
+    engine.trainer.loss_fn = None
+    calls = 0
+
+    def fail_second(*, input_dict, global_valid_tokens):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("second bucket compile OOM")
+        return gt._FakeGraphTrainer.forward_backward_step(
+            engine.trainer, input_dict=input_dict, global_valid_tokens=global_valid_tokens
+        )
+
+    engine.trainer.forward_backward_step = fail_second
+    with gt._patch_fused_logprobs():
+        failed = precompile_engine_train_step(engine, _loss_fn(), non_tensor=_non_tensor(max_token_len_per_gpu=64))
+    assert failed["status"] == "failed" and "second bucket compile OOM" in failed["error"]
+    assert engine._graph_trainer_traced_bucket_lens == set()
+    assert engine._graph_trainer_active_len is None
+    assert engine._graph_policy_loss_config is None
+    assert engine.trainer.loss_fn is None
+    assert not getattr(engine, train_step_precompile.PROVISIONAL_ATTR, False)

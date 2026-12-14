@@ -154,6 +154,20 @@ def test_validate_graph_trainer_engine():
             tpu_kernels=frozenset(),
         )
 
+    # Bin-slot packing (VERL_TPU_BIN_SLOT_LEN) needs every static shape to split into whole bin rows.
+    bucket_opts = _options(trainer_mode="graph_trainer", graph_trainer_shape_buckets=(4096, 8192))
+    with mock.patch.dict("os.environ", {"VERL_TPU_BIN_SLOT_LEN": "2048"}):
+        graph_trainer_mode.validate_graph_trainer_engine(
+            good, bucket_opts, use_simple_fsdp=True, tpu_kernels=frozenset()
+        )
+    with mock.patch.dict("os.environ", {"VERL_TPU_BIN_SLOT_LEN": "3000"}):
+        with pytest.raises(ValueError) as e:
+            graph_trainer_mode.validate_graph_trainer_engine(
+                good, bucket_opts, use_simple_fsdp=True, tpu_kernels=frozenset()
+            )
+    assert "static shape (4096) must be a multiple of VERL_TPU_BIN_SLOT_LEN=3000" in str(e.value)
+    assert "static shape (8192) must be a multiple of VERL_TPU_BIN_SLOT_LEN=3000" in str(e.value)
+
     # fp32_logits=True is satisfied by the fused FP32 log-prob kernel; fp32_logits=False is rejected.
     graph_trainer_mode.validate_graph_trainer_engine(
         good,
@@ -536,7 +550,7 @@ def _graph_engine(model, padded_len):
     engine._tpu_options = _options(trainer_mode="graph_trainer", static_micro_batch_len=padded_len)
     engine._tpu_kernels = frozenset()
     engine._graph_policy_loss_config = None
-    engine._graph_trainer_traced_len = None
+    engine._graph_trainer_active_len = None
     engine.trainer = _FakeGraphTrainer(model)
     engine.get_data_parallel_size = lambda: 1
     engine.get_data_parallel_group = lambda: None
@@ -622,7 +636,7 @@ def test_graph_mode_step_matches_eager_ppo_loss_on_one_micro_batch():
         {},
         {"labels": torch.zeros(64, dtype=torch.int64), "orig_seq_len": 1},
     )
-    with pytest.raises(RuntimeError, match="TODO-2"):
+    with pytest.raises(RuntimeError, match=r"traced with \d+ packed tokens, got 64"):
         engine._graph_trainer_forward_backward(data, [micro_batch], None, loss_fn, global_tokens)
 
 
@@ -1120,11 +1134,11 @@ def test_graph_trainer_moe_padding_mask_polarity_and_ep_guard(monkeypatch):
         engine.module = [model]
         engine.parallel_dims = SimpleNamespace(cp_enabled=False, ep_enabled=ep_enabled, world_mesh=None)
         engine.trainer = _FakeTrainer()
-        engine._graph_trainer_traced_len = None
-        engine._graph_policy_loss_config = SimpleNamespace(needs_seq_ids=False)
-        engine._tpu_options = SimpleNamespace(cp_full_positions=False)
+        engine._graph_trainer_active_len = None
+        engine._graph_policy_loss_config = SimpleNamespace(needs_seq_ids=False)  # type: ignore[assignment]
+        engine._tpu_options = SimpleNamespace(cp_full_positions=False)  # type: ignore[assignment]
 
-        micro_batch = {}
+        micro_batch: dict[str, object] = {}
         output_args = {
             "orig_seq_len": 4,
             "labels": torch.zeros(6, dtype=torch.long),
@@ -1168,3 +1182,204 @@ def test_graph_trainer_moe_padding_mask_polarity_and_ep_guard(monkeypatch):
     assert "token_mask" in d_legacy and "padding_mask" not in d_legacy
     assert d_legacy["token_mask"].dtype == torch.bool
     assert d_legacy["token_mask"].tolist() == [True, True, True, True, False, False]
+
+
+def test_shape_buckets_validation_alignment_and_compile_config():
+    from verl_hardware_plugin.accelerators.tpu.engines import tpu_utils
+
+    good = SimpleNamespace(forward_only=False, param_offload=False, data_parallel_shard_size=8)
+    valid_opts = _options(
+        trainer_mode="graph_trainer",
+        graph_trainer_shape_buckets=(4096, 8192),
+        gdn_row_slot_len=4096,
+    )
+    graph_trainer_mode.validate_graph_trainer_engine(good, valid_opts, use_simple_fsdp=True, tpu_kernels=frozenset())
+
+    bad_opts = _options(
+        trainer_mode="graph_trainer",
+        graph_trainer_shape_buckets=(4096, 6000),
+        gdn_row_slot_len=4096,
+    )
+    with pytest.raises(ValueError, match="must be a multiple of gdn_row_slot_len=4096"):
+        graph_trainer_mode.validate_graph_trainer_engine(good, bad_opts, use_simple_fsdp=True, tpu_kernels=frozenset())
+
+    assert tpu_utils.resolve_shape_bucket(3000, (4096, 6144, 8192)) == 4096
+    assert tpu_utils.resolve_shape_bucket(4097, (4096, 6144, 8192)) == 6144
+    with pytest.raises(ValueError, match="exceeds largest graph_trainer_shape_buckets"):
+        tpu_utils.resolve_shape_bucket(8193, (4096, 6144, 8192))
+
+    # Bin-slot packing: sequences of 1500, 1500 and 800 tokens (3800) need three 2048-token bins, so the micro-batch
+    # pads to the 6144 bucket rather than the 4096 one its token count alone would pick.
+    mb_bins = _engine_micro_batch([700, 700, 400], [800, 800, 400], 0)
+    assert mb_bins["input_ids"].offsets().diff().tolist() == [1500, 1500, 800]
+    assert tpu_utils.bin_slot_min_len(mb_bins, 2048) == 6144
+    cu_bins = mb_bins["input_ids"].offsets()
+    with pytest.raises(ValueError, match="need > 2 bins"):
+        tpu_utils.bin_slot_permutation(cu_bins, 4096, 2048)
+    tu.assign_non_tensor_data(mb_bins, tpu_utils.BIN_SLOT_MIN_LEN_KEY, tpu_utils.bin_slot_min_len(mb_bins, 2048))
+    tpu_utils.align_micro_batch_shapes_across_ranks([mb_bins], bucket_size=128, shape_buckets=(4096, 6144, 8192))
+    padded_bins = tu.get_non_tensor_data(mb_bins, "tpu_padded_seq_len", None)
+    assert padded_bins == 6144
+    tpu_utils.bin_slot_permutation(cu_bins, padded_bins, 2048)  # fits
+
+    mb_small = _engine_micro_batch([2, 3], [4, 5], 1)
+    mb_large = _engine_micro_batch([8, 9], [10, 12], 2)
+    tpu_utils.align_micro_batch_shapes_across_ranks(
+        [mb_small, mb_large],
+        bucket_size=16,
+        shape_buckets=(32, 64),
+    )
+    assert tu.get_non_tensor_data(mb_small, "tpu_padded_seq_len", None) == 32
+    assert tu.get_non_tensor_data(mb_large, "tpu_padded_seq_len", None) == 64
+
+    mb_pre = _engine_micro_batch([2, 3], [4, 5], 3)
+    tu.assign_non_tensor(mb_pre, tpu_precompile_target_len=64)
+    tpu_utils.align_micro_batch_shapes_across_ranks(
+        [mb_pre],
+        bucket_size=16,
+        shape_buckets=(32, 64),
+    )
+    assert tu.get_non_tensor_data(mb_pre, "tpu_padded_seq_len", None) == 64
+
+    # build_graph_trainer_config wires max_traced_shapes when supported, and rejects multi-bucket on older TT.
+    import dataclasses
+
+    @dataclasses.dataclass
+    class FakeCompileConfig:
+        enable: bool = False
+        mode: str = "aot_fx_trace"
+        memory_policy: str = "none"
+        enable_remat_barriers: bool = False
+        fsdp_barrier_policy: str = "none"
+        max_traced_shapes: int = 1
+
+    @dataclasses.dataclass
+    class FakeOldCompileConfig:
+        enable: bool = False
+        mode: str = "aot_fx_trace"
+        memory_policy: str = "none"
+        enable_remat_barriers: bool = False
+        fsdp_barrier_policy: str = "none"
+
+    class FakeTrainer:
+        @dataclasses.dataclass
+        class Config:
+            compile: object = None
+            activation_checkpoint: object = None
+            tpu_config: object = None
+            loss: object = None
+            xla_flags: object = ""
+
+    @dataclasses.dataclass
+    class FakeTPUConfig:
+        use_simple_fsdp: bool = True
+        bld_block_layout: bool = False
+
+    class FakePallasLoss:
+        @dataclasses.dataclass
+        class Config:
+            pass
+
+    common_mods = {
+        "torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer": SimpleNamespace(TpuGraphTrainer=FakeTrainer),
+        "torchtitan.experiments.tpu.tpu_job_config": SimpleNamespace(TPUConfig=FakeTPUConfig),
+        "torchtitan.experiments.tpu.components.loss": SimpleNamespace(PallasCrossEntropyLoss=FakePallasLoss),
+        "torchtitan.experiments.tpu.tpu_flags": SimpleNamespace(merge_flags=lambda **_: ""),
+    }
+    with mock.patch.dict(
+        "sys.modules",
+        {
+            **common_mods,
+            "torchtitan.experiments.tpu.graph_trainer.config": SimpleNamespace(
+                TpuGraphTrainerCompileConfig=FakeCompileConfig
+            ),
+        },
+    ):
+        cfg = graph_trainer_mode.build_graph_trainer_config({}, valid_opts, activation_checkpoint="none")
+    assert cfg.compile.max_traced_shapes == 2
+    # Bin-slot packing runs every micro-batch at one row length: still one graph per bucket.
+    with (
+        mock.patch.dict(
+            "sys.modules",
+            {
+                **common_mods,
+                "torchtitan.experiments.tpu.graph_trainer.config": SimpleNamespace(
+                    TpuGraphTrainerCompileConfig=FakeCompileConfig
+                ),
+            },
+        ),
+        mock.patch.dict("os.environ", {"VERL_TPU_BIN_SLOT_LEN": "2048"}),
+    ):
+        cfg = graph_trainer_mode.build_graph_trainer_config({}, valid_opts, activation_checkpoint="none")
+    assert cfg.compile.max_traced_shapes == 2
+
+    with mock.patch.dict(
+        "sys.modules",
+        {
+            **common_mods,
+            "torchtitan.experiments.tpu.graph_trainer.config": SimpleNamespace(
+                TpuGraphTrainerCompileConfig=FakeOldCompileConfig
+            ),
+        },
+    ):
+        with pytest.raises(RuntimeError, match="max_traced_shapes"):
+            graph_trainer_mode.build_graph_trainer_config({}, valid_opts, activation_checkpoint="none")
+
+
+def test_graph_mode_step_traces_multiple_shape_buckets():
+    torch.manual_seed(0)
+    mb_small = _engine_micro_batch([3, 5, 2], [4, 6, 5], 1)  # 25 tokens -> bucket 48
+    mb_large = _engine_micro_batch([10, 12, 8], [8, 10, 8], 2)  # 56 tokens -> bucket 64
+    micro_batches = [mb_small, mb_large]
+    global_tokens = float(sum(mb["response_mask"].sum() for mb in micro_batches))
+    for mb in micro_batches:
+        tu.assign_non_tensor(mb, batch_num_tokens=global_tokens)
+    config = _actor_config()
+    loss_fn = functools.partial(ppo_loss, config=config)
+
+    model = _TinyLM()
+    engine = _graph_engine(model, 48)
+    engine._tpu_options = _options(trainer_mode="graph_trainer", graph_trainer_shape_buckets=(48, 64))
+    engine._graph_trainer_traced_bucket_lens = set()
+
+    def prepare_bucket_inputs(micro_batch):
+        ids = micro_batch["input_ids"].values()
+        n = int(ids.numel())
+        bucket = 48 if n <= 48 else (64 if n <= 64 else 80)
+        pad = bucket - n
+        input_ids = torch.cat([ids, torch.zeros(pad, dtype=ids.dtype)])
+        positions = torch.cat([micro_batch["position_ids"].values(), torch.zeros(pad, dtype=torch.int64)])
+        labels = torch.cat([torch.roll(ids, -1), torch.zeros(pad, dtype=ids.dtype)])
+        return (
+            input_ids,
+            {"positions": positions},
+            {},
+            {"labels": labels, "orig_seq_len": n, "padded_seq_len": bucket},
+        )
+
+    engine.prepare_model_inputs = prepare_bucket_inputs
+    out = engine._graph_trainer_forward_backward(mb_small.copy(), micro_batches, None, loss_fn, global_tokens)
+    assert engine.trainer.calls == [((48,), global_tokens), ((64,), global_tokens)]
+    assert engine._graph_trainer_traced_bucket_lens == {48, 64}
+    assert engine._graph_trainer_active_len == 64
+
+    graph_grads = [p.grad.clone() for p in model.parameters()]
+    for p in model.parameters():
+        p.grad = None
+    for mb, graph_loss in zip(micro_batches, out["loss"], strict=True):
+        ids = mb["input_ids"].values()
+        logp = torch.log_softmax(model.logits(ids), -1).gather(-1, torch.roll(ids, -1)[:, None]).squeeze(-1)
+        output = {"log_probs": torch.nested.nested_tensor_from_jagged(logp, mb["input_ids"].offsets())}
+        loss, _ = ppo_loss(config, model_output=output, data=mb.copy())
+        loss.backward()
+        torch.testing.assert_close(float(loss), graph_loss, rtol=1e-5, atol=1e-6)
+    for g, p in zip(graph_grads, model.parameters(), strict=True):
+        torch.testing.assert_close(g, p.grad, rtol=1e-5, atol=1e-6)
+
+    # An unconfigured bucket length still fails fast.
+    mb_huge = _engine_micro_batch([20, 20], [15, 15], 3)  # 70 tokens -> 80 (not in (48, 64))
+    tu.assign_non_tensor(mb_huge, batch_num_tokens=global_tokens)
+    with pytest.raises(
+        RuntimeError, match=r"padded to 80 packed tokens, which is not one of .*graph_trainer_shape_buckets=\[48, 64\]"
+    ):
+        engine._graph_trainer_forward_backward(mb_huge.copy(), [mb_huge], None, loss_fn, global_tokens)
