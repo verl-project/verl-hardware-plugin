@@ -1,15 +1,23 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 # Licensed under the Apache License, Version 2.0.
 
-"""Pin each Ray-launched XPU worker to the physical device Ray assigned it.
+"""Pin each Ray-launched XPU worker to the device Ray assigned it.
 
 ``Worker._setup_env_cuda_visible_devices()`` only calls ``set_device()`` when
 a ``RAY_EXPERIMENTAL_NOSET_*_VISIBLE_DEVICES`` var is set. By default verl
-relies on Ray's per-actor visibility mask, but torch-xpu discards
-``ZE_AFFINITY_MASK`` after lazy init, so every actor enumerates all physical
-devices and ``xpu:N`` resolves to physical device N regardless of the mask --
-every rank lands on ``xpu:0``. The collision does not raise; it surfaces
-later as OOM or as collectives silently sharing a device.
+relies on Ray's per-actor visibility mask. Ray narrows the worker's
+``ZE_AFFINITY_MASK`` to its card only after the process has started, and
+torch-xpu keeps the devices of the mask the process started with: an actor
+started under ``2,3`` and assigned card 3 sees two devices (``xpu:0`` =
+card 2, ``xpu:1`` = card 3), not one. Without a ``set_device()`` every rank
+lands on ``xpu:0``. The collision does not raise; it surfaces later as OOM or
+as collectives silently sharing a device.
+
+Ray's accelerator id is a physical card number (an entry of the mask), while
+``set_device()`` takes a position among the devices torch enumerated. The two
+are equal only when the visible cards are ``0..n-1``; ``_torch_device_index()``
+converts one into the other, for the mask torch actually enumerated (the one
+at process start today, Ray's per-worker mask if torch-xpu ever honours it).
 
 Patches ``Worker`` from the plugin side; the core-side alternative is
 ``PlatformBase.ray_device_index()`` (verl-project/verl#8145).
@@ -70,6 +78,56 @@ def _device_module():
     import torch
 
     return torch.xpu
+
+
+def _split_mask(mask: Optional[str]) -> list[str]:
+    return [entry.strip() for entry in (mask or "").split(",") if entry.strip()]
+
+
+def _startup_affinity_mask() -> Optional[str]:
+    """``ZE_AFFINITY_MASK`` as it was when this process was exec'd, before Ray
+    rewrote ``os.environ`` for the worker. None if unset or unreadable."""
+    try:
+        with open("/proc/self/environ", "rb") as f:
+            for entry in f.read().split(b"\0"):
+                if entry.startswith(b"ZE_AFFINITY_MASK="):
+                    return entry.split(b"=", 1)[1].decode()
+    except OSError:
+        pass
+    return None
+
+
+def _torch_device_index(physical: int) -> int:
+    """Torch device index of the card Ray assigned (``physical``, an entry of
+    ``ZE_AFFINITY_MASK``).
+
+    Torch numbers the devices of the mask it enumerated from 0, so the index is
+    the card's position in that mask. Which mask that is cannot be read from
+    torch, so it is the one whose length equals ``device_count()``: Ray's
+    current per-worker mask (if torch honours it) or the mask at process
+    start (what torch-xpu does today). With no mask, every card is visible
+    and the index is the card number. Raises if the card cannot be mapped,
+    instead of pinning a wrong or out-of-range device.
+    """
+    device = _device_module()
+    # Before initialization device_count() follows the current mask, not the
+    # devices torch will use.
+    device.init()
+    count = device.device_count()
+    current = os.environ.get("ZE_AFFINITY_MASK")
+    startup = _startup_affinity_mask()
+    for mask in (_split_mask(current), _split_mask(startup)):
+        if len(mask) == count and str(physical) in mask:
+            return mask.index(str(physical))
+    # Nothing masked at start: torch sees every card, in card order. (Ray's
+    # per-worker mask may still be set; torch did not apply it.)
+    if not _split_mask(startup) and 0 <= physical < count:
+        return physical
+    raise RuntimeError(
+        f"[verl_hardware_plugin] Ray assigned XPU card {physical}, but this process sees {count} device(s) "
+        f"and neither ZE_AFFINITY_MASK={current!r} (current) nor {startup!r} (at process start) "
+        "lists that many cards including it, so the card's torch device index is unknown."
+    )
 
 
 def _xpu_hardware_present() -> bool:
@@ -195,17 +253,19 @@ def _pin_in_flight_configure_call(frame: FrameType) -> None:
     store = frame.f_locals.get("store")
     if store is None:
         return
-    index = _ray_physical_index_no_platform_lookup()
-    if index is None:
+    card = _ray_physical_index_no_platform_lookup()
+    if card is None:
         return
+    index = _torch_device_index(card)
     store["_local_rank"] = index
     _device_module().set_device(index)
     logger.warning(
-        "[verl_hardware_plugin] Pinned xpu:%d in-flight: apply() was triggered from inside an "
+        "[verl_hardware_plugin] Pinned xpu:%d (card %d) in-flight: apply() was triggered from inside an "
         "already-running Worker._configure_with_store call (via env_keys() -> get_platform()), after "
         "_setup_env_cuda_visible_devices had already run without pinning. Patched this call's store "
         "directly; later workers in this process use the class-level patch installed below.",
         index,
+        card,
     )
 
 
@@ -235,12 +295,15 @@ def apply() -> None:
                 original_setup(self)
                 if not _xpu_selected():
                     return
-                index = _ray_physical_index()
-                if index is None:
+                card = _ray_physical_index()
+                if card is None:
                     return
+                index = _torch_device_index(card)
                 os.environ["LOCAL_RANK"] = str(index)
                 _device_module().set_device(index)
-                logger.info("[verl_hardware_plugin] Pinned xpu:%d from Ray's accelerator assignment", index)
+                logger.info(
+                    "[verl_hardware_plugin] Pinned xpu:%d (card %d) from Ray's accelerator assignment", index, card
+                )
 
             Worker._setup_env_cuda_visible_devices = _patched_setup
             _originals["_setup_env_cuda_visible_devices"] = original_setup
@@ -252,14 +315,16 @@ def apply() -> None:
 
             def _patched_configure(self, store: dict):
                 if _xpu_selected():
-                    index = _ray_physical_index()
-                    if index is not None:
+                    card = _ray_physical_index()
+                    if card is not None:
+                        index = _torch_device_index(card)
                         store["_local_rank"] = index
                         _device_module().set_device(index)
                         logger.info(
-                            "[verl_hardware_plugin] Late-pinned xpu:%d from Ray's accelerator assignment "
+                            "[verl_hardware_plugin] Late-pinned xpu:%d (card %d) from Ray's accelerator assignment "
                             "(patch was installed after _setup_env_cuda_visible_devices had run)",
                             index,
+                            card,
                         )
                 return original_configure(self, store=store)
 
