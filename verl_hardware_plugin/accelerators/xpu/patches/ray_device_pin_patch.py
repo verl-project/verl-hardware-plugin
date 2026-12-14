@@ -18,6 +18,11 @@ Ray's accelerator id is a physical card number (an entry of the mask), while
 are equal only when the visible cards are ``0..n-1``; ``_torch_device_index()``
 converts one into the other, for the mask torch actually enumerated (the one
 at process start today, Ray's per-worker mask if torch-xpu ever honours it).
+Level Zero enumerates the selected cards in card order, not in mask order
+(under ``3,1``, ``xpu:0`` is card 1), so the position is taken in the sorted
+mask. Ray hands out card numbers only when its Intel GPU manager owns the
+``GPU`` resource (it needs ``dpctl``); otherwise ``GPU`` is NVIDIA-managed,
+Ray leaves ``ZE_AFFINITY_MASK`` alone and its ids are already positions.
 
 Patches ``Worker`` from the plugin side; the core-side alternative is
 ``PlatformBase.ray_device_index()`` (verl-project/verl#8145).
@@ -97,6 +102,20 @@ def _startup_affinity_mask() -> Optional[str]:
     return None
 
 
+def _ray_manages_ze_affinity_mask() -> bool:
+    """Whether Ray's ``GPU`` resource is owned by its Intel GPU manager, i.e.
+    Ray's accelerator ids are ``ZE_AFFINITY_MASK`` entries. Without ``dpctl``
+    Ray's Intel manager detects no device and ``GPU`` falls to the NVIDIA one,
+    which sets ``CUDA_VISIBLE_DEVICES`` and hands out positions ``0..n-1``."""
+    try:
+        from ray._private.accelerators import get_accelerator_manager_for_resource
+
+        manager = get_accelerator_manager_for_resource("GPU")
+        return manager.get_visible_accelerator_ids_env_var() == "ZE_AFFINITY_MASK"
+    except Exception:  # pragma: no cover - private Ray API moved
+        return True
+
+
 def _torch_device_index(physical: int) -> int:
     """Torch device index of the card Ray assigned (``physical``, an entry of
     ``ZE_AFFINITY_MASK``).
@@ -114,10 +133,16 @@ def _torch_device_index(physical: int) -> int:
     # devices torch will use.
     device.init()
     count = device.device_count()
+    if not _ray_manages_ze_affinity_mask() and 0 <= physical < count:
+        # Ray's id is already a position among the devices torch sees.
+        return physical
     current = os.environ.get("ZE_AFFINITY_MASK")
     startup = _startup_affinity_mask()
     for mask in (_split_mask(current), _split_mask(startup)):
         if len(mask) == count and str(physical) in mask:
+            # Level Zero enumerates the selected cards in card order, not in mask order.
+            if all(entry.isdigit() for entry in mask):
+                mask = sorted(mask, key=int)
             return mask.index(str(physical))
     # Nothing masked at start: torch sees every card, in card order. (Ray's
     # per-worker mask may still be set; torch did not apply it.)

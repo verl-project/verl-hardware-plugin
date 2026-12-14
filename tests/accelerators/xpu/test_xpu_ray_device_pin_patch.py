@@ -79,7 +79,14 @@ def ray_actor(monkeypatch):
     """Fake a Ray actor that holds accelerator ids, plus the worker env."""
 
     # startup_mask: ZE_AFFINITY_MASK when the process was exec'd (None = unset).
-    state = {"ids": ["1"], "initialized": True, "runtime_context_calls": 0, "startup_mask": None}
+    # ray_manages_ze: Ray's Intel GPU manager owns "GPU" (dpctl installed), so its ids are card numbers.
+    state = {
+        "ids": ["1"],
+        "initialized": True,
+        "runtime_context_calls": 0,
+        "startup_mask": None,
+        "ray_manages_ze": True,
+    }
 
     class _RuntimeContext:
         def get_accelerator_ids(self):
@@ -106,6 +113,7 @@ def ray_actor(monkeypatch):
     monkeypatch.delenv("ZE_AFFINITY_MASK", raising=False)
     # Never read the test runner's own /proc/self/environ.
     monkeypatch.setattr(patch, "_startup_affinity_mask", lambda: state["startup_mask"])
+    monkeypatch.setattr(patch, "_ray_manages_ze_affinity_mask", lambda: state["ray_manages_ze"])
     # Ray's default: it masks the actor itself, so no NOSET variable is set.
     for key in list(os.environ):
         if key.startswith("RAY_EXPERIMENTAL_NOSET_"):
@@ -378,6 +386,10 @@ def test_apply_is_idempotent(ray_actor, recorder):
         ("1", "1", 1, "1", 0),  # used to call set_device(1): out of range
         ("4,6", "6", 2, "6", 1),  # not contiguous
         ("2,3", "3", 1, "3", 0),  # torch honours Ray's mask: one device
+        ("3,1", "3", 2, "3", 1),  # Level Zero lists cards in card order, not mask order
+        ("3,1", "1", 2, "1", 0),
+        ("2,0,3", "2", 3, "2", 1),
+        ("3,2,1,0", "3", 4, "3", 3),
     ],
 )
 def test_patch_pins_the_cards_position_in_the_mask_torch_enumerated(
@@ -477,3 +489,33 @@ def test_startup_affinity_mask_reads_the_exec_environment(tmp_path):
     out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True, env=env)
 
     assert out.stdout.split()[-1] == "2,3"
+
+
+def test_without_rays_intel_manager_the_id_is_already_the_index(ray_actor, recorder, monkeypatch):
+    """No dpctl: Ray's "GPU" is NVIDIA-managed, it leaves ZE_AFFINITY_MASK at the
+    startup value and hands out positions 0..n-1, which must not be looked up as
+    card numbers (card 0 is not in "2,3")."""
+    ray_actor["ray_manages_ze"] = False
+    ray_actor["startup_mask"] = "2,3"
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "2,3")
+    patch.apply()
+
+    for position in ("0", "1"):
+        ray_actor["ids"] = [position]
+        Worker()
+
+    assert recorder.pinned == [0, 1]
+
+
+@pytest.mark.parametrize("env_var, expected", [("ZE_AFFINITY_MASK", True), ("CUDA_VISIBLE_DEVICES", False)])
+def test_ray_manages_ze_affinity_mask_asks_rays_gpu_manager(monkeypatch, env_var, expected):
+    import ray._private.accelerators as accelerators
+
+    class _Manager:
+        @staticmethod
+        def get_visible_accelerator_ids_env_var():
+            return env_var
+
+    monkeypatch.setattr(accelerators, "get_accelerator_manager_for_resource", lambda name: _Manager)
+
+    assert patch._ray_manages_ze_affinity_mask() is expected
