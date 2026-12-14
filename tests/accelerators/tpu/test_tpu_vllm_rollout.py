@@ -194,24 +194,179 @@ class _FakeEngine:
         self.pauses.append({**kwargs, "clear_cache": clear_cache})
 
 
-def test_server_pause_generation_keep_kv_keeps_requests_and_cache(tpu_vllm):
+def _keep_kv_server(tpu_vllm, engine=None, node_rank=0, admitting=0, invalidation="reset"):
+    """A ``TPUvLLMHttpServer`` with verl's submission-gate state, as ``vLLMHttpServer.__init__`` sets it."""
     server = tpu_vllm.TPUvLLMHttpServer()
-    server.node_rank, server.engine = 0, _FakeEngine(num_requests=2)
-    assert asyncio.run(server.pause_generation_keep_kv()) == 2
-    assert server.engine.pauses == [{"mode": "keep", "clear_cache": False}]
+    server.node_rank, server.engine = node_rank, engine
+    server.config = SimpleNamespace(external_kv_cache_invalidation=invalidation)
+    server._submission_paused, server._rejecting, server._admitting = False, False, admitting
+    server._resume_event = asyncio.Event()
+    server._resume_event.set()
+    return server
+
+
+def test_server_pause_generation_keep_kv_keeps_requests_and_cache(tpu_vllm):
+    async def run():
+        server = _keep_kv_server(tpu_vllm, _FakeEngine(num_requests=2))
+        assert await server.pause_generation_keep_kv() == 2
+        assert server.engine.pauses == [{"mode": "keep", "clear_cache": False}]
+
+    asyncio.run(run())
 
 
 def test_server_pause_generation_keep_kv_skips_actors_without_engine(tpu_vllm):
-    server = tpu_vllm.TPUvLLMHttpServer()
-    server.node_rank = 1  # a multi-node replica's other actors own no AsyncLLM
-    assert asyncio.run(server.pause_generation_keep_kv()) == 0
+    async def run():
+        server = _keep_kv_server(tpu_vllm, node_rank=1)  # a multi-node replica's other actors own no AsyncLLM
+        assert await server.pause_generation_keep_kv() == 0
+
+    asyncio.run(run())
 
 
 def test_server_pause_generation_keep_kv_needs_vllm_0_32(tpu_vllm):
-    server = tpu_vllm.TPUvLLMHttpServer()
-    server.node_rank, server.engine = 0, _FakeEngine(old_vllm=True)
-    with pytest.raises(RuntimeError, match="vLLM >= 0.32"):
-        asyncio.run(server.pause_generation_keep_kv())
+    async def run():
+        server = _keep_kv_server(tpu_vllm, _FakeEngine(old_vllm=True))
+        with pytest.raises(tpu_vllm.KeepKVUnsupportedError, match="vLLM >= 0.32"):
+            await server.pause_generation_keep_kv()
+
+    asyncio.run(run())
+
+
+def test_server_pause_generation_keep_kv_closes_submission_gate(tpu_vllm):
+    """Requests that arrive during the sync park at verl's gate until resume_generation (after set_global_steps),
+    so they are salted and tagged with the new weights instead of slipping into the paused engine."""
+
+    async def run():
+        server = _keep_kv_server(tpu_vllm, _FakeEngine(num_requests=1), invalidation="salt")
+        await server.pause_generation_keep_kv()
+        assert server._submission_paused and not server._rejecting
+        assert not server._resume_event.is_set()
+
+    asyncio.run(run())
+
+
+def test_server_pause_generation_keep_kv_waits_for_admissions(tpu_vllm):
+    """An admission already past the gate lands in the engine before the keep pause, so the pause covers it."""
+
+    async def run():
+        engine = _FakeEngine()
+        server = _keep_kv_server(tpu_vllm, engine, admitting=1, invalidation="salt")
+        admitting_at_pause = []
+        pause = engine.pause_generation
+
+        async def recording_pause(**kwargs):
+            admitting_at_pause.append(server._admitting)
+            await pause(**kwargs)
+
+        engine.pause_generation = recording_pause
+
+        async def land():
+            await asyncio.sleep(0.05)
+            server._admitting -= 1
+
+        await asyncio.gather(server.pause_generation_keep_kv(), land())
+        assert admitting_at_pause == [0]
+
+    asyncio.run(run())
+
+
+def test_server_keep_pause_parks_late_arrivals_until_the_new_weights_are_live(tpu_vllm):
+    """End to end over verl's gate protocol: a request that arrives during the sync waits at the gate (as
+    vLLMHttpServer._park_until_admitted does) and, once resume reopens it after set_global_steps, is salted with
+    the new weight version instead of slipping into the paused engine with the old one."""
+
+    async def run():
+        server = _keep_kv_server(tpu_vllm, _FakeEngine(num_requests=1), invalidation="salt")
+        server.global_steps = 4
+        await server.pause_generation_keep_kv()
+
+        async def late_arrival():
+            while server._submission_paused:  # vLLMHttpServer._park_until_admitted
+                await server._resume_event.wait()
+            return f"ns:{server.global_steps}"  # prefix_cache_salt, computed after the gate
+
+        arrival = asyncio.create_task(late_arrival())
+        await asyncio.sleep(0.02)
+        assert not arrival.done()
+        server.global_steps = 5  # set_global_steps after the install
+        server._submission_paused = False  # resume_generation -> open_submission_gate
+        server._resume_event.set()
+        assert await arrival == "ns:5"
+
+    asyncio.run(run())
+
+
+def test_server_pause_generation_keep_kv_needs_the_submission_gate(tpu_vllm):
+    """A verl without the gate cannot keep the salt consistent; the pause reports itself unsupported (the driver
+    aborts instead) rather than failing with an AttributeError."""
+
+    async def run():
+        server = tpu_vllm.TPUvLLMHttpServer()
+        server.node_rank, server.engine = 0, _FakeEngine(num_requests=1)
+        with pytest.raises(tpu_vllm.KeepKVUnsupportedError, match="submission gate"):
+            await server.pause_generation_keep_kv()
+        assert server.engine.pauses == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("invalidation", ["salt", "reset"])
+def test_server_pause_generation_keep_kv_gate_timeout(tpu_vllm, monkeypatch, invalidation):
+    """A straggler that never lands: under "salt" it would run on the new weights with the old salt, so the pause
+    refuses; under "reset" (no salt) it proceeds as abort_all_requests does."""
+    monkeypatch.setattr(tpu_vllm, "_GATE_BARRIER_TIMEOUT_S", 0.05, raising=False)
+
+    async def run():
+        server = _keep_kv_server(tpu_vllm, _FakeEngine(), admitting=1, invalidation=invalidation)
+        if invalidation == "salt":
+            with pytest.raises(tpu_vllm.SubmissionGateTimeoutError, match="gate barrier timed out"):
+                await server.pause_generation_keep_kv()
+            assert server.engine.pauses == []
+            # The failed pause reopens the gate, so requests do not park until some later resume.
+            assert not server._submission_paused and server._resume_event.is_set()
+        else:
+            await server.pause_generation_keep_kv()
+            assert server.engine.pauses == [{"mode": "keep", "clear_cache": False}]
+
+    asyncio.run(run())
+
+
+class _OldSignatureEngine(_FakeEngine):
+    """``AsyncLLM.pause_generation`` before vLLM 0.32: no ``mode`` keyword in the signature."""
+
+    async def pause_generation(self, *, wait_for_inflight_requests=False, clear_cache=True):
+        self.pauses.append({"clear_cache": clear_cache})
+
+
+def test_server_pause_generation_keep_kv_rejects_old_vllm_before_closing_gate(tpu_vllm, monkeypatch):
+    """An old vLLM is detected from the signature before the gate closes, so the fallback to aborting does not first
+    wait out the in-flight admissions, and the gate stays open."""
+    monkeypatch.setattr(tpu_vllm, "_GATE_BARRIER_TIMEOUT_S", 30.0, raising=False)
+
+    async def run():
+        server = _keep_kv_server(tpu_vllm, _OldSignatureEngine(), admitting=1, invalidation="salt")
+        with pytest.raises(tpu_vllm.KeepKVUnsupportedError, match="vLLM >= 0.32"):
+            await asyncio.wait_for(server.pause_generation_keep_kv(), timeout=1)
+        assert server.engine.pauses == []
+        assert not server._submission_paused and server._resume_event.is_set()
+
+    asyncio.run(run())
+
+
+class _FailingPauseEngine(_FakeEngine):
+    async def pause_generation(self, *, clear_cache=True, **kwargs):
+        raise RuntimeError("EngineDeadError")
+
+
+def test_server_pause_generation_keep_kv_reopens_gate_on_failure(tpu_vllm):
+    """A pause that fails after the gate closed reopens it before the error propagates."""
+
+    async def run():
+        server = _keep_kv_server(tpu_vllm, _FailingPauseEngine(num_requests=1), invalidation="salt")
+        with pytest.raises(RuntimeError, match="EngineDeadError"):
+            await server.pause_generation_keep_kv()
+        assert not server._submission_paused and not server._rejecting and server._resume_event.is_set()
+
+    asyncio.run(run())
 
 
 def test_replica_pause_generation_keep_kv_pauses_every_server(tpu_vllm):
