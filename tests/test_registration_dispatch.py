@@ -123,16 +123,13 @@ def implementation_stubs(*, failures=(), real_profiler=False):
             "verl.workers.rollout",
             "verl.workers.rollout.replica",
             "verl.utils",
-            "verl.utils.distributed",
-            "verl.utils.distributed.device",
             "verl.plugin",
             "verl.plugin.platform",
         )
     )
     modules["verl.workers.rollout.replica"].RolloutReplicaRegistry = RolloutRegistry
-    device = modules["verl.utils.distributed.device"]
-    device.get_resource_name = mock.Mock(return_value="GPU")
-    modules["verl.plugin.platform"].get_platform = mock.Mock(return_value=SimpleNamespace(vendor_name="nvidia"))
+    platform = SimpleNamespace(vendor_name="nvidia", ray_resource_name=mock.Mock(return_value="GPU"))
+    modules["verl.plugin.platform"].get_platform = mock.Mock(return_value=platform)
     real_import = builtins.__import__
 
     def load_leaf(name):
@@ -158,7 +155,7 @@ def implementation_stubs(*, failures=(), real_profiler=False):
         return real_import(name, globals, locals, fromlist, level)
 
     with mock.patch.dict(sys.modules, modules), mock.patch.object(builtins, "__import__", side_effect=guarded_import):
-        yield SimpleNamespace(events=events, registry=RolloutRegistry, device=device)
+        yield SimpleNamespace(events=events, registry=RolloutRegistry, platform=platform)
 
 
 @pytest.mark.parametrize("platform", ["nvidia", "aws"])
@@ -316,6 +313,7 @@ def test_rollout_hook_is_lazy_and_preserves_non_tpu_loader(plugin):
 
         with mock.patch.object(builtins, "__import__", side_effect=reject_rollout_engines):
             importlib.import_module(f"{backend_package('tpu')}.registration")
+            state.platform.ray_resource_name.assert_not_called()
             original.assert_not_called()
             original_sglang.assert_not_called()
             assert state.registry._registry["vllm"]() is original.return_value
@@ -323,7 +321,7 @@ def test_rollout_hook_is_lazy_and_preserves_non_tpu_loader(plugin):
         original.assert_called_once_with()
         original_sglang.assert_called_once_with()
 
-        state.device.get_resource_name.return_value = "TPU"
+        state.platform.ray_resource_name.return_value = "TPU"
         with mock.patch.dict(sys.modules, {fake_tpu.__name__: fake_tpu, fake_tpu_sglang.__name__: fake_tpu_sglang}):
             assert state.registry._registry["vllm"]() is fake_tpu.TPUvLLMReplica
             assert state.registry._registry["sglang"]() is fake_tpu_sglang.TPUSGLangReplica

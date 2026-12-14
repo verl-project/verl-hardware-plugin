@@ -40,15 +40,14 @@ except Exception as exc:
 
 def register_rollout() -> None:
     """Keep upstream vLLM and SGLang loaders on non-TPU devices without importing them eagerly."""
+    from verl.plugin.platform import get_platform
     from verl.workers.rollout.replica import RolloutReplicaRegistry
 
     if "vllm" in RolloutReplicaRegistry._registry:
         wrapped_vllm = RolloutReplicaRegistry._registry["vllm"]
 
         def _load_vllm() -> type:
-            from verl.utils.distributed.device import get_resource_name
-
-            if get_resource_name() == "TPU":
+            if get_platform().ray_resource_name() == "TPU":
                 from verl_hardware_plugin.accelerators.tpu.rollout.tpu_vllm import TPUvLLMReplica
 
                 return TPUvLLMReplica
@@ -63,9 +62,7 @@ def register_rollout() -> None:
         wrapped_sglang = RolloutReplicaRegistry._registry["sglang"]
 
         def _load_sglang() -> type:
-            from verl.utils.distributed.device import get_resource_name
-
-            if get_resource_name() == "TPU":
+            if get_platform().ray_resource_name() == "TPU":
                 # Run upstream's loader first so its mock_vllm shims are installed when vLLM is absent.
                 wrapped_sglang()
                 from verl_hardware_plugin.accelerators.tpu.rollout.tpu_sglang import TPUSGLangReplica
