@@ -156,7 +156,12 @@ import pickle
 import sys
 import torch
 from verl import DataProto
-from verl.utils.distributed.device import get_torch_device
+try:
+    from verl.utils.distributed.device import get_torch_device
+except ModuleNotFoundError as exc:
+    if exc.name != "verl.utils.distributed.device":
+        raise
+    from verl.utils.device import get_torch_device
 
 assert not get_torch_device().is_available()
 sent = DataProto.from_dict(tensors={"responses": torch.arange(6).reshape(2, 3)})

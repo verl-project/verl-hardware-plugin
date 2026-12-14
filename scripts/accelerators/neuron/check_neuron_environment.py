@@ -54,19 +54,19 @@ def check(require_hardware=False):
         "torch": "2.13.0+cpu",
         "ray": "2.55.0",
         "TransferQueue": "0.1.11",
-        "neuronx-cc": "2.28.7631.0+8f7b0cf5",
-        "nki": "0.7.0+37713544100.gfede04bb",
+        "neuronx-cc": "2.29.16866.0+afdc7c06",
+        "nki": "0.8.0+44686950052.g5b291982",
         "nixl-cu12": "1.3.2",
-        "torch-neuronx": "2.13.3.0.283+dc70ffa",
-        "torchtitan-neuron": "0.2.2+neuron.1",
-        "vllm": "0.29.0",
-        "vllm-neuron": "0.29.0.1.2.0",
-        "libtorch-neuronx-lite": "2.13.0.1.0.3112+653bc48f",
+        "torch-neuronx": "2.13.3.1.53673+12cb4e6",
+        "torchtitan-neuron": "0.2.2+neuron.2",
+        "vllm": "0.32.0",
+        "vllm-neuron": "0.32.0.1.3.0",
+        "libtorch-neuronx-lite": "2.13.0.1.0.4452+284c23a0",
     }
     if report["python"] != [3, 12]:
         raise SystemExit("The public recipe requires Python 3.12")
-    if report["libc"][0] != "glibc" or tuple(map(int, report["libc"][1].split("."))) < (2, 43):
-        raise SystemExit("Public TorchNeuron requires GLIBC >= 2.43; use a compatible system environment")
+    if report["libc"][0] != "glibc":
+        raise SystemExit("The public Neuron recipe requires a glibc-based Linux environment")
     if report["forbidden"]:
         raise SystemExit("Remove neuron-rl-core from the public environment")
     if "nixl-cu13" in packages:
@@ -86,10 +86,10 @@ def check(require_hardware=False):
     reports["system"] = check_system()
     if require_hardware:
         expected = {
-            "neuron_driver": "2.31.7.0",
+            "neuron_driver": "2.32.6.0",
             "libfabric": "2.7.0amzn2.0",
-            "aws-neuronx-runtime-lib": "2.35.30.0-d2725ccb8",
-            "aws-neuronx-collectives": "2.35.43.0-354ad3064",
+            "aws-neuronx-runtime-lib": "2.36.8.0-bc66b3e06",
+            "aws-neuronx-collectives": "2.36.0.0-b015ace79",
         }
         for name, version in expected.items():
             if reports["system"][name] != version:
