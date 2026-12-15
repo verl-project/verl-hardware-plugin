@@ -39,9 +39,10 @@ import os
 import re
 import shutil
 import sys
+import time
 from collections.abc import Collection, Iterable, Mapping
 from contextlib import nullcontext
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, NamedTuple, Optional
 
 import torch
 import torch.distributed
@@ -1074,6 +1075,70 @@ def _import_set_unflatten_seq_len() -> Any:
     ) from last_exc
 
 
+_CHECKPOINT_ASYNC_MODES = ("disabled", "async", "async_with_pinned_mem")
+
+
+def _resolve_checkpoint_async_mode(
+    engine_config: Any,
+    checkpoint_config: Any,
+    tpu_options: Any,
+    environ: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Resolve TorchTitan DCP ``checkpoint.async_mode`` for a TPU engine.
+
+    Precedence (for non-forward-only engines):
+    1. ``engine_kwargs.tpu.checkpoint_async_mode``
+    2. ``VERL_TORCHTITAN_ASYNC_CHECKPOINT`` (``"1"`` -> ``"async"``, or an explicit mode name)
+    3. ``checkpoint.async_save`` (``True`` -> ``"async"``)
+    4. ``"disabled"``
+    """
+    if getattr(engine_config, "forward_only", False):
+        return "disabled"
+    opt_mode = getattr(tpu_options, "checkpoint_async_mode", None)
+    if opt_mode is not None:
+        return str(opt_mode).strip().lower()
+    env = os.environ if environ is None else environ
+    env_raw = env.get("VERL_TORCHTITAN_ASYNC_CHECKPOINT", "").strip().lower()
+    if env_raw in _CHECKPOINT_ASYNC_MODES:
+        return env_raw
+    if env_raw == "1":
+        return "async"
+    if env_raw and env_raw != "0":
+        raise ValueError(
+            f"VERL_TORCHTITAN_ASYNC_CHECKPOINT must be 0, 1, or one of {_CHECKPOINT_ASYNC_MODES}, got {env_raw!r}"
+        )
+    if bool(getattr(checkpoint_config, "async_save", False)):
+        return "async"
+    return "disabled"
+
+
+def _wait_for_checkpoint_staging(engine: Any) -> None:
+    """Wait for in-flight zero-overhead DCP staging before mutating or offloading weights / optimizer state.
+
+    A module function on ``engine`` (not a method) so it is a no-op on engines without a TorchTitan checkpointer,
+    e.g. the lightweight stand-ins the unit tests pass to ``optimizer_step`` / ``to``.
+    """
+    checkpointer = getattr(engine, "checkpointer", None)
+    wait_fn = getattr(checkpointer, "maybe_wait_for_staging", None)
+    if wait_fn is None:
+        return
+    if getattr(checkpointer, "staging_future", None) is not None:
+        with timeline.span("wait_checkpoint_staging", group=timeline.TRAINER_WORKERS, lane=timeline.trainer_lane()):
+            wait_fn()
+    else:
+        wait_fn()
+
+
+def _wait_for_checkpoint_saving(engine: Any) -> None:
+    """Wait for any in-flight async DCP checkpoint write (and staging) to complete."""
+    checkpointer = getattr(engine, "checkpointer", None)
+    wait_fn = getattr(checkpointer, "maybe_wait_for_saving", None)
+    if wait_fn is not None:
+        wait_fn()
+    else:
+        _wait_for_checkpoint_staging(engine)
+
+
 def _validate_cp_gdn_options_for_degree(context_parallel_size: int, tpu_options: Any) -> None:
     """Rejects ``context_parallel_gdn_*`` options when ``context_parallel_size <= 1``."""
     if int(context_parallel_size or 1) > 1:
@@ -1132,6 +1197,19 @@ def _add_rollout_consistency_metrics(
                                 agg_loss(value, mask, "token-mean", **global_batch_info),
                             ),
                         )
+
+
+class _GraphMicroBatchInputs(NamedTuple):
+    """``TorchTitanTPUEngine._graph_trainer_prepare_micro_batch``: one micro-batch's traced-step inputs."""
+
+    input_dict: dict[str, Any]  # model inputs without "labels"
+    target_ids: torch.Tensor  # next-token IDs, in the GatedDeltaNet slot order
+    output_args: dict[str, Any]
+    slot_src_cpu: Optional[torch.Tensor]  # slot permutation for per-token labels (None: packed order)
+    local_cp_idx: Optional[torch.Tensor]  # this CP rank's positions (None: no CP)
+    local_padded_len: int
+    full_padded_len: int
+    device: torch.device
 
 
 class TorchTitanTPUEngine(BaseEngine):
@@ -1216,7 +1294,11 @@ class TorchTitanTPUEngine(BaseEngine):
                     "optimizer steps the device bf16 parameters (bf16 AdamW moments)"
                 )
         self._graph_policy_loss_config: Optional[graph_trainer_mode.GraphPolicyLossConfig] = None
-        self._graph_trainer_traced_len: Optional[int] = None
+        # Local (per CP rank) padded length of the micro-batch the traced graph step runs now: with one static
+        # shape, the only traced length; with graph_trainer_shape_buckets, the latest micro-batch's bucket.
+        self._graph_trainer_active_len: Optional[int] = None
+        # graph_trainer_shape_buckets only: every local padded length traced so far (one graph each).
+        self._graph_trainer_traced_bucket_lens: set[int] = set()
         # trainer_mode=graph_trainer with kda: the Tokamax KDA document budget pinned on the first step.
         self._kda_pinned_budget: Optional[int] = None
         registry_params = inspect.signature(model_module.model_registry).parameters
@@ -1345,17 +1427,23 @@ class TorchTitanTPUEngine(BaseEngine):
         parallelism = ParallelismConfig(**parallelism_kwargs)
         if parallelism.context_parallel_degree > 1:
             self._enable_context_parallel(parallelism, model_spec.model)
-        async_save = not self.engine_config.forward_only and (
-            bool(getattr(self.checkpoint_config, "async_save", False))
-            or os.environ.get("VERL_TORCHTITAN_ASYNC_CHECKPOINT", "0") == "1"
+        self._checkpoint_async_mode = _resolve_checkpoint_async_mode(
+            self.engine_config, self.checkpoint_config, tpu_options
         )
+        if self._checkpoint_async_mode != "disabled" and not bool(getattr(self.checkpoint_config, "async_save", False)):
+            logger.warning(
+                "checkpoint_async_mode=%r is enabled while checkpoint.async_save=False; "
+                "set actor_rollout_ref.actor.checkpoint.async_save=True so verl does not write "
+                "latest_checkpointed_iteration.txt before the async save completes.",
+                self._checkpoint_async_mode,
+            )
         # interval=1: save whenever verl calls save_checkpoint (TorchTitan's default 500 skips the other steps).
         checkpoint = CheckpointManager.Config(
             enable=True,
             interval=1,
             initial_load_in_hf=True,
             initial_load_path=model_config.path,
-            async_mode="async" if async_save else "disabled",
+            async_mode=self._checkpoint_async_mode,
         )
         compile_config = CompileConfig(enable=self.engine_config.use_torch_compile, backend="tpu")
 
@@ -1925,10 +2013,6 @@ class TorchTitanTPUEngine(BaseEngine):
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only: bool = False):
         """Perform forward and optionally backward pass with host-side token counting and XLA graph break."""
         graph_mode = getattr(self, "_graph_trainer_mode", False)
-        if graph_mode and forward_only:
-            # Phase 1 runs in bypass mode with the KL loss off, so the actor never needs a forward-only pass. Without
-            # per-block compile there is no fast eager forward to fall back to (TODO-3).
-            raise graph_trainer_mode.forward_only_error()
         tu.assign_non_tensor(
             data, sp_size=self.engine_config.tensor_parallel_size * self.engine_config.context_parallel_size
         )
@@ -1947,23 +2031,37 @@ class TorchTitanTPUEngine(BaseEngine):
         static_len = int(tpu_options.static_micro_batch_len or 0)
         if forward_only and tpu_options.static_log_prob_micro_batch_len:
             static_len = int(tpu_options.static_log_prob_micro_batch_len)
+        shape_buckets = tpu_options.graph_trainer_shape_buckets if graph_mode else None
+        if graph_mode and forward_only and tpu_options.static_log_prob_micro_batch_len:
+            # Forward-only graphs use the one static log-prob length instead of the training buckets.
+            shape_buckets = None
+        effective_static_len = static_len or (shape_buckets[-1] if shape_buckets else 0)
         bin_slot_len = int(getattr(self, "_bin_slot_len", 0) or 0)
         use_bins = bool(
             bin_slot_len > 0
-            and static_len >= bin_slot_len
-            and static_len % bin_slot_len == 0
+            and effective_static_len >= bin_slot_len
+            and effective_static_len % bin_slot_len == 0
             and getattr(self.engine_config, "use_dynamic_bsz", False)
             and getattr(data["input_ids"], "is_nested", False)
         )
         if use_bins:
-            from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import pack_micro_batches_into_bins
+            from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (
+                BIN_SLOT_MIN_LEN_KEY,
+                bin_slot_min_len,
+                pack_micro_batches_into_bins,
+            )
 
             micro_batches, indices = pack_micro_batches_into_bins(
                 data=data,
                 dp_group=dp_group,
                 bin_len=bin_slot_len,
-                num_bins=static_len // bin_slot_len,
+                num_bins=effective_static_len // bin_slot_len,
             )
+            if shape_buckets:
+                # Each micro-batch fits the largest bucket's bins; make its bucket hold the bins it needs, not just
+                # its token count (align_micro_batch_shapes_across_ranks pads to at least this, MAX across ranks).
+                for mb in micro_batches:
+                    tu.assign_non_tensor_data(mb, BIN_SLOT_MIN_LEN_KEY, bin_slot_min_len(mb, bin_slot_len))
         else:
             micro_batches, indices = prepare_micro_batches(
                 data=data,
@@ -1999,7 +2097,7 @@ class TorchTitanTPUEngine(BaseEngine):
                 micro_batches,
                 indices,
                 auto_slot_len=auto_slot_len,
-                static_len=static_len,
+                static_len=effective_static_len,
                 bucket_size=bucket_sz,
                 forward_only=effective_forward_only,
                 allow_row_slot=allow_auto_row_slot,
@@ -2008,6 +2106,7 @@ class TorchTitanTPUEngine(BaseEngine):
             self._use_simple_fsdp
             or self.parallel_dims.cp_enabled
             or static_len
+            or shape_buckets
             or static_response_len
             or slot_len
             or allow_auto_row_slot
@@ -2020,6 +2119,7 @@ class TorchTitanTPUEngine(BaseEngine):
                 gdn_row_slot_len=slot_len,
                 num_seqs_bucketing=bucket_rows,
                 static_num_seqs=static_num_seqs,
+                shape_buckets=shape_buckets,
             )
         elif bucket_rows:
             align_micro_batch_num_seqs(micro_batches, static_num_seqs=static_num_seqs)
@@ -2067,6 +2167,8 @@ class TorchTitanTPUEngine(BaseEngine):
                 if updated:
                     logger.info("Tokamax GatedDeltaNet: max_num_segments=%d in %d kernels", budget, updated)
 
+        if graph_mode and forward_only:
+            return self._graph_trainer_forward_only(data, micro_batches, indices, loss_function, loss_scalars)
         if graph_mode:
             return self._graph_trainer_forward_backward(
                 data, micro_batches, indices, loss_function, batch_num_tokens, loss_scalars
@@ -2166,7 +2268,7 @@ class TorchTitanTPUEngine(BaseEngine):
             else:
                 for micro_batch_idx, micro_batch in enumerate(micro_batches):
                     output_lst.append(
-                        self._graph_trainer_micro_batch(
+                        self._graph_trainer_forward_backward_micro_batch(
                             micro_batch, micro_batch_idx, loss_function, batch_num_tokens, loss_scalars
                         )
                     )
@@ -2175,6 +2277,216 @@ class TorchTitanTPUEngine(BaseEngine):
         setattr(self, train_step_precompile.PROVISIONAL_ATTR, False)
         return postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
 
+    def _graph_trainer_forward_only(
+        self,
+        data: TensorDict,
+        micro_batches: list[TensorDict],
+        indices: Any,
+        loss_function: Optional[Callable],
+        loss_scalars: Optional[Mapping[str, torch.Tensor]] = None,
+    ) -> dict[str, Any]:
+        """``trainer_mode=graph_trainer`` forward-only pass (``infer_batch``) through TorchTitan's traced forward step.
+
+        The actor's old log-probs (``rollout_correction.bypass_mode`` off) and a reference engine's log-probs (KL
+        loss) come from ``TpuGraphTrainer.forward_step`` with ``GraphLogProbLoss``: the model forward, the fused LM-head
+        log-probs and, when verl asks for it, the entropy (chunked, no ``[tokens, vocab]`` logits), traced and
+        compiled once per micro-batch shape. The micro-batches are prepared as for the training step: packed, padded to
+        ``static_log_prob_micro_batch_len`` or a shape bucket, and the same shape on every rank.
+        """
+        if not callable(getattr(self.trainer, "forward_step", None)):
+            raise graph_trainer_mode.forward_only_error()
+        parallel_dims = getattr(self, "parallel_dims", None)
+        if parallel_dims is not None and bool(getattr(parallel_dims, "cp_enabled", False)):
+            raise NotImplementedError(
+                "trainer_mode=graph_trainer forward-only passes do not support context parallelism yet"
+            )
+        tpu_options = getattr(self, "_tpu_options", None) or get_tpu_engine_options(self.engine_config)
+        allowed_lens = frozenset(graph_trainer_mode.resolve_forward_shape_buckets(tpu_options))
+        output_lst = []
+        with tpu_eager_mode_context(self._tpu_eager_mode):
+            for micro_batch_idx, micro_batch in enumerate(micro_batches):
+                output_lst.append(
+                    self._graph_trainer_forward_only_micro_batch(
+                        micro_batch, micro_batch_idx, loss_function, loss_scalars, allowed_lens, tpu_options
+                    )
+                )
+        _backfill_empty_micro_batch_metrics(self, output_lst)
+        return postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
+
+    def _graph_trainer_prepare_micro_batch(self, micro_batch: TensorDict) -> _GraphMicroBatchInputs:
+        """Model inputs of one ``trainer_mode=graph_trainer`` micro-batch (training and forward-only steps).
+
+        Packs and bucket-pads the micro-batch (``prepare_model_inputs``), checks it is packed text only, and builds the
+        traced step's ``input_dict`` without ``labels``: tokens, positions, the CP inputs, and the MoE padding mask
+        (``padding_mask``, permuted by the GatedDeltaNet row slots and sliced to this CP
+        rank). Also returns the target token IDs (in slot order) and the indices a caller needs to lay out its own
+        per-token labels the same way (``slot_src_cpu``, ``local_cp_idx``).
+        """
+        input_ids, extra_inputs, extra_kwargs, output_args = self.prepare_model_inputs(micro_batch=micro_batch)
+        allowed_extra_inputs = {"positions", "cp_full_positions"}
+        allowed_extra_kwargs = {"cp_full_segment_ids"}
+        if (
+            not set(extra_inputs).issubset(allowed_extra_inputs)
+            or not set(extra_kwargs).issubset(allowed_extra_kwargs)
+            or "orig_seq_len" not in output_args
+        ):
+            raise NotImplementedError(
+                "trainer_mode=graph_trainer supports packed text-only inputs (use_remove_padding=True, no "
+                f"multi-modal inputs), got {sorted(extra_inputs)} / {sorted(extra_kwargs)}"
+            )
+        local_padded_len = int(input_ids.shape[-1])
+        parallel_dims = getattr(self, "parallel_dims", None)
+        cp_enabled = parallel_dims is not None and bool(getattr(parallel_dims, "cp_enabled", False))
+        cp_size = int(parallel_dims.cp) if (parallel_dims is not None and cp_enabled) else 1
+        full_padded_len = local_padded_len * cp_size
+        device = input_ids.device
+
+        slot_src_cpu = output_args.get("gdn_slot_src_cpu")
+        target_ids = output_args["labels"]
+        if target_ids.dim() > 1:
+            target_ids = target_ids.squeeze(0)
+        if slot_src_cpu is not None and not output_args.get("labels_already_permuted", False):
+            target_ids = target_ids.index_select(0, output_args["gdn_slot_src"])
+
+        mods = getattr(self, "module", None)
+        ep_enabled = bool(parallel_dims is not None and getattr(parallel_dims, "ep_enabled", False))
+        # TorchTitan's MoE skips padding tokens given ``padding_mask`` (True = padding, google-pytorch/torchtitan#282);
+        # not under expert parallelism, which does not support it.
+        padding_mask_cpu: Optional[torch.Tensor] = None
+        if (
+            os.getenv("VERL_TPU_MOE_SKIP_PAD", "1") != "0"
+            and not ep_enabled
+            and mods
+            and gdn_slot_schedule.forward_accepts_kwarg(mods[0], "padding_mask")
+        ):
+            padding_mask_cpu = torch.arange(full_padded_len, dtype=torch.int64) >= int(output_args["orig_seq_len"])
+            if slot_src_cpu is not None:
+                padding_mask_cpu = padding_mask_cpu.index_select(0, slot_src_cpu)
+
+        local_cp_idx: Optional[torch.Tensor] = None
+        if cp_enabled and parallel_dims is not None:
+            local_cp_idx = self._graph_trainer_cp_local_index(parallel_dims, full_padded_len, local_padded_len)
+            if padding_mask_cpu is not None:
+                padding_mask_cpu = padding_mask_cpu.index_select(0, local_cp_idx).contiguous()
+
+        input_dict: dict[str, Any] = {"input": input_ids, "positions": extra_inputs["positions"], **extra_kwargs}
+        if "cp_full_positions" in extra_inputs:
+            input_dict["cp_full_positions"] = extra_inputs["cp_full_positions"]
+        if padding_mask_cpu is not None:
+            input_dict["padding_mask"] = padding_mask_cpu.to(device=device, non_blocking=True).contiguous()
+        if "padding_mask" in input_dict or "cp_full_segment_ids" in input_dict:
+            self._annotate_graph_extra_spmd_types(input_dict)
+        return _GraphMicroBatchInputs(
+            input_dict=input_dict,
+            target_ids=target_ids,
+            output_args=output_args,
+            slot_src_cpu=slot_src_cpu,
+            local_cp_idx=local_cp_idx,
+            local_padded_len=local_padded_len,
+            full_padded_len=full_padded_len,
+            device=device,
+        )
+
+    def _graph_trainer_cp_local_index(
+        self, parallel_dims: Any, full_padded_len: int, local_padded_len: int
+    ) -> torch.Tensor:
+        """Positions of the packed ``[full_padded_len]`` stream held by this CP rank (cached per shape)."""
+        cp_size = int(parallel_dims.cp)
+        cp_rank = int(parallel_dims.get_mesh("cp").get_local_rank())
+        lb_type = self.trainer.config.parallelism.context_parallel_load_balancer
+        cache_attr = "_cp_local_shard_idx_cache"
+        idx_cache: dict[tuple[int, int, int, Optional[str]], torch.Tensor] = getattr(self, cache_attr, {})
+        cache_key = (full_padded_len, cp_size, cp_rank, lb_type)
+        local_cp_idx = idx_cache.get(cache_key)
+        if local_cp_idx is None:
+            if lb_type is None:
+                local_cp_idx = torch.arange(
+                    cp_rank * local_padded_len, (cp_rank + 1) * local_padded_len, dtype=torch.int64
+                )
+            elif lb_type == "headtail":
+                perm = _HeadTailLoadBalancer(full_padded_len, cp_size, "cpu")._generate_indices(restore=False)[0]
+                local_cp_idx = (
+                    perm[cp_rank * local_padded_len : (cp_rank + 1) * local_padded_len].to(torch.int64).contiguous()
+                )
+            else:
+                raise NotImplementedError(f"context_parallel_load_balancer={lb_type!r} is not supported")
+            idx_cache[cache_key] = local_cp_idx
+            setattr(self, cache_attr, idx_cache)
+        return local_cp_idx
+
+    def _graph_trainer_set_active_bin_slot(self, output_args: Mapping[str, Any]) -> None:
+        """Key the next traced step by this micro-batch's bin-slot length (``TpuGraphTrainer.active_slot_len``)."""
+        if hasattr(self.trainer, "active_slot_len") and output_args.get("active_bin_slot"):
+            self.trainer.active_slot_len = int(output_args["active_bin_slot"])
+
+    def _graph_trainer_forward_only_micro_batch(
+        self,
+        micro_batch: TensorDict,
+        micro_batch_idx: int,
+        loss_function: Optional[Callable],
+        loss_scalars: Optional[Mapping[str, torch.Tensor]],
+        allowed_lens: frozenset[int],
+        tpu_options: Any,
+    ) -> dict[str, Any]:
+        """One micro-batch of ``_graph_trainer_forward_only``: the traced forward step, then verl's outputs."""
+        prep = self._graph_trainer_prepare_micro_batch(micro_batch)
+        if allowed_lens and prep.full_padded_len not in allowed_lens:
+            raise graph_trainer_mode.forward_only_length_error(sorted(allowed_lens), prep.full_padded_len)
+        output_args = prep.output_args
+        device = prep.device
+        input_dict = {**prep.input_dict, "labels": (prep.target_ids,)}
+        self._graph_trainer_set_active_bin_slot(output_args)
+        calculate_entropy = bool(
+            unwrap_metadata(tu.get_non_tensor_data(data=micro_batch, key="calculate_entropy", default=False))
+        )
+        log_prob_loss = graph_trainer_mode.GraphLogProbLoss(
+            temperature=float(unwrap_metadata(micro_batch["temperature"])),
+            calculate_entropy=calculate_entropy,
+            tpu_kernels=self._tpu_kernels,
+            fp32_logits=bool(getattr(tpu_options, "fp32_logits", False)),
+        )
+        with (
+            torch.profiler.record_function(f"forward_micro_batch{micro_batch_idx}"),
+            torch.autocast(device_type=get_device_name(), dtype=torch.bfloat16),
+        ):
+            self.trainer.forward_step(
+                input_dict=input_dict,
+                global_valid_tokens=torch.ones((), dtype=torch.float32, device=device),
+                loss_fn=log_prob_loss,
+                cache_tag=log_prob_loss.cache_tag,
+            )
+        graph_metrics = self.trainer.last_loss_metrics
+
+        def packed_order(values: torch.Tensor) -> torch.Tensor:
+            if "gdn_contig_src" in output_args:
+                return values.index_select(0, output_args["gdn_contig_src"])
+            return values
+
+        offsets = micro_batch["input_ids"].offsets()
+        orig_seq_len = output_args["orig_seq_len"]
+        with torch.no_grad(), spmd_no_typecheck_context():
+            model_output = {
+                "log_probs": _to_jagged(
+                    packed_order(graph_metrics[graph_trainer_mode.LOG_PROBS_METRIC]), offsets, orig_seq_len
+                )
+            }
+            if calculate_entropy:
+                model_output["entropy"] = _to_jagged(
+                    packed_order(graph_metrics[graph_trainer_mode.ENTROPY_METRIC]), offsets, orig_seq_len
+                )
+            if loss_function is not None:
+                loss_model_output, loss_data = prepare_tpu_loss_inputs(model_output, micro_batch, loss_scalars)
+                loss, metrics = loss_function(
+                    model_output=loss_model_output, data=loss_data, dp_group=self.get_data_parallel_group()
+                )
+                loss_value = float(loss.detach().item())
+            else:
+                loss_value, metrics = 1.0, {}
+            for value in model_output.values():
+                if hasattr(value, TPU_PADDED_VALUES_ATTR):
+                    delattr(value, TPU_PADDED_VALUES_ATTR)
+        return {"model_output": detach_tree(model_output), "loss": loss_value, "metrics": metrics}
+
     def _annotate_graph_extra_spmd_types(self, input_dict: dict[str, Any]) -> None:
         if getattr(self.parallel_dims, "world_mesh", None) is None:
             return
@@ -2182,7 +2494,7 @@ class TorchTitanTPUEngine(BaseEngine):
         from torchtitan.distributed.spmd_types import annotate_input_spmd_types
         from torchtitan.models.common.decoder_sharding import CP, DP, TP, SpmdType
 
-        for mask_key in ("padding_mask", "token_mask"):
+        for mask_key in ("padding_mask",):
             if mask_key in input_dict:
                 annotate_input_spmd_types(
                     self.parallel_dims,
@@ -2217,70 +2529,53 @@ class TorchTitanTPUEngine(BaseEngine):
         *,
         non_blocking_h2d: bool = True,
     ) -> tuple[Any, ...]:
-        """Phase 1 of ``_graph_trainer_micro_batch``: enqueue ``forward_backward_step`` without host syncs."""
-        input_ids, extra_inputs, extra_kwargs, output_args = self.prepare_model_inputs(micro_batch=micro_batch)
-        allowed_extra_inputs = {"positions", "cp_full_positions"}
-        allowed_extra_kwargs = {"cp_full_segment_ids"}
-        if (
-            not set(extra_inputs).issubset(allowed_extra_inputs)
-            or not set(extra_kwargs).issubset(allowed_extra_kwargs)
-            or "orig_seq_len" not in output_args
-        ):
-            raise NotImplementedError(
-                "trainer_mode=graph_trainer supports packed text-only inputs (use_remove_padding=True, no "
-                f"multi-modal inputs), got {sorted(extra_inputs)} / {sorted(extra_kwargs)}"
-            )
-        local_padded_len = int(input_ids.shape[-1])
-        parallel_dims = getattr(self, "parallel_dims", None)
-        cp_enabled = parallel_dims is not None and bool(getattr(parallel_dims, "cp_enabled", False))
-        cp_size = int(parallel_dims.cp) if (parallel_dims is not None and cp_enabled) else 1
-        full_padded_len = local_padded_len * cp_size
-        if (
-            self._graph_trainer_traced_len is not None
-            and local_padded_len != self._graph_trainer_traced_len
-            and train_step_precompile.reset_provisional_trace(
-                self, f"padded length {self._graph_trainer_traced_len} -> {local_padded_len}"
-            )
-        ):
-            self._ensure_graph_policy_loss(self._graph_step_loss_function, micro_batch)
-        if self._graph_trainer_traced_len is None:
-            self._graph_trainer_traced_len = local_padded_len
-        elif local_padded_len != self._graph_trainer_traced_len:
-            raise graph_trainer_mode.shape_change_error(self._graph_trainer_traced_len, local_padded_len)
+        """Phase 1 of ``_graph_trainer_forward_backward_micro_batch``: enqueue the step without host syncs."""
+        prep = self._graph_trainer_prepare_micro_batch(micro_batch)
+        output_args = prep.output_args
+        local_padded_len = prep.local_padded_len
+        full_padded_len = prep.full_padded_len
+        tpu_options = getattr(self, "_tpu_options", None)
+        if tpu_options is None and getattr(self, "engine_config", None) is not None:
+            tpu_options = get_tpu_engine_options(self.engine_config)
+        configured_buckets = getattr(tpu_options, "graph_trainer_shape_buckets", None)
+        traced_bucket_lens = getattr(self, "_graph_trainer_traced_bucket_lens", None)
+        if configured_buckets:
+            if full_padded_len not in configured_buckets:
+                raise graph_trainer_mode.unexpected_bucket_error(configured_buckets, full_padded_len)
+            self._graph_trainer_active_len = local_padded_len
+            if traced_bucket_lens is not None:
+                if local_padded_len not in traced_bucket_lens:
+                    logger.warning(
+                        "TPU graph_trainer: entering bucket local_padded_len=%d full_padded_len=%d (configured=%s)",
+                        local_padded_len,
+                        full_padded_len,
+                        configured_buckets,
+                    )
+                traced_bucket_lens.add(local_padded_len)
+        else:
+            if (
+                self._graph_trainer_active_len is not None
+                and local_padded_len != self._graph_trainer_active_len
+                and train_step_precompile.reset_provisional_trace(
+                    self, f"padded length {self._graph_trainer_active_len} -> {local_padded_len}"
+                )
+            ):
+                self._ensure_graph_policy_loss(self._graph_step_loss_function, micro_batch)
+            if self._graph_trainer_active_len is None:
+                self._graph_trainer_active_len = local_padded_len
+                if traced_bucket_lens is not None:
+                    traced_bucket_lens.add(local_padded_len)
+            elif local_padded_len != self._graph_trainer_active_len:
+                raise graph_trainer_mode.shape_change_error(self._graph_trainer_active_len, local_padded_len)
 
         old_log_probs, advantages, loss_mask = graph_trainer_mode.pack_rl_loss_targets(micro_batch, full_padded_len)
-        slot_src_cpu = output_args.get("gdn_slot_src_cpu")
-        device = input_ids.device
-        target_ids = output_args["labels"]
-        if target_ids.dim() > 1:
-            target_ids = target_ids.squeeze(0)
+        slot_src_cpu = prep.slot_src_cpu
+        device = prep.device
+        target_ids = prep.target_ids
         if slot_src_cpu is not None:
             old_log_probs = old_log_probs.index_select(0, slot_src_cpu)
             advantages = advantages.index_select(0, slot_src_cpu)
             loss_mask = loss_mask.index_select(0, slot_src_cpu)
-            if not output_args.get("labels_already_permuted", False):
-                target_ids = target_ids.index_select(0, output_args["gdn_slot_src"])
-
-        mods = getattr(self, "module", None)
-        ep_enabled = bool(parallel_dims is not None and getattr(parallel_dims, "ep_enabled", False))
-        # Merged torchtitan (#282) takes ``padding_mask`` (True = padding); fall back to legacy ``token_mask``
-        # (True = real token) on older torchtitan builds.
-        moe_mask_key: Optional[str] = None
-        if os.getenv("VERL_TPU_MOE_SKIP_PAD", "1") != "0" and not ep_enabled and mods:
-            if gdn_slot_schedule.forward_accepts_kwarg(mods[0], "padding_mask"):
-                moe_mask_key = "padding_mask"
-            elif gdn_slot_schedule.forward_accepts_kwarg(mods[0], "token_mask"):
-                moe_mask_key = "token_mask"
-        moe_mask_cpu: Optional[torch.Tensor] = None
-        if moe_mask_key is not None:
-            orig_seq_len = int(output_args["orig_seq_len"])
-            positions_full = torch.arange(full_padded_len, dtype=torch.int64)
-            if moe_mask_key == "padding_mask":
-                moe_mask_cpu = positions_full >= orig_seq_len
-            else:
-                moe_mask_cpu = positions_full < orig_seq_len
-            if slot_src_cpu is not None:
-                moe_mask_cpu = moe_mask_cpu.index_select(0, slot_src_cpu)
 
         assert self._graph_policy_loss_config is not None
         seq_ids_cpu: Optional[torch.Tensor] = None
@@ -2288,52 +2583,36 @@ class TorchTitanTPUEngine(BaseEngine):
             seq_ids_cpu = graph_trainer_mode.pack_rl_seq_ids(micro_batch, full_padded_len)
             if slot_src_cpu is not None:
                 seq_ids_cpu = seq_ids_cpu.index_select(0, slot_src_cpu)
+        ref_log_prob_cpu: Optional[torch.Tensor] = None
+        if self._graph_policy_loss_config.use_kl_loss:
+            (ref_log_prob_cpu,) = graph_trainer_mode.pack_rl_response_fields(
+                micro_batch, full_padded_len, ("ref_log_prob",)
+            )
+            if slot_src_cpu is not None:
+                ref_log_prob_cpu = ref_log_prob_cpu.index_select(0, slot_src_cpu)
 
-        if cp_enabled and parallel_dims is not None:
-            cp_mesh = parallel_dims.get_mesh("cp")
-            cp_rank = int(cp_mesh.get_local_rank())
-            lb_type = self.trainer.config.parallelism.context_parallel_load_balancer
-            cache_attr = "_cp_local_shard_idx_cache"
-            idx_cache: dict[tuple[int, int, int, Optional[str]], torch.Tensor] = getattr(self, cache_attr, {})
-            cache_key = (full_padded_len, cp_size, cp_rank, lb_type)
-            local_cp_idx = idx_cache.get(cache_key)
-            if local_cp_idx is None:
-                if lb_type is None:
-                    local_cp_idx = torch.arange(
-                        cp_rank * local_padded_len, (cp_rank + 1) * local_padded_len, dtype=torch.int64
-                    )
-                elif lb_type == "headtail":
-                    perm = _HeadTailLoadBalancer(full_padded_len, cp_size, "cpu")._generate_indices(restore=False)[0]
-                    local_cp_idx = (
-                        perm[cp_rank * local_padded_len : (cp_rank + 1) * local_padded_len].to(torch.int64).contiguous()
-                    )
-                else:
-                    raise NotImplementedError(f"context_parallel_load_balancer={lb_type!r} is not supported")
-                idx_cache[cache_key] = local_cp_idx
-                setattr(self, cache_attr, idx_cache)
+        local_cp_idx = prep.local_cp_idx
+        if local_cp_idx is not None:
             old_log_probs = old_log_probs.index_select(0, local_cp_idx).contiguous()
             advantages = advantages.index_select(0, local_cp_idx).contiguous()
             loss_mask = loss_mask.index_select(0, local_cp_idx).contiguous()
             if seq_ids_cpu is not None:
                 seq_ids_cpu = seq_ids_cpu.index_select(0, local_cp_idx).contiguous()
-            if moe_mask_cpu is not None:
-                moe_mask_cpu = moe_mask_cpu.index_select(0, local_cp_idx).contiguous()
+            if ref_log_prob_cpu is not None:
+                ref_log_prob_cpu = ref_log_prob_cpu.index_select(0, local_cp_idx).contiguous()
 
+        # GraphPolicyLoss label order: target_ids, old_log_probs, advantages, loss_mask[, seq_ids][, ref_log_prob].
+        label_list = [
+            target_ids,
+            old_log_probs.to(device, non_blocking=non_blocking_h2d),
+            advantages.to(device, non_blocking=non_blocking_h2d),
+            loss_mask.to(device, non_blocking=non_blocking_h2d),
+        ]
         if seq_ids_cpu is not None:
-            labels: tuple[torch.Tensor, ...] = (
-                target_ids,
-                old_log_probs.to(device, non_blocking=non_blocking_h2d),
-                advantages.to(device, non_blocking=non_blocking_h2d),
-                loss_mask.to(device, non_blocking=non_blocking_h2d),
-                seq_ids_cpu.to(device, non_blocking=non_blocking_h2d),
-            )
-        else:
-            labels = (
-                target_ids,
-                old_log_probs.to(device, non_blocking=non_blocking_h2d),
-                advantages.to(device, non_blocking=non_blocking_h2d),
-                loss_mask.to(device, non_blocking=non_blocking_h2d),
-            )
+            label_list.append(seq_ids_cpu.to(device, non_blocking=non_blocking_h2d))
+        if ref_log_prob_cpu is not None:
+            label_list.append(ref_log_prob_cpu.to(device, non_blocking=non_blocking_h2d))
+        labels: tuple[torch.Tensor, ...] = tuple(label_list)
         global_valid_tokens = (loss_scalars or {}).get("batch_num_tokens")
         if global_valid_tokens is None or global_valid_tokens.device != device:
             global_valid_tokens = torch.tensor(max(float(batch_num_tokens), 1.0), dtype=torch.float32, device=device)
@@ -2342,20 +2621,8 @@ class TorchTitanTPUEngine(BaseEngine):
             if loss_scalars and "batch_num_tokens" in loss_scalars
             else {**(loss_scalars or {}), "batch_num_tokens": global_valid_tokens}
         )
-        input_dict: dict[str, Any] = {
-            "input": input_ids,
-            "labels": labels,
-            "positions": extra_inputs["positions"],
-            **extra_kwargs,
-        }
-        if "cp_full_positions" in extra_inputs:
-            input_dict["cp_full_positions"] = extra_inputs["cp_full_positions"]
-        if moe_mask_key is not None and moe_mask_cpu is not None:
-            input_dict[moe_mask_key] = moe_mask_cpu.to(device=device, non_blocking=True).contiguous()
-        if "padding_mask" in input_dict or "token_mask" in input_dict or "cp_full_segment_ids" in input_dict:
-            self._annotate_graph_extra_spmd_types(input_dict)
-        if hasattr(self.trainer, "active_slot_len") and output_args.get("active_bin_slot"):
-            self.trainer.active_slot_len = int(output_args["active_bin_slot"])
+        input_dict = {**prep.input_dict, "labels": labels}
+        self._graph_trainer_set_active_bin_slot(output_args)
         # bf16 autocast as in the eager engine; it must be active while the step is traced (step 1), which records the
         # casts into the graph.
         with (
@@ -2414,7 +2681,7 @@ class TorchTitanTPUEngine(BaseEngine):
             raise RuntimeError(f"Non-finite loss under CP graph_trainer: graph={graph_loss.item()}, verl={verl_loss}")
         return {"model_output": detach_tree(model_output), "loss": verl_loss, "metrics": metrics}
 
-    def _graph_trainer_micro_batch(
+    def _graph_trainer_forward_backward_micro_batch(
         self,
         micro_batch: TensorDict,
         micro_batch_idx: int,
@@ -2548,6 +2815,7 @@ class TorchTitanTPUEngine(BaseEngine):
                     if grad_norm.device.type == "tpu":
                         tpu_synchronize(wait=True)
                     return grad_norm_val
+                _wait_for_checkpoint_staging(self)
                 self.trainer.optimizers.step()
                 self.optimizer.zero_grad()
                 if grad_norm.device.type == "tpu":
@@ -2563,6 +2831,7 @@ class TorchTitanTPUEngine(BaseEngine):
                 if grad_norm.device.type == "tpu":
                     tpu_synchronize(wait=True)
                 return grad_norm_val
+            _wait_for_checkpoint_staging(self)
             self._chunked_clip_and_step(param_chunks, grad_norm)
             return grad_norm_val
 
@@ -2750,6 +3019,8 @@ class TorchTitanTPUEngine(BaseEngine):
                 if not self.engine_config.forward_only and optimizer and self.optimizer is not None:
                     load_fsdp_optimizer(self.optimizer, target_device)
             elif device == "cpu":
+                if model or optimizer:
+                    _wait_for_checkpoint_staging(self)
                 if model:
                     for module in self.module:
                         move_tpu_params_(
@@ -2961,11 +3232,17 @@ class TorchTitanTPUEngine(BaseEngine):
             self._save_fp32_master_checkpoint(masters, local_path, global_step, max_ckpt_to_keep)
             return
 
+        if getattr(self, "_checkpoint_async_mode", "disabled") == "async_with_pinned_mem":
+            # DCP PROCESS mode spawns its writer subprocess asynchronously on a background thread;
+            # prevent that CPU-only child from autoloading torch_tpu and running TPU slice discovery.
+            os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+
         parent_dir = os.path.dirname(local_path)
         self.checkpointer.folder = parent_dir
         if max_ckpt_to_keep is not None:
             self.checkpointer.keep_latest_k = max_ckpt_to_keep
 
+        save_started_at = time.monotonic()
         self.checkpointer.save(curr_step=global_step)
         self._drop_checkpoint_state_dict_cache()
 
@@ -2973,11 +3250,19 @@ class TorchTitanTPUEngine(BaseEngine):
         if save_future is not None and (not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0):
             tracker_file = os.path.join(os.path.dirname(parent_dir), "latest_checkpointed_iteration.txt")
 
-            def _write_latest_tracker(fut, path=tracker_file, step=global_step):
-                if fut.exception() is None:
-                    os.makedirs(os.path.dirname(path), exist_ok=True)
-                    with open(path, "w", encoding="utf-8") as f:
-                        f.write(str(step))
+            def _write_latest_tracker(fut, path=tracker_file, step=global_step, started=save_started_at):
+                exc = fut.exception()
+                if exc is not None:
+                    logger.error("Async DCP checkpoint save for step %d failed: %r", step, exc)
+                    return
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(str(step))
+                logger.info(
+                    "Async DCP checkpoint save for step %d finished in %.2fs",
+                    step,
+                    time.monotonic() - started,
+                )
 
             save_future.add_done_callback(_write_latest_tracker)
 
@@ -3010,6 +3295,7 @@ class TorchTitanTPUEngine(BaseEngine):
     ) -> None:
         """Load checkpoint."""
         with timeline.span("load_checkpoint", group=timeline.TRAINER_WORKERS, lane=timeline.trainer_lane()):
+            _wait_for_checkpoint_saving(self)
             masters = _fp32_masters_of(self)
             if masters is not None:
                 if self._is_offload_param:

@@ -16,7 +16,13 @@ import torch
 from torch.distributed.tensor import DTensor
 
 from verl.trainer.config import CheckpointConfig
-from verl.utils.tensor import tensordict_utils as tu
+
+try:
+    from verl.utils.tensor import tensordict_utils as tu
+except ModuleNotFoundError as exc:
+    if exc.name != "verl.utils.tensor":
+        raise
+    from verl.utils import tensordict_utils as tu
 from verl.workers.config import HFModelConfig, TorchtitanOptimizerConfig
 from verl.workers.engine.base import EngineRegistry
 from verl.workers.engine.torchtitan import transformer_impl as titan_impl

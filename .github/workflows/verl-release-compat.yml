@@ -178,10 +178,59 @@ jobs:
           echo "The exact upstream verl commit did not pass the compatibility gate." >&2
           exit 1
 
-  publish:
+  neuron_check:
     needs: check_release
     if: >-
+      always() &&
+      needs.check_release.outputs.upstream_sha != '' &&
+      needs.check_release.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      REQUIRE_NEURON_ENGINE_IMPORT: '1'
+      TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
+      VERL_USE_EXTERNAL_PLUGINS: none
+    steps:
+      - name: Check out plugin revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.check_release.outputs.base_sha }}
+          persist-credentials: false
+
+      - name: Check out the exact upstream verl commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: verl-project/verl
+          ref: ${{ needs.check_release.outputs.upstream_sha }}
+          path: .upstream/verl
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install real Neuron TorchTitan dependencies and run tests
+        run: |
+          set -euo pipefail
+          SHA=$(python -c 'import json; print(json.load(open("compat/neuron.json"))["torchtitan_neuron_commit"])')
+          git init .upstream/torchtitan-neuron
+          git -C .upstream/torchtitan-neuron fetch --depth=1 https://github.com/aws-neuron/torchtitan-neuron.git "$SHA"
+          git -C .upstream/torchtitan-neuron checkout --detach FETCH_HEAD
+          python scripts/accelerators/neuron/patch_verl_scheduler.py .upstream/verl
+          python -m pip install --upgrade pip
+          python -m pip install 'torch==2.13.0' --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -e '.upstream/verl[verl-core]' -e .upstream/torchtitan-neuron -e '.[dev]' einops 'triton==3.8.0'
+          python -m pytest -q tests/accelerators/neuron/test_installed_stack.py tests/accelerators/neuron/test_engine.py
+
+  publish:
+    needs: [check_release, neuron_check]
+    if: >-
       needs.check_release.result == 'success' &&
+      needs.neuron_check.result == 'success' &&
       needs.check_release.outputs.changed == 'true' &&
       needs.check_release.outputs.status == 'compatible' &&
       github.ref == 'refs/heads/main' &&
@@ -430,11 +479,12 @@ jobs:
           done
 
   report:
-    needs: [check_release, publish]
+    needs: [check_release, neuron_check, publish]
     if: >-
       always() && github.ref == 'refs/heads/main' &&
       (github.event_name != 'workflow_dispatch' || !inputs.dry_run) &&
       (needs.check_release.result != 'success' ||
+       needs.neuron_check.result != 'success' ||
        (needs.check_release.outputs.changed == 'true' && needs.publish.result != 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -448,6 +498,7 @@ jobs:
           CHECK_RESULT: ${{ needs.check_release.result }}
           GH_TOKEN: ${{ github.token }}
           INSTALL_OUTCOME: ${{ needs.check_release.outputs.install_outcome }}
+          NEURON_RESULT: ${{ needs.neuron_check.result }}
           PUBLISH_RESULT: ${{ needs.publish.result }}
           STATUS: ${{ needs.check_release.outputs.status }}
           TAG: ${{ needs.check_release.outputs.tag }}
@@ -456,7 +507,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ("$STATUS" == "incompatible" || "$STATUS" == "install_failed") && -n "$TAG" ]]; then
+          if [[ ("$STATUS" == "incompatible" || "$STATUS" == "install_failed" || "$NEURON_RESULT" == "failure") && -n "$TAG" ]]; then
             title="[compat] verl main requires review"
           else
             title="[compat] verl main monitor failed"
@@ -472,6 +523,7 @@ jobs:
             echo "- Monitor job: \`${CHECK_RESULT:-unknown}\`"
             echo "- Installation: \`${INSTALL_OUTCOME:-unknown}\`"
             echo "- Compatibility checks: \`${TEST_OUTCOME:-unknown}\`"
+            echo "- Neuron real-dependency check: \`${NEURON_RESULT:-skipped}\`"
             echo "- Result: \`${STATUS:-unknown}\`"
             echo "- PR publication: \`${PUBLISH_RESULT:-skipped}\`"
             echo "- Diagnostics: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

@@ -547,3 +547,51 @@ def test_ep_overflow_and_roe_options_and_legacy_env(monkeypatch, caplog):
     assert legacy.ep_roe_reduce_block_size == 896
     assert "VERL_TPU_EP_OVERFLOW_MODE='chunked'" in caplog.text
     assert "is deprecated" in caplog.text
+
+
+def test_graph_trainer_shape_buckets_parsing_and_validation() -> None:
+    parsed_str = tpu_options.get_tpu_engine_options(
+        SimpleNamespace(engine_kwargs={"tpu": {"graph_trainer_shape_buckets": "8192,4096,8192"}})
+    )
+    assert parsed_str.graph_trainer_shape_buckets == (4096, 8192)
+
+    parsed_list = tpu_options.get_tpu_engine_options(
+        SimpleNamespace(engine_kwargs={"tpu": {"graph_trainer_shape_buckets": [6144, 4096]}})
+    )
+    assert parsed_list.graph_trainer_shape_buckets == (4096, 6144)
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        tpu_options.get_tpu_engine_options(
+            SimpleNamespace(
+                engine_kwargs={
+                    "tpu": {
+                        "static_micro_batch_len": 4096,
+                        "graph_trainer_shape_buckets": "4096,8192",
+                    }
+                }
+            )
+        )
+
+    with pytest.raises(ValueError, match="divisible by gdn_auto_row_slot_len"):
+        tpu_options.get_tpu_engine_options(
+            SimpleNamespace(
+                engine_kwargs={
+                    "tpu": {
+                        "gdn_auto_row_slot_len": 256,
+                        "graph_trainer_shape_buckets": "512,700",
+                    }
+                }
+            )
+        )
+
+    valid_gdn = tpu_options.get_tpu_engine_options(
+        SimpleNamespace(
+            engine_kwargs={
+                "tpu": {
+                    "gdn_auto_row_slot_len": 256,
+                    "graph_trainer_shape_buckets": "512,1024",
+                }
+            }
+        )
+    )
+    assert valid_gdn.graph_trainer_shape_buckets == (512, 1024)

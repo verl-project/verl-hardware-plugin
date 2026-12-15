@@ -10,7 +10,7 @@ import logging
 import os
 import re
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -301,6 +301,34 @@ def load_weights_on_worker(
     return total_keys
 
 
+def fetch_published_weights(step_key: int) -> Any | None:
+    """The packed state dict published in ``RayWeightRegistry`` under ``step_key``, or ``None``."""
+    if not ray.is_initialized():
+        # vLLM's mp workers are not Ray processes: join the node's Ray cluster to read the object store.
+        ray.init(address="auto", log_to_driver=False)
+    registry = ray.get_actor(RAY_WEIGHT_REGISTRY_ACTOR_NAME, namespace=RAY_WEIGHT_REGISTRY_NAMESPACE)
+    ref = ray.get(registry.get_weights.remote(step_key))
+    if ref is None:
+        return None
+    if isinstance(ref, list) and len(ref) == 1:
+        ref = ref[0]
+    return ray.get(ref) if isinstance(ref, ray.ObjectRef) else ref
+
+
+def iter_published_tensors(state_dict: dict[str, Any]) -> Iterator[tuple[str, torch.Tensor]]:
+    """Yields ``(clean HF name, CPU tensor view)`` from a ``pack_weights_to_grouped_dict`` payload."""
+    grouped = state_dict["grouped"] if "grouped" in state_dict else {"all": state_dict}
+    for group in grouped.values():
+        for dtype, flat in group["flat_tensors"].items():
+            flat_t = torch.from_numpy(flat) if isinstance(flat, np.ndarray) else flat
+            if dtype == torch.bfloat16 and flat_t.dtype == torch.int16:
+                flat_t = flat_t.view(torch.bfloat16)
+            offset = 0
+            for name, shape, numel in group["metadata"][dtype]:
+                yield get_clean_name(name), flat_t[offset : offset + numel].view(shape)
+                offset += numel
+
+
 def load_weights_from_ray_registry(self: Any, step_key: int) -> int:
     """vLLM TPUWorker RPC entrypoint that pulls ``step_key`` weights from ``RayWeightRegistry`` via host mmap."""
     rank_val = getattr(
@@ -331,17 +359,9 @@ def load_weights_from_ray_registry(self: Any, step_key: int) -> int:
                     except OSError:
                         pass
 
-            if not ray.is_initialized():
-                # vLLM's mp workers are not Ray processes: join the node's Ray cluster to read the object store.
-                ray.init(address="auto", log_to_driver=False)
-            registry = ray.get_actor(RAY_WEIGHT_REGISTRY_ACTOR_NAME, namespace=RAY_WEIGHT_REGISTRY_NAMESPACE)
-            state_dict_ref = ray.get(registry.get_weights.remote(step_key))
-            if state_dict_ref is None:
+            state_dict_data = fetch_published_weights(step_key)
+            if state_dict_data is None:
                 return 0
-
-            if isinstance(state_dict_ref, list) and len(state_dict_ref) == 1:
-                state_dict_ref = state_dict_ref[0]
-            state_dict_data = ray.get(state_dict_ref) if isinstance(state_dict_ref, ray.ObjectRef) else state_dict_ref
 
             if isinstance(state_dict_data, dict) and "grouped" in state_dict_data:
                 for group_sd in state_dict_data["grouped"].values():

@@ -39,7 +39,7 @@ import dataclasses
 import logging
 import math
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -70,6 +70,30 @@ def _to_plain_dict(value: Any) -> Any:
     if isinstance(value, list | tuple | set):
         return [_to_plain_dict(v) for v in value]
     return value
+
+
+class _IntTuple:
+    """Parses a comma-separated string or iterable of positive integers into a sorted unique tuple."""
+
+    @staticmethod
+    def parse(value: Any) -> tuple[int, ...]:
+        if isinstance(value, str):
+            parts = [p.strip() for p in value.replace(" ", ",").split(",") if p.strip()]
+        elif isinstance(value, Iterable) and not isinstance(value, Mapping | bytes | bytearray):
+            parts = list(value)
+        else:
+            raise ValueError(value)
+        if not parts:
+            raise ValueError(value)
+        parsed: list[int] = []
+        for item in parts:
+            if isinstance(item, bool):
+                raise ValueError(value)
+            n = int(item)
+            if n <= 0:
+                raise ValueError(value)
+            parsed.append(n)
+        return tuple(sorted(set(parsed)))
 
 
 def _parse(name: str, kind: type, value: Any, source: str, label: str = "TPU") -> Any:
@@ -348,11 +372,15 @@ class TPUEngineOptions:
         trainer_mode: How the actor's training step runs: ``eager_blocks`` (default: TorchTitan ``Trainer``,
             per-TransformerBlock ``torch.compile`` and eager loss / backward) or ``graph_trainer`` (TorchTitan's
             ``TpuGraphTrainer`` traces forward + RL loss + backward of a micro-batch into one graph and compiles it
-            whole, see ``engines/graph_trainer_mode.py``). ``graph_trainer`` needs ``use_simple_fsdp`` and
-            ``static_micro_batch_len`` (one traced shape for every micro-batch) and trains actors only.
+            whole, see ``engines/graph_trainer_mode.py``). ``graph_trainer`` needs ``use_simple_fsdp`` and either
+            ``static_micro_batch_len`` or ``graph_trainer_shape_buckets`` and trains actors only.
         graph_trainer: Settings passed straight to TorchTitan's ``TpuGraphTrainerCompileConfig(**cfg)``
             (e.g. ``memory_policy``, ``save_regions``, ``fsdp_barrier_policy``, ``graph_split``).
             Ignored when ``trainer_mode`` is not ``graph_trainer``.
+        graph_trainer_shape_buckets: Multi-shape token buckets (comma-separated string or sequence of positive ints,
+            e.g. ``4096,6144,8192``) for ``trainer_mode=graph_trainer`` (requires TorchTitan ``max_traced_shapes``).
+            Each micro-batch is padded across ranks to the smallest bucket >= its token count instead of always
+            padding to one ``static_micro_batch_len``. Mutually exclusive with ``static_micro_batch_len``.
         kda_document_budget: ``trainer_mode=graph_trainer`` with ``kda``: the Tokamax KDA ``max_num_segments`` (packed
             documents per micro-batch + 1) pinned for the run (default: the first step's count + 1). With
             ``gdn_fused_chunk_size`` the fused op keeps every document apart: the budget then only applies to inputs
@@ -362,6 +390,11 @@ class TPUEngineOptions:
             trace and compile the training step on a synthetic micro-batch right after the initial weight sync, while
             the first rollout batch is generated, instead of in the first ``update_actor`` (default: ``False``; see
             ``engines/train_step_precompile.py``). Workers that host a rollout engine skip it.
+        checkpoint_async_mode: TorchTitan DCP ``checkpoint.async_mode`` on the trainer (``"disabled"``, ``"async"``,
+            or ``"async_with_pinned_mem"``). ``"async"`` blocks on device-to-host staging and runs disk writes in the
+            background; ``"async_with_pinned_mem"`` (zero-overhead) overlaps both staging and disk writes with the next
+            training step, waiting for staging before ``optimizer_step`` and before any CPU offload. When unset, falls
+            back to ``VERL_TORCHTITAN_ASYNC_CHECKPOINT`` and ``checkpoint.async_save``.
     """
 
     use_splash_attention: Optional[bool] = None
@@ -419,8 +452,10 @@ class TPUEngineOptions:
     frozen_param_regex: Optional[str] = None
     trainer_mode: Optional[str] = None
     graph_trainer: Optional[dict[str, Any]] = None
+    graph_trainer_shape_buckets: Optional[tuple[int, ...]] = None
     kda_document_budget: Optional[int] = None
     precompile_train_step: Optional[bool] = None
+    checkpoint_async_mode: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.static_micro_batch_num_seqs is not None and (
@@ -512,8 +547,10 @@ _ENGINE_KINDS: dict[str, Any] = {
     "frozen_param_regex": str,
     "trainer_mode": str,
     "graph_trainer": dict,
+    "graph_trainer_shape_buckets": _IntTuple,
     "kda_document_budget": int,
     "precompile_train_step": bool,
+    "checkpoint_async_mode": str,
 }
 assert set(_ENGINE_KINDS) == {f.name for f in dataclasses.fields(TPUEngineOptions)}
 
@@ -523,6 +560,7 @@ _ENGINE_CHOICES: dict[str, tuple[str, ...]] = {
     "context_parallel_gdn_strategy": ("all_to_all", "allgather_reducescatter"),
     "context_parallel_gdn_reduce_dtype": ("float32", "bfloat16"),
     "ep_transport": ("auto", "ring_of_experts", "ragged_all_to_all"),
+    "checkpoint_async_mode": ("disabled", "async", "async_with_pinned_mem"),
     "ep_overflow_mode": ("drop", "chunked"),
 }
 
@@ -627,6 +665,12 @@ def get_tpu_engine_options(engine_config: Any) -> TPUEngineOptions:
         raise ValueError(
             f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.gdn_auto_row_slot_len and gdn_row_slot_len are mutually exclusive"
         )
+    shape_buckets = values.get("graph_trainer_shape_buckets")
+    if shape_buckets is not None and values.get("static_micro_batch_len") is not None:
+        raise ValueError(
+            f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.static_micro_batch_len and "
+            "graph_trainer_shape_buckets are mutually exclusive"
+        )
     auto_slot_len = values.get("gdn_auto_row_slot_len")
     if auto_slot_len:
         for static_key in ("static_micro_batch_len", "static_log_prob_micro_batch_len"):
@@ -636,6 +680,13 @@ def get_tpu_engine_options(engine_config: Any) -> TPUEngineOptions:
                     f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.{static_key} ({static_val}) must be >= "
                     f"gdn_auto_row_slot_len ({auto_slot_len}) and divisible by gdn_auto_row_slot_len"
                 )
+        if shape_buckets is not None:
+            for bucket in shape_buckets:
+                if bucket < auto_slot_len or bucket % auto_slot_len != 0:
+                    raise ValueError(
+                        f"engine_kwargs.{TPU_ENGINE_KWARGS_KEY}.graph_trainer_shape_buckets entry ({bucket}) must be "
+                        f">= gdn_auto_row_slot_len ({auto_slot_len}) and divisible by gdn_auto_row_slot_len"
+                    )
     for positive_key in ("ep_token_chunks", "ep_max_inflight_chunks", "ep_roe_reduce_block_size"):
         if values.get(positive_key) is not None and values[positive_key] < 1:
             raise ValueError(

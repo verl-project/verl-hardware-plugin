@@ -1,6 +1,7 @@
 # Run verl on AWS Trainium
 
-This experimental backend runs **verl 0.9.1** with native Neuron TorchTitan
+This experimental backend targets **verl v0.10.0 and the Neuron SDK 2.34 release sources**
+(see [`compat/neuron.json`](../../../compat/neuron.json)) with native Neuron TorchTitan
 training and vLLM-Neuron rollout, with token sampling on CPU. This guide covers
 environment setup and a small GRPO example using Qwen3-0.6B and GSM8K on one
 Trainium2 host.
@@ -9,9 +10,10 @@ Trainium2 host.
 
 ### Prepare the host
 
-Start with an idle **Ubuntu 26.04 Trainium2 host** with EFA enabled. The pinned
-TorchNeuron binary requires GLIBC 2.43. Run these commands on the host to install
-the system dependencies:
+Start with an idle **Ubuntu 26.04 Trainium2 host** with EFA enabled. Use the SDK
+2.34 driver, runtime, and collectives below; the complete updated combination has
+not yet been hardware-validated. Run these commands on the host to install the
+system dependencies:
 
 ```bash
 sudo apt-get update
@@ -29,10 +31,10 @@ echo "deb [signed-by=/usr/share/keyrings/aws-neuron.gpg] https://apt.repos.neuro
   | sudo tee /etc/apt/sources.list.d/neuron.list
 sudo apt-get update
 sudo apt-get install -y \
-  aws-neuronx-dkms=2.31.7.0 \
-  aws-neuronx-runtime-lib=2.35.30.0-d2725ccb8 \
-  aws-neuronx-collectives=2.35.43.0-354ad3064 \
-  aws-neuronx-tools
+  aws-neuronx-dkms=2.32.6.0 \
+  aws-neuronx-runtime-lib=2.36.8.0-bc66b3e06 \
+  aws-neuronx-collectives=2.36.0.0-b015ace79 \
+  aws-neuronx-tools=2.34.29.0-c71b80fa5
 
 # EFA 1.51.0 supplies libfabric 2.7.0amzn2.0 and the EFA kernel driver.
 curl -fsSL https://efa-installer.amazonaws.com/aws-efa-installer-1.51.0.tar.gz \
@@ -60,7 +62,7 @@ cat /sys/module/neuron/version
 /opt/amazon/efa/bin/fi_info -p efa
 ```
 
-The version checks should report Neuron driver `2.31.7.0` and libfabric
+The version checks should report Neuron driver `2.32.6.0` and libfabric
 `2.7.0amzn2.0`, and `fi_info -p efa` should list an EFA provider. If an older
 Neuron driver is still loaded after installation, reboot the host before
 continuing.
@@ -69,7 +71,57 @@ continuing.
 
 The [setup script](../../../scripts/accelerators/neuron/setup_neuron_public.sh)
 creates one virtual environment with Python 3.12.13, PyTorch 2.13.0 (CPU wheel),
-verl 0.9.1, Neuron TorchTitan, and vLLM-Neuron. All workers use this environment.
+the fixed verl commit, Neuron TorchTitan, and vLLM-Neuron. All workers use this environment.
+
+### Source compatibility baseline
+
+`compat/neuron.json` records release names and their immutable source revisions:
+
+| Component | Release | Source commit |
+| --- | --- | --- |
+| verl | `v0.10.0` | `769b3e600203af5257caad7b7cdb4588b75e4e2e` |
+| TorchTitan-Neuron | `release-2.34.0` (`0.2.2+neuron.2`) | `42818009f16592c758f4b55cd3e5681912674470` |
+| vLLM-Neuron | `v0.32.0.1.3.0` | `a715d4a934a910f5b16f18bb44d58eb4d22e64f5` |
+
+The installer uses the SDK 2.34 Python 3.12 wheel builds:
+
+| Dependency | Version |
+| --- | --- |
+| PyTorch | `2.13.0+cpu` |
+| torch-neuronx | `2.13.3.1.53673+12cb4e6` |
+| libtorch-neuronx-lite | `2.13.0.1.0.4452+284c23a0` |
+| neuronx-cc | `2.29.16866.0+afdc7c06` |
+| NKI | `0.8.0+44686950052.g5b291982` |
+| vLLM / TorchXLA / TorchVision | `0.32.0` / `2.13.0` / `0.28.0+cpu` |
+| Transformers | `5.16.1` |
+
+The [official SDK manifest](https://github.com/aws-neuron/aws-neuron-sdk/blob/master/src/helperscripts/n2-manifest.json)
+provides both PyTorch 2.13 and 2.14 TorchNeuron families. This single-environment
+candidate uses 2.13 because vLLM 0.32 and the matching lite runtime require it.
+TorchTitan-Neuron's release notes advertise PyTorch 2.14: compatibility of its
+released source with this combined 2.13 environment must be established by the
+mandatory import/CPU checks and a renewed Trainium smoke run, not assumed from
+the release labels. If it requires 2.14-only functionality, trainer and rollout
+will need separate environments. The installer applies a narrow, fail-closed
+scheduler import adaptation to a separate verl install tree; source checkouts
+remain pristine.
+
+
+The existing **Tests** (`neuron-engine-import`) and daily **verl Main
+Compatibility** (`neuron_check`) workflows install these real CPU dependencies
+and run `tests/accelerators/neuron/test_installed_stack.py` plus
+`tests/accelerators/neuron/test_engine.py` with `REQUIRE_NEURON_ENGINE_IMPORT=1`.
+A failed import fails the job instead of skipping engine tests. No separate
+workflow file is added.
+
+Advance these pins through reviewed PRs after the import and CPU engine tests
+pass. A candidate passing CPU CI is not hardware certification: rerun the
+Trainium smoke example, weight synchronization, and checkpoint save/restore
+before calling a new combination hardware-validated. The original public
+hardware recipe used verl 0.9.1; the SDK 2.34 release combination requires renewed
+hardware validation. Keep the previous environment for rollback. Do not install
+floating `main` in production or automatically promote the daily tracking job.
+
 
 Run the following from the plugin checkout. Set `PUBLIC_ENV_ROOT` to an absolute,
 writable path with room for the environment, model weights, and compiler caches.
@@ -103,7 +155,9 @@ use their defaults, with NKI binaries stored in `$PUBLIC_ENV_ROOT/nki-cache`.
 
 This example uses **four logical NeuronCores**: two for the actor and frozen
 reference, and two for one rollout replica. Both use tensor parallelism of two.
-On Trainium2, the launcher defaults to `NEURON_LOGICAL_NC_CONFIG=2`.
+On Trainium2, the launcher defaults to `NEURON_LOGICAL_NC_CONFIG=2`. Keep this
+setting explicit when using vLLM-Neuron 0.32: its new default is LNC 1, which has
+half the HBM per logical core and can require a different TP degree.
 The verl fields named `n_gpus_per_node` count NeuronCores in this backend.
 
 The run uses four prompts per step, two responses per prompt, and two training
@@ -125,7 +179,7 @@ mkdir -p "$DATA_DIR" "$CONFIG_PATH"
 
 hf download Qwen/Qwen3-0.6B --local-dir "$MODEL_DIR"
 curl -fsSL \
-  https://raw.githubusercontent.com/verl-project/verl/1876b06d0a3e4e71e06230be10af14492ca8a75b/examples/data_preprocess/gsm8k.py \
+  https://raw.githubusercontent.com/verl-project/verl/769b3e600203af5257caad7b7cdb4588b75e4e2e/examples/data_preprocess/gsm8k.py \
   -o "$NEURON_EXAMPLE_DIR/prepare_gsm8k.py"
 python "$NEURON_EXAMPLE_DIR/prepare_gsm8k.py" \
   --local_save_dir "$DATA_DIR"

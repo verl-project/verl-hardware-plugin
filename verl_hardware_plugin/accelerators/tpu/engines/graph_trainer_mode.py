@@ -11,9 +11,9 @@ backward), the TPU pass pipeline (memory policy / remat, FSDP schedule) runs on 
 ``StaticCompiler`` compiles it whole. Every later micro-batch reuses that executable. The HF load, SimpleFSDP, the
 optimizer, LR scheduler, chunked optimizer step, grad clipping and the tpu-sync weight export are unchanged.
 
-* Actor training only. ``old_log_probs`` must come from the rollout (``rollout_correction.bypass_mode=True``) and the
-  KL loss must be off, so no forward-only pass runs: ``forward_only`` / ``infer_batch`` raises (TODO-3), and so does a
-  reference (``forward_only``) engine configured with this mode.
+* Actor training, plus forward-only passes through TorchTitan's traced forward step (``TpuGraphTrainer.forward_step``):
+  the actor's old log-probs when ``rollout_correction.bypass_mode`` is off, and a reference (``forward_only``) engine's
+  log-probs for the KL loss. The KL term (``use_kl_loss``) is traced into the policy loss (``GraphPolicyLoss``).
 * Policy loss: verl's vanilla dual-clip PPO (``loss_mode=vanilla``, or ``bypass_mode`` with ``loss_type=ppo_clip``),
   ``bypass_mode`` REINFORCE (with optional ``rollout_is`` / ``rollout_rs``), ``token-mean`` aggregation, and no entropy
   term. The PPO branch traces verl's own ``core_algos.compute_policy_loss_vanilla`` (with ``metrics_as_tensors=True``);
@@ -22,7 +22,8 @@ optimizer, LR scheduler, chunked optimizer step, grad clipping and the tpu-sync 
 * Several micro-batches per mini-batch: ``TpuGraphTrainer`` adds each micro-batch's gradients to ``param.grad``.
   Every micro-batch loss is normalized by the mini-batch's global token count, as in the eager engine, so the sum is
   the mini-batch's token mean.
-* One sequence shape (``static_micro_batch_len``), traced once (TODO-2: cache one graph per bucket length).
+* Static sequence shapes: one (``static_micro_batch_len``), or one traced graph per ``graph_trainer_shape_buckets``
+  length (TorchTitan caches up to ``compile.max_traced_shapes`` graphs).
 
 Loss scaling: verl's ``token-mean`` loss is ``sum(pg * mask) / global_tokens * dp_size`` and the eager engine scales
 it by ``1 / dp_size`` before ``backward()`` because SimpleFSDP's reduce-scatter sums gradients. The graph loss is
@@ -37,6 +38,7 @@ import inspect
 import logging
 import math
 import os
+from collections.abc import Sequence
 from typing import Any, Callable, Optional
 
 import torch
@@ -55,11 +57,12 @@ TPU_COMPILE_MODE = "aot_fx_trace"
 # Static sequence-count grid for traced sequence-level rollout correction (rollout_rs / sequence rollout_is).
 MAX_PACKED_SEQS = 128
 
-_TODO_2 = "graph_trainer mode traces one sequence shape and cannot retrace (TODO-2: one traced graph per bucket length)"
 _TODO_3 = (
-    "graph_trainer mode has no forward-only path yet (TODO-3): run with algorithm.rollout_correction.bypass_mode=True "
-    "(old_log_probs = rollout log-probs) and the KL loss off, and keep trainer_mode=eager_blocks on the reference model"
+    "graph_trainer mode needs TorchTitan's traced forward-only step (TpuGraphTrainer.forward_step) for forward-only "
+    "passes (old log-probs without bypass_mode, reference log-probs for the KL loss)"
 )
+# kl_loss_type values verl's kl_penalty computes per token from log-probs alone ("full" needs the logits).
+_TRACED_KL_TYPES = ("kl", "k1", "abs", "mse", "k2", "low_var_kl", "k3")
 
 
 def is_graph_trainer_mode(options: TPUEngineOptions) -> bool:
@@ -72,10 +75,53 @@ def forward_only_error() -> NotImplementedError:
 
 
 def shape_change_error(traced_len: int, padded_len: int) -> RuntimeError:
+    """Single static shape mode: a micro-batch's packed length differs from the one length traced."""
     return RuntimeError(
-        f"{_TODO_2}: traced with {traced_len} packed tokens, got {padded_len}. Raise "
-        "engine_kwargs.tpu.static_micro_batch_len to at least the largest micro-batch (e.g. ppo_max_token_len_per_gpu)."
+        f"trainer_mode=graph_trainer: traced with {traced_len} packed tokens, got {padded_len}. Raise "
+        "engine_kwargs.tpu.static_micro_batch_len or configure engine_kwargs.tpu.graph_trainer_shape_buckets."
     )
+
+
+def forward_only_length_error(allowed_lens: Sequence[int], padded_len: int) -> RuntimeError:
+    """A forward-only micro-batch's packed length is not one of ``resolve_forward_shape_buckets``."""
+    return RuntimeError(
+        f"trainer_mode=graph_trainer forward-only pass: micro-batch padded to {padded_len} packed tokens, which is "
+        f"not one of its lengths {sorted(int(n) for n in allowed_lens)} (engine_kwargs.tpu."
+        "static_log_prob_micro_batch_len, else graph_trainer_shape_buckets / static_micro_batch_len)."
+    )
+
+
+def unexpected_bucket_error(allowed_buckets: Sequence[int], full_padded_len: int) -> RuntimeError:
+    """Shape bucket mode: a micro-batch's full (all CP ranks) packed length is not a configured bucket."""
+    return RuntimeError(
+        f"trainer_mode=graph_trainer: micro-batch padded to {full_padded_len} packed tokens, which is not one of "
+        f"engine_kwargs.tpu.graph_trainer_shape_buckets={sorted(int(b) for b in allowed_buckets)}; every "
+        "micro-batch should be padded up to a configured bucket."
+    )
+
+
+def bin_slot_len_from_env() -> int:
+    """Row length of fixed-slot bin packing (``VERL_TPU_BIN_SLOT_LEN``), 0 when unset."""
+    return int(os.environ.get("VERL_TPU_BIN_SLOT_LEN", "0") or 0)
+
+
+def resolve_shape_buckets(options: TPUEngineOptions) -> tuple[int, ...]:
+    """Ordered unique static packed-token buckets configured for ``trainer_mode=graph_trainer``."""
+    if options.graph_trainer_shape_buckets:
+        return tuple(sorted(set(int(b) for b in options.graph_trainer_shape_buckets)))
+    if options.static_micro_batch_len:
+        return (int(options.static_micro_batch_len),)
+    return ()
+
+
+def resolve_forward_shape_buckets(options: TPUEngineOptions) -> tuple[int, ...]:
+    """Packed-token lengths of the forward-only (log-prob) micro-batches in ``trainer_mode=graph_trainer``.
+
+    ``static_log_prob_micro_batch_len`` when set, else the training buckets.
+    """
+    if options.static_log_prob_micro_batch_len:
+        return (int(options.static_log_prob_micro_batch_len),)
+    return resolve_shape_buckets(options)
 
 
 def validate_graph_trainer_engine(
@@ -83,21 +129,19 @@ def validate_graph_trainer_engine(
 ) -> None:
     """Raises ``ValueError`` listing every setting Phase 1 of ``trainer_mode=graph_trainer`` does not support."""
     # TODO: drop checks here as follow-ups land:
-    # - forward_only (TODO-3): once TorchTitan's graph trainer can trace a forward-only log-prob step.
-    # - static_micro_batch_len (TODO-2): once the traced step is cached per sequence shape (TorchTitan / plugin).
     # - pipeline / context / tensor parallel sizes: once the graph-trainer path supports and is validated with them.
     # - gdn_row_slot_len: once the traced step restores the packed token order (gdn_contig_src) before the LM head
     #   and traces with the shim row length set to the slot length (see _packed_stream_as_one_row).
     # use_simple_fsdp and param_offload stay: the graph trainer shards with SimpleFSDP and holds the live parameters.
+    # forward_only engines (the reference model) run TpuGraphTrainer.forward_step only.
     errors = []
-    if getattr(engine_config, "forward_only", False):
-        errors.append(f"it trains actors only, but this engine is forward_only ({_TODO_3})")
     if not use_simple_fsdp:
         errors.append(
             "it needs engine_kwargs.tpu.use_simple_fsdp=True (TorchTitan's graph trainer shards with SimpleFSDP)"
         )
-    if not options.static_micro_batch_len:
-        errors.append(f"it needs engine_kwargs.tpu.static_micro_batch_len ({_TODO_2})")
+    buckets = resolve_shape_buckets(options)
+    if not buckets:
+        errors.append("it needs engine_kwargs.tpu.static_micro_batch_len or graph_trainer_shape_buckets")
     if options.use_fused_linear_cross_entropy is False:
         errors.append(
             "it needs engine_kwargs.tpu.use_fused_linear_cross_entropy=True (the non-fused log-prob path "
@@ -123,12 +167,18 @@ def validate_graph_trainer_engine(
             errors.append("precompile_train_step with the Tokamax KDA kernels needs kda_document_budget")
         if (options.graph_trainer or {}).get("optimizer_compile") == "in_graph":
             errors.append("precompile_train_step does not support graph_trainer.optimizer_compile='in_graph'")
-    if options.gdn_row_slot_len and options.static_micro_batch_len:
-        if int(options.static_micro_batch_len) % int(options.gdn_row_slot_len) != 0:
-            errors.append(
-                f"static_micro_batch_len={options.static_micro_batch_len} must be a multiple of "
-                f"gdn_row_slot_len={options.gdn_row_slot_len}"
-            )
+    if options.gdn_row_slot_len and buckets:
+        slot = int(options.gdn_row_slot_len)
+        for bucket in buckets:
+            if bucket % slot != 0:
+                errors.append(f"static shape ({bucket}) must be a multiple of gdn_row_slot_len={slot}")
+    bin_slot = bin_slot_len_from_env()
+    if bin_slot and buckets:
+        # Every micro-batch must split into whole bin_slot rows: a length that does not is left unpermuted, but the
+        # trainer would still run it with the bin_slot row length.
+        for bucket in buckets:
+            if bucket % bin_slot != 0:
+                errors.append(f"static shape ({bucket}) must be a multiple of VERL_TPU_BIN_SLOT_LEN={bin_slot}")
     if errors:
         raise ValueError("engine_kwargs.tpu.trainer_mode=graph_trainer: " + "; ".join(errors))
 
@@ -264,6 +314,20 @@ def build_graph_trainer_config(
     if (ep_degree > 1 or (cp_degree > 1 and cp_strategy == "all_gather")) and gs_enabled and not user_set_bwd_part:
         compile_kwargs["graph_split"].backward_partition_mode = "by_layer"
 
+    buckets = resolve_shape_buckets(options)
+    # One traced graph per bucket, plus the forward-only (log-prob) graphs, which are separate cache entries.
+    # Bin-slot packing (VERL_TPU_BIN_SLOT_LEN) runs every micro-batch at the one configured row length, so it adds
+    # no graphs per bucket; gdn_auto_row_slot_len, whose micro-batches can take three row layouts, is rejected in
+    # graph mode.
+    needed_shapes = max(1, len(buckets)) + len(resolve_forward_shape_buckets(options))
+    compile_fields = {f.name for f in dataclasses.fields(TpuGraphTrainerCompileConfig)}
+    if "max_traced_shapes" in compile_fields:
+        compile_kwargs.setdefault("max_traced_shapes", needed_shapes)
+    elif len(buckets) > 1 or int(compile_kwargs.get("max_traced_shapes", 1)) > 1:
+        raise RuntimeError(
+            "graph_trainer_shape_buckets requires TorchTitan with TpuGraphTrainerCompileConfig.max_traced_shapes"
+        )
+
     # bld_block_layout=False keeps packed [T, D] inputs for the plugin's Splash / varlen attention modules, as in
     # eager_blocks mode.
     tpu_config = TPUConfig(use_simple_fsdp=True, bld_block_layout=False)
@@ -309,15 +373,29 @@ def build_rl_graph_trainer(config: Any, *, row_slot_len: int | None = None) -> A
         def __init__(self, cfg: Any) -> None:
             super().__init__(cfg)
             self.active_slot_len: int | None = shim_len
-            self._slot_cache: dict[int | None, tuple[Any, Any]] = {}
+            self._uses_native_trace_cache = callable(getattr(super(), "_trace_cache_key", None))
+            if not self._uses_native_trace_cache:
+                self._slot_cache: dict[int | None, tuple[Any, Any]] = {}
+
+        def _trace_cache_key(self, *args: Any, **kwargs: Any) -> Any:
+            return (self.active_slot_len, super()._trace_cache_key(*args, **kwargs))
 
         def _make_fx_forward_backward_step(self, *args: Any, **kwargs: Any) -> torch.Tensor:
             cur_slot = self.active_slot_len
+            if self._uses_native_trace_cache:
+                with _packed_stream_as_one_row(cur_slot):
+                    return super()._make_fx_forward_backward_step(*args, **kwargs)
             self._traced_step, self._graph_runner = self._slot_cache.get(cur_slot, (None, None))
             with _packed_stream_as_one_row(cur_slot):
                 out = super()._make_fx_forward_backward_step(*args, **kwargs)
             self._slot_cache[cur_slot] = (self._traced_step, self._graph_runner)
             return out
+
+        def _make_fx_forward_step(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+            # The forward-only step (old / reference log-probs) runs with the same row layout as the training step,
+            # so a GatedDeltaNet resets at the same bin / document boundaries; its cache key already holds the slot.
+            with _packed_stream_as_one_row(self.active_slot_len):
+                return super()._make_fx_forward_step(*args, **kwargs)
 
     return _RLTpuGraphTrainer(config)
 
@@ -430,6 +508,10 @@ class GraphPolicyLossConfig:
     rollout_is_lower: float | None = None
     rollout_is_upper: float = 2.0
     rollout_rs_specs: tuple[tuple[str, float | None, float], ...] = ()
+    # verl's KL loss (actor.use_kl_loss): + kl_loss_coef * token-mean(kl_penalty(log_prob, ref_log_prob)).
+    use_kl_loss: bool = False
+    kl_loss_coef: float = 0.0
+    kl_loss_type: str = "low_var_kl"
     global_batch_info: dict[str, Any] = dataclasses.field(default_factory=dict, compare=False, repr=False)
 
     @property
@@ -504,8 +586,11 @@ class GraphPolicyLossConfig:
             errors.append(f"policy_loss.loss_mode={loss_mode!r} (only vanilla and bypass_mode)")
         if _config_get(config, "loss_agg_mode", "token-mean") != "token-mean":
             errors.append(f"loss_agg_mode={_config_get(config, 'loss_agg_mode')!r} (only token-mean)")
-        if _config_get(config, "use_kl_loss", False):
-            errors.append(f"use_kl_loss=True ({_TODO_3})")
+        use_kl_loss = bool(_config_get(config, "use_kl_loss", False))
+        kl_loss_type = str(_config_get(config, "kl_loss_type", "low_var_kl") or "low_var_kl")
+        kl_loss_coef = float(_config_get(config, "kl_loss_coef", 0.0) or 0.0)
+        if use_kl_loss and kl_loss_type.rstrip("+") not in _TRACED_KL_TYPES:
+            errors.append(f"kl_loss_type={kl_loss_type!r} (only {', '.join(_TRACED_KL_TYPES)}, optionally with '+')")
         if calculate_entropy or float(_config_get(config, "entropy_coeff", 0.0) or 0.0) != 0.0:
             errors.append("an entropy term / calculate_entropy (needs the [tokens, vocab] logits)")
         clip_ratio = _config_get(config, "clip_ratio", 0.2)
@@ -528,6 +613,9 @@ class GraphPolicyLossConfig:
             rollout_is_lower=rollout_is_lower,
             rollout_is_upper=rollout_is_upper,
             rollout_rs_specs=rollout_rs_specs,
+            use_kl_loss=use_kl_loss,
+            kl_loss_coef=kl_loss_coef if use_kl_loss else 0.0,
+            kl_loss_type=kl_loss_type,
         )
 
 
@@ -633,11 +721,13 @@ class GraphPolicyLoss:
     def __call__(
         self, pred: Any, labels: tuple[torch.Tensor, ...], *, global_valid_tokens: torch.Tensor
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        if len(labels) == 5:
-            target_ids, old_log_probs, advantages, loss_mask, seq_ids = labels
-        else:
-            target_ids, old_log_probs, advantages, loss_mask = labels
-            seq_ids = None
+        # labels: (target_ids, old_log_probs, advantages, loss_mask[, seq_ids][, ref_log_prob]), see
+        # TorchTitanTPUEngine._graph_trainer_micro_batch_enqueue.
+        target_ids, old_log_probs, advantages, loss_mask, *rest = labels
+        seq_ids = rest.pop(0) if self.config.needs_seq_ids else None
+        ref_log_prob = rest.pop(0) if self.config.use_kl_loss else None
+        if rest:
+            raise ValueError(f"GraphPolicyLoss got {len(labels)} labels for {self.config}")
         log_prob = self.log_probs(pred, target_ids)
         config = self.config
         detached_log_ratio = torch.clamp(log_prob.detach() - old_log_probs, min=-20.0, max=20.0)
@@ -709,7 +799,68 @@ class GraphPolicyLoss:
                 config=loss_config,
                 **loss_kwargs,
             )
+        if config.use_kl_loss:
+            from verl.trainer.ppo.core_algos import kl_penalty
+
+            assert ref_log_prob is not None
+            # verl's ppo_loss: agg_loss(kl_penalty(log_prob, ref_log_prob), response_mask) * kl_loss_coef, token-mean
+            # over the same global token count (dp_size folded, as for the policy term).
+            kld = kl_penalty(logprob=log_prob, ref_logprob=ref_log_prob, kl_penalty=config.kl_loss_type)
+            masked_kld = torch.where(loss_mask.bool(), kld, torch.zeros_like(kld)) * loss_mask
+            kl_loss = masked_kld.sum() / torch.clamp(global_valid_tokens.to(masked_kld.dtype), min=1.0)
+            loss = loss + kl_loss * config.kl_loss_coef
         return loss, {LOG_PROBS_METRIC: log_prob.detach()}
+
+
+# Key of the detached per-token entropy in the loss metrics of the forward-only step.
+ENTROPY_METRIC = "entropy"
+
+
+class GraphLogProbLoss:
+    """``loss_fn`` of the traced forward-only step (``TpuGraphTrainer.forward_step``): per-token log-probs, no loss.
+
+    For verl's forward-only passes (``infer_batch``): the actor's old log-probs when
+    ``rollout_correction.bypass_mode`` is off, and the reference model's log-probs for the KL loss. ``labels`` is
+    ``(target_ids,)``. Returns ``(0, {LOG_PROBS_METRIC: log_probs[, ENTROPY_METRIC: entropy]})``; the entropy is
+    computed chunk by chunk from the hidden states, as the eager engine does without gradient, so the
+    ``[tokens, vocab]`` logits are never materialized at once.
+    """
+
+    def __init__(
+        self,
+        *,
+        temperature: float,
+        calculate_entropy: bool,
+        tpu_kernels: frozenset[str] = frozenset(),
+        fp32_logits: bool = False,
+    ) -> None:
+        self.temperature = float(temperature)
+        self.calculate_entropy = bool(calculate_entropy)
+        self.tpu_kernels = tpu_kernels
+        self.fp32_logits = bool(fp32_logits)
+
+    @property
+    def cache_tag(self) -> tuple[Any, ...]:
+        """Everything this loss bakes into the traced graph (TorchTitan caches the forward step per tag)."""
+        return ("verl_log_probs", self.temperature, self.calculate_entropy, self.fp32_logits)
+
+    def __call__(
+        self, pred: Any, labels: tuple[torch.Tensor, ...], *, global_valid_tokens: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        del global_valid_tokens
+        target_ids = labels[0]
+        log_probs = GraphPolicyLoss(
+            GraphPolicyLossConfig(1.0, 1.0, 3.0, temperature=self.temperature), self.tpu_kernels
+        ).log_probs(pred, target_ids)
+        metrics = {LOG_PROBS_METRIC: log_probs.detach()}
+        if self.calculate_entropy:
+            from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import chunked_entropy_from_hidden_tpu
+
+            hidden_states, lm_head_weight_t = pred
+            metrics[ENTROPY_METRIC] = chunked_entropy_from_hidden_tpu(
+                hidden_states, lm_head_weight_t, self.temperature, fp32_logits=self.fp32_logits
+            ).detach()
+        return torch.zeros((), dtype=log_probs.dtype, device=log_probs.device), metrics
 
 
 def _sequence_lengths(micro_batch: TensorDict) -> tuple[torch.Tensor, torch.Tensor]:
@@ -734,6 +885,19 @@ def pack_rl_loss_targets(micro_batch: TensorDict, padded_len: int) -> tuple[torc
     (verl's ``no_padding_2_padding`` convention). Every other position (prompts, bucket padding) gets zeros, so the
     loss mask removes it. Shapes depend only on ``padded_len``, so the traced graph's inputs never change shape.
     """
+    old_log_probs, advantages, loss_mask = pack_rl_response_fields(
+        micro_batch, padded_len, ("old_log_probs", "advantages", "response_mask")
+    )
+    return old_log_probs, advantages, loss_mask
+
+
+def pack_rl_response_fields(
+    micro_batch: TensorDict, padded_len: int, keys: tuple[str, ...]
+) -> tuple[torch.Tensor, ...]:
+    """Per-response-token fields ``[num_seqs, response_len]`` scattered into the packed ``[padded_len]`` layout.
+
+    Same positions as ``pack_rl_loss_targets`` (CPU, FP32, zeros outside the responses).
+    """
     prompt_lens, response_lens = _sequence_lengths(micro_batch)
     if bool((prompt_lens <= 0).any()):
         raise ValueError(f"every sequence needs a prompt token, got prompt lengths {prompt_lens.tolist()}")
@@ -745,21 +909,21 @@ def pack_rl_loss_targets(micro_batch: TensorDict, padded_len: int) -> tuple[torc
             f"packed sequence lengths ({int(seq_ends[-1])} tokens) do not match input_ids ({num_tokens}) / the padded "
             f"length ({padded_len})"
         )
-    fields = micro_batch.select("response_mask", "old_log_probs", "advantages").to_padded_tensor()
+    fields = micro_batch.select(*keys).to_padded_tensor()
     width = max(int(t.shape[1]) for t in fields.values())
     cols = torch.arange(width, dtype=torch.int64).unsqueeze(0)
     valid = cols < response_lens.to(torch.int64).unsqueeze(1)
     index = (seq_ends - response_lens - 1).to(torch.int64).unsqueeze(1) + cols
     flat_index = index[valid]
     packed = []
-    for key in ("old_log_probs", "advantages", "response_mask"):
+    for key in keys:
         tensor = fields[key].detach().cpu().float()
         if tensor.shape[1] < width:
             tensor = torch.nn.functional.pad(tensor, (0, width - tensor.shape[1]))
         out = torch.zeros(padded_len, dtype=torch.float32)
         out[flat_index] = tensor[valid]
         packed.append(out)
-    return packed[0], packed[1], packed[2]
+    return tuple(packed)
 
 
 def pack_rl_seq_ids(micro_batch: TensorDict, padded_len: int) -> torch.Tensor:

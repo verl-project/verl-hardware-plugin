@@ -3917,6 +3917,116 @@ def test_save_checkpoint_honors_save_contents_and_async_save(
         assert tracker_file.read_text(encoding="utf-8") == "7"
 
 
+def test_resolve_checkpoint_async_mode():
+    from verl_hardware_plugin.accelerators.tpu.engines.torchtitan_tpu import _resolve_checkpoint_async_mode
+    from verl_hardware_plugin.accelerators.tpu.options import TPUEngineOptions, get_tpu_engine_options
+
+    actor_cfg = SimpleNamespace(forward_only=False)
+    ref_cfg = SimpleNamespace(forward_only=True)
+    ckpt_off = CheckpointConfig(async_save=False)
+    ckpt_on = CheckpointConfig(async_save=True)
+
+    assert _resolve_checkpoint_async_mode(actor_cfg, ckpt_off, TPUEngineOptions(), environ={}) == "disabled"
+    assert _resolve_checkpoint_async_mode(actor_cfg, ckpt_on, TPUEngineOptions(), environ={}) == "async"
+    assert (
+        _resolve_checkpoint_async_mode(
+            actor_cfg, ckpt_off, TPUEngineOptions(), environ={"VERL_TORCHTITAN_ASYNC_CHECKPOINT": "1"}
+        )
+        == "async"
+    )
+    assert (
+        _resolve_checkpoint_async_mode(
+            actor_cfg,
+            ckpt_off,
+            TPUEngineOptions(),
+            environ={"VERL_TORCHTITAN_ASYNC_CHECKPOINT": "async_with_pinned_mem"},
+        )
+        == "async_with_pinned_mem"
+    )
+    assert (
+        _resolve_checkpoint_async_mode(
+            actor_cfg,
+            ckpt_on,
+            TPUEngineOptions(checkpoint_async_mode="async_with_pinned_mem"),
+            environ={"VERL_TORCHTITAN_ASYNC_CHECKPOINT": "async"},
+        )
+        == "async_with_pinned_mem"
+    )
+    # Forward-only reference worker always disables async checkpointing.
+    assert (
+        _resolve_checkpoint_async_mode(
+            ref_cfg,
+            ckpt_on,
+            TPUEngineOptions(checkpoint_async_mode="async_with_pinned_mem"),
+            environ={"VERL_TORCHTITAN_ASYNC_CHECKPOINT": "async_with_pinned_mem"},
+        )
+        == "disabled"
+    )
+    # get_tpu_engine_options validates choices.
+    parsed = get_tpu_engine_options(
+        SimpleNamespace(engine_kwargs={"tpu": {"checkpoint_async_mode": "ASYNC_WITH_PINNED_MEM"}})
+    )
+    assert parsed.checkpoint_async_mode == "async_with_pinned_mem"
+    with pytest.raises(ValueError, match="checkpoint_async_mode"):
+        get_tpu_engine_options(SimpleNamespace(engine_kwargs={"tpu": {"checkpoint_async_mode": "bogus"}}))
+
+
+def test_zero_overhead_checkpoint_sets_autoload_and_waits_for_staging(tmp_path, monkeypatch):
+    """Zero-overhead mode suppresses torch_tpu autoload for DCP's child process and waits before mutate/offload."""
+    monkeypatch.delenv("TORCH_DEVICE_BACKEND_AUTOLOAD", raising=False)
+    events: list[str] = []
+
+    dcp_future: Future = Future()
+    dcp_future.set_result(None)
+    staging_future: Future = Future()
+    staging_future.set_result(None)
+
+    def _fake_save(curr_step):
+        assert os.environ.get("TORCH_DEVICE_BACKEND_AUTOLOAD") == "0"
+        events.append(f"save:{curr_step}")
+
+    def _fake_wait_staging():
+        events.append("wait_staging")
+
+    engine = object.__new__(TorchTitanTPUEngine)
+    engine._is_offload_param = False
+    engine._tpu_options = None
+    engine._checkpoint_async_mode = "async_with_pinned_mem"
+    engine.checkpointer = mock.Mock(
+        states={"model": SimpleNamespace(cached_state_dict={"k": 1})},
+        save_future=dcp_future,
+        staging_future=staging_future,
+        save=mock.Mock(side_effect=_fake_save),
+        maybe_wait_for_staging=mock.Mock(side_effect=_fake_wait_staging),
+        maybe_wait_for_saving=mock.Mock(side_effect=lambda: events.append("wait_saving")),
+    )
+    engine.checkpoint_config = CheckpointConfig(async_save=True)
+
+    step_dir = tmp_path / "ckpts" / "global_step_2" / "actor"
+    with (
+        mock.patch("torch.distributed.barrier"),
+        mock.patch("torch.distributed.is_initialized", return_value=False),
+        mock.patch("torch.distributed.get_rank", return_value=0),
+    ):
+        engine.save_checkpoint(local_path=str(step_dir), global_step=2)
+
+    assert events == ["save:2"]
+    assert os.environ.get("TORCH_DEVICE_BACKEND_AUTOLOAD") == "0"
+    assert (tmp_path / "ckpts" / "latest_checkpointed_iteration.txt").read_text(encoding="utf-8") == "2"
+
+    # optimizer_step must wait for staging before stepping the optimizer.
+    engine._tpu_eager_mode = None
+    engine._graph_trainer_mode = False
+    engine._frozen_params = ()
+    engine.optimizer = mock.Mock()
+    engine._optimizer_param_chunks = mock.Mock(return_value=[])
+    engine._chunked_grad_norm = mock.Mock(return_value=torch.tensor(1.0))
+    engine._chunked_clip_and_step = mock.Mock(side_effect=lambda *a, **kw: events.append("opt_step"))
+    with mock.patch("verl_hardware_plugin.accelerators.tpu.engines.torchtitan_tpu.tpu_synchronize"):
+        engine.optimizer_step()
+    assert events == ["save:2", "wait_staging", "opt_step"]
+
+
 def test_row_slot_permutation():
     from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import row_slot_permutation
 
