@@ -276,7 +276,9 @@ def scan_override_imports(options: TPUEngineOptions) -> list[str]:
     return [SCAN_DISCARDED_TOKEN_COUNTER_OVERRIDE]
 
 
-def sanitize_scan_compile_config(user_cfg: dict[str, Any], *, model_name: str | None) -> list[str]:
+def sanitize_scan_compile_config(
+    user_cfg: dict[str, Any], *, model_name: str | None, has_scan_period: bool = True
+) -> list[str]:
     """Makes ``engine_kwargs.tpu.graph_trainer`` settings consistent with ``use_scan_layers=True``; returns changes.
 
     A recipe tuned for the GraphSplitter (``tpu_selective`` + save regions, ``graph_split``, remat barriers, name-keyed
@@ -289,7 +291,8 @@ def sanitize_scan_compile_config(user_cfg: dict[str, Any], *, model_name: str | 
     * ``enable_remat_barriers=False``, ``fsdp_barrier_policy="none"`` (not partition-aware, need per-layer FX nodes).
     * ``fsdp_allreduce_slice_parameter_patterns=()``: patterns match per-layer parameter FQNs, which scan stacks into
       ``layer_stacks.*``.
-    * ``scan_period``: the model default (4 for Qwen3.5) when not set.
+    * ``scan_period``: the model default (4 for Qwen3.5) when not set, on TorchTitan builds whose compile config has
+      it (``has_scan_period``, the #246 branch). TorchTitan main finds the period itself, so it is dropped there.
     """
     changes: list[str] = []
 
@@ -300,7 +303,10 @@ def sanitize_scan_compile_config(user_cfg: dict[str, Any], *, model_name: str | 
             changes.append(f"{key}: {user_cfg[key]!r} -> {value!r}")
         user_cfg[key] = value
 
-    if "scan_period" not in user_cfg:
+    if not has_scan_period:
+        if "scan_period" in user_cfg:
+            changes.append(f"scan_period: {user_cfg.pop('scan_period')!r} dropped (TorchTitan derives the period)")
+    elif "scan_period" not in user_cfg:
         period = _DEFAULT_SCAN_PERIOD.get(model_name or "", 1)
         user_cfg["scan_period"] = period
         changes.append(f"scan_period: default -> {period}")
@@ -372,7 +378,11 @@ def build_graph_trainer_config(
     apply_scan_env_overrides(user_cfg, tpu_cfg_overrides)
     if user_cfg.get("use_scan_layers"):
         model_spec = trainer_config_kwargs.get("model_spec")
-        changes = sanitize_scan_compile_config(user_cfg, model_name=getattr(model_spec, "name", None))
+        changes = sanitize_scan_compile_config(
+            user_cfg,
+            model_name=getattr(model_spec, "name", None),
+            has_scan_period="scan_period" in {f.name for f in dataclasses.fields(TpuGraphTrainerCompileConfig)},
+        )
         logger.warning(
             "TPU trainer_mode=graph_trainer: scan over layers (use_scan_layers, scan_period=%s, memory_policy=%s); "
             "scan adjusted: %s",

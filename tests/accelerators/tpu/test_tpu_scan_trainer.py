@@ -263,7 +263,7 @@ def qwen35_models():
         # Two cycles of 3 GatedDeltaNet + 1 full attention: 8 layers, period 4.
         config.layers = config.layers + copy.deepcopy(config.layers)
         if stacked:
-            config = layer_stack.with_tpu_stacked_layers(config, use_scan=True, period=4)
+            config = layer_stack.with_tpu_stacked_layers(config, use_scan=True)
         torch.manual_seed(1234)
         with torch.device("cpu"):
             model = config.build()
@@ -367,3 +367,112 @@ def test_scan_override_discards_the_qwen35_router_counter():
     # The checkpoint keys and the buffer are unchanged; only reads of the counter get a fresh throwaway.
     assert "tokens_per_expert_E" in dict(router.named_buffers())
     assert router.tokens_per_expert_E is not router._buffers["tokens_per_expert_E"]
+
+
+# --- tpu-sync export of a scanned model under SimpleFSDP -------------------------------------------------------------
+
+_FSDP = 8
+
+
+def _fsdp_qwen35(stacked: bool):
+    """The 8-layer Qwen3.5 debug MoE model, FSDP-sharded over ``_FSDP`` fake ranks the way the scan trainer does it."""
+    layer_stack = pytest.importorskip("torchtitan.experiments.tpu.graph_trainer.layer_stack")
+    scan_fsdp = pytest.importorskip("torchtitan.experiments.tpu.graph_trainer.scan_fsdp")
+    common_utils = pytest.importorskip("torchtitan.experiments.graph_trainer.common_utils")
+    qwen3_5_tpu = pytest.importorskip("torchtitan.experiments.tpu.qwen3_5")
+    from torchtitan.config import TrainingConfig
+    from torchtitan.distributed.parallel_dims import ParallelDims
+
+    parallel_dims = ParallelDims(dp_replicate=1, dp_shard=_FSDP, cp=1, tp=1, pp=1, ep=1, world_size=_FSDP)
+    parallel_dims.build_mesh()
+    config = qwen3_5_tpu.model_registry("debugmodel_moe", seq_len=64).model
+    config.vocab_size = 512
+    config.tok_embeddings.num_embeddings = 512
+    config.lm_head.out_features = 512
+    config.layers = config.layers + copy.deepcopy(config.layers)
+    if stacked:
+        config = layer_stack.with_tpu_stacked_layers(config, use_scan=True)
+    with torch.device("cpu"):
+        model = config.build()
+    model.init_weights(buffer_device=torch.device("cpu"))
+    if stacked:
+        # What the scan trainer's parallelize_fn does around apply_simple_fsdp (graph_trainer/config.py).
+        scan_fsdp.configure_simple_fsdp_shard_dims(model, parallel_dims)
+    model = common_utils.apply_simple_fsdp(model, parallel_dims=parallel_dims, training=TrainingConfig())
+    for holder in model.modules():
+        if hasattr(holder, "build_split_meshes"):
+            holder.build_split_meshes()
+    return model
+
+
+@pytest.fixture(scope="module")
+def fsdp_exports():
+    """``TrainerWeights.local_shards()`` of the unscanned and the scanned model on rank 0 of a fake process group."""
+    import torch.distributed as dist
+
+    if dist.is_initialized():
+        pytest.skip("needs its own (fake) process group")
+    _stub_missing_modules()
+    from torch.testing._internal.distributed.fake_pg import FakeStore
+
+    from verl_hardware_plugin.accelerators.tpu.engines.weight_export import TrainerWeights
+
+    dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=_FSDP)
+    try:
+        exports, flattened = {}, {}
+        for stacked in (False, True):
+            model = _fsdp_qwen35(stacked)
+            if stacked:
+                holder = next(m for m in model.modules() if hasattr(m, "layer_shapes"))
+                flattened = dict(holder.layer_shapes)
+            weights = TrainerWeights(collect_trainer_state_dict([model]), [], torch.device("cpu"))
+            exports[stacked] = {name: (tensor, shard) for name, tensor, shard in weights.local_shards()}
+        yield exports[False], exports[True], flattened
+    finally:
+        dist.destroy_process_group()
+
+
+def test_scanned_tpu_sync_export_matches_the_unscanned_layout(fsdp_exports):
+    plain, scanned, flattened = fsdp_exports
+    # The flattened stacks (rows below the FSDP degree) are what broke WeightSynchronizer::Create on Qwen3.5-397B.
+    assert any("in_proj_a" in n for n in flattened) and any("shared_experts__gate" in n for n in flattened)
+    assert set(scanned) == set(plain)
+    for name, (tensor, shard) in plain.items():
+        got, got_shard = scanned[name]
+        assert tuple(got.shape) == tuple(tensor.shape), name
+        assert got_shard == shard, name
+        assert got.dtype == tensor.dtype, name
+
+
+def test_scanned_tpu_sync_export_tensors_own_their_buffers(fsdp_exports):
+    _, scanned, _ = fsdp_exports
+    for name, (tensor, _) in scanned.items():
+        # tpu-sync binds whole buffers: no view, no offset, a buffer exactly the tensor's size.
+        assert tensor._base is None, name
+        assert tensor.storage_offset() == 0, name
+        assert tensor.untyped_storage().nbytes() == tensor.numel() * tensor.element_size(), name
+        assert tensor.is_contiguous(), name
+    # Rows of regular stacks go out as rank-local blocks; flattened ones are gathered whole.
+    q = scanned["layers.4.attn.in_proj_q.weight"]
+    assert q[1] == (_FSDP, 0) and q[0].shape[0] * _FSDP == 256
+    a = scanned["layers.4.attn.in_proj_a.weight"]
+    assert a[1] is None and tuple(a[0].shape) == (4, 256)
+
+
+def test_standalone_allocates_in_the_logical_shape():
+    from verl_hardware_plugin.accelerators.tpu.engines import weight_export
+
+    base = torch.arange(16, dtype=torch.bfloat16).view(4, 4)
+    view = base.reshape(2, 8)[1:]
+    out = weight_export._standalone(view)
+    assert out._base is None and out.storage_offset() == 0 and tuple(out.shape) == (1, 8)
+    assert out.untyped_storage().nbytes() == out.numel() * out.element_size()
+    torch.testing.assert_close(out, view)
+    # On CPU the host round trip of a flattened stack's gathered layer is the same standalone copy.
+    up = weight_export._reuploaded(view)
+    assert up._base is None and tuple(up.shape) == (1, 8)
+    torch.testing.assert_close(up, view)
+    # bf16 views of a bf16 parameter (scan stack rows) come out standalone too.
+    row = weight_export._bf16_on(base[2:], torch.device("cpu"))
+    assert row._base is None and row.storage_offset() == 0
+    torch.testing.assert_close(row, base[2:])
