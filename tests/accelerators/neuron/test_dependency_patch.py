@@ -3,12 +3,39 @@
 """Tests for the explicit, fail-closed Neuron install-time adaptation."""
 
 import ast
+import json
+import os
+import subprocess
 import types
+import venv
 from pathlib import Path
 
 import pytest
 
+from scripts.accelerators.neuron import check_neuron_environment
 from scripts.accelerators.neuron.patch_verl_scheduler import NEW, OLD, patch
+
+
+def test_source_revisions_use_target_venv_prefix(tmp_path):
+    prefix = tmp_path / "neuron venv"
+    venv.EnvBuilder(symlinks=os.name == "posix", with_pip=False).create(prefix)
+    executable = prefix / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if os.name == "posix":
+        assert executable.resolve().parent.parent != prefix
+    report = json.loads(subprocess.check_output([executable, "-c", check_neuron_environment.PROBE]))
+    assert Path(report["prefix"]) == prefix
+    pins = (Path(__file__).parents[3] / "compat/neuron.json").read_text()
+    installed = prefix / "neuron-source-revisions.json"
+    installed.write_text(pins)
+    assert check_neuron_environment._check_source_revisions(report) == json.loads(pins)
+
+
+@pytest.mark.parametrize("contents", [None, '{"verl_commit": "stale"}'])
+def test_source_revisions_reject_missing_or_stale_pins(tmp_path, contents):
+    if contents is not None:
+        (tmp_path / "neuron-source-revisions.json").write_text(contents)
+    with pytest.raises(SystemExit, match="Neuron source revisions do not match"):
+        check_neuron_environment._check_source_revisions({"prefix": str(tmp_path)})
 
 
 def test_scheduler_patch_is_narrow_and_repeatable(tmp_path):

@@ -22,7 +22,7 @@ for name in packages:
         versions[name] = m.version(name)
     except m.PackageNotFoundError:
         pass
-print(json.dumps(dict(python=list(sys.version_info[:2]), executable=sys.executable,
+print(json.dumps(dict(python=list(sys.version_info[:2]), executable=sys.executable, prefix=sys.prefix,
                      libc=platform.libc_ver(), packages=versions,
                      forbidden=importlib.util.find_spec('neuron_rl_core') is not None)))
 """
@@ -42,6 +42,15 @@ def check_system():
         result = subprocess.run(["dpkg-query", "-W", "-f=${Version}", package], capture_output=True, text=True)
         report[package] = result.stdout.strip() if result.returncode == 0 else None
     return report
+
+
+def _check_source_revisions(report):
+    pins = json.loads((Path(__file__).resolve().parents[3] / "compat/neuron.json").read_text())
+    # A venv's bin/python can be a symlink to the base interpreter outside the environment.
+    installed_pins = Path(report["prefix"]) / "neuron-source-revisions.json"
+    if not installed_pins.exists() or json.loads(installed_pins.read_text()) != pins:
+        raise SystemExit("Neuron source revisions do not match compat/neuron.json; rerun setup in a fresh environment")
+    return pins
 
 
 def check(require_hardware=False):
@@ -74,10 +83,7 @@ def check(require_hardware=False):
     for name, version in expected.items():
         if packages.get(name) != version:
             raise SystemExit(f"Expected {name}=={version}, found {packages.get(name)}")
-    pins = json.loads((Path(__file__).resolve().parents[3] / "compat/neuron.json").read_text())
-    installed_pins = Path(executable).resolve().parent.parent / "neuron-source-revisions.json"
-    if not installed_pins.exists() or json.loads(installed_pins.read_text()) != pins:
-        raise SystemExit("Neuron source revisions do not match compat/neuron.json; rerun setup in a fresh environment")
+    pins = _check_source_revisions(report)
     subprocess.check_call(
         [executable, "-c", "import verl_hardware_plugin.accelerators.neuron.engines.torchtitan_neuron"],
         env={**os.environ, "TORCH_DEVICE_BACKEND_AUTOLOAD": "0", "VERL_USE_EXTERNAL_PLUGINS": "none"},
