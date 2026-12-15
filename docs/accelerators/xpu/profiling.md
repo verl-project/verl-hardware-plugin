@@ -1,106 +1,153 @@
 # Intel VTune Profiling Guide
 
-Last updated: 10/30/2026.
+Last updated: 12/13/2026.
 
 This guide describes Intel VTune (ITT) profiling support in `verl-hardware-plugin`
-for Intel XPU. There is no PyTorch-native profiler activity for Intel XPU, so
-VTune support is wired in two ways instead: the tracing markers come from the
-`PlatformXPU.profiler_markers()` plugin hook, which verl core discovers without
-needing to know about ITT or XPU itself, while `VtuneProfiler` is registered for
-`profiler.tool=vtune` by a plugin-side monkeypatch applied from
-`PlatformXPU.__init__` (verl core has no profiler registry).
+for Intel XPU. It follows the shape of verl's Nsight support on CUDA: each
+profiled training worker runs under its own collector, and only the configured
+`global_profiler.steps` are recorded.
+
+PyTorch's own profiler also works on XPU (`profiler.tool=torch` with `xpu` in
+`tool_config.torch.contents`) and needs nothing from this guide. Use VTune when
+you want verl's stage ranges on the same timeline as GPU kernels and Level Zero
+API calls, or VTune's hardware analyses.
+
+The pieces:
+
+- **Stage markers.** `PlatformXPU.profiler_markers()` returns ITT range
+  functions, so verl's named stages (`generate_sequences`, `compute_log_prob`,
+  `update_actor`, ...) become ITT tasks.
+- **`profiler.tool=vtune`.** `VtuneProfiler` is registered by a monkeypatch on
+  `DistProfiler`, applied from `PlatformXPU.__init__` (verl core has no profiler
+  registry).
+- **Step-level collection control.** `PlatformXPU.profiler_start()`/`profiler_stop()`
+  resume and pause the collector through ITT collection control, the
+  counterpart of `cudaProfilerStart`/`cudaProfilerStop` under Nsight's
+  `capture-range=cudaProfilerApi`.
+- **Per-worker launch.** On CUDA, `RayWorkerGroup._create_worker()` gives each
+  worker `runtime_env={"nsight": worker_nsight_options}` and Ray's nsight plugin
+  starts the worker's Python as `nsys profile ... python`. That branch is CUDA
+  only and Ray has no VTune plugin, so the plugin sets Ray's generic
+  `runtime_env["py_executable"]` instead, starting each selected worker as
+  `vtune <args> -start-paused -result-dir <dir>/<worker> -- python`.
 
 ## Prerequisites
 
-- `profiler_markers()` was merged into verl-core `main` on 2026-10-08. Against
-  an older checkout, `PlatformBase` has no such method to override, so ITT
-  ranges are not emitted — it falls back to nvtx or the generic no-op markers
-  instead of erroring. That same change also lifted the `tool_config`
-  allowlist in `engine_workers.py`; without it a `tool_config.vtune` entry is
-  dropped. The `VtuneProfiler` registration itself is pure monkeypatch and
-  needs no core change either way.
-- **A VTune collector must be installed separately.** ITT is notify-only: the
-  markers this plugin emits are handed to whatever collector has attached to the
-  process, and are discarded when none has. The plugin side needs nothing beyond
-  PyTorch's ITT bindings, which Intel's XPU wheels ship
-  (`torch.profiler.itt.is_available()` is `True` on `torch 2.13.0+xpu`); the
-  collector is the `intel-vtune` oneAPI component, which a plain oneAPI
-  compiler/runtime install (ccl, compiler, mkl, mpi, pti, …) does **not**
-  include on its own. Capturing a trace therefore needs a host with VTune
-  installed, and enough sampling permission for the collection type you pick
-  (`hotspots` reads `perf_event_open`, so a container typically needs
-  `kernel.perf_event_paranoid <= 2` or `CAP_PERFMON`).
-- Install `verl` (`main` includes `profiler_markers()` as of 2026-10-08) and
-  `verl-hardware-plugin` (see [install_guidance.md](./install_guidance.md)). The plugin is auto-discovered in
-  every process, including Ray workers, through its `verl.plugins` entry point, so no Ray `runtime_env` setting is
-  needed. (`VERL_USE_EXTERNAL_MODULES: "verl_hardware_plugin"` is an equivalent explicit way to load it, and is
-  only useful if entry-point discovery is disabled.)
+- verl `main` from 2026-10-08 or later (it has the `profiler_markers()` hook).
+  On an older checkout ITT ranges are silently not emitted.
+- **The VTune collector**, the `intel-oneapi-vtune` package from Intel's oneAPI
+  apt repo, installed on every node that runs profiled workers. A plain oneAPI
+  runtime install does not include it.
+- **`ittapi`** (`pip install ittapi`) in the training environment. PyTorch's ITT
+  bindings (`torch.profiler.itt`) emit ranges but cannot resume or pause a
+  collection. Without `ittapi` the plugin logs one warning and a collection
+  started paused records nothing.
+- `verl-hardware-plugin` installed (see [install_guidance.md](./install_guidance.md)).
 
 ## Enabling VTune
 
-Selecting the tool is all that is required:
+Set the VTune environment in the shell that starts the trainer, then select the
+tool and the steps. The `VERL_VTUNE_*` variables are read by the TaskRunner that
+creates the worker groups, which does not inherit new exports from the
+submitting shell when it connects to an already-running Ray cluster. Entry
+points that call `PlatformXPU.get_ray_init_kwargs()` before `ray.init`
+(`verl.trainer.main_ppo`) forward the ones that are set through the job's
+`runtime_env` automatically. For other entry points, pass them through
+`ray_kwargs.ray_init.runtime_env.env_vars` (or the Ray Job's `runtime_env.env_vars`).
 
 ```bash
+export VERL_VTUNE_WORKER_ARGS="-collect-with runss -knob enable-user-tasks=true -knob collect-programming-api=true"
+export VERL_VTUNE_RESULT_DIR=/shared/path/vtune      # one result directory per worker lands here
+export VERL_VTUNE_WORKER_RANKS=0                      # optional; default is every rank
+
 python -m verl.trainer.main_ppo \
   ... \
-  actor_rollout_ref.actor.profiler.tool=vtune \
+  global_profiler.tool=vtune \
+  'global_profiler.steps=[2]' \
   actor_rollout_ref.actor.profiler.enable=True \
+  actor_rollout_ref.actor.profiler.tool=vtune \
   actor_rollout_ref.actor.profiler.all_ranks=False \
-  actor_rollout_ref.actor.profiler.ranks=[0]
+  'actor_rollout_ref.actor.profiler.ranks=[0]'
 ```
 
-There is no dedicated `tool_config.vtune` schema entry in verl-core's generated
-config (only `nsys`/`npu`/`torch`/`torch_memory`/`precision_debugger` have one),
-and `vtune` does not need one: the only field `VtuneProfiler` reads is
-`tool_config.discrete`, which has no effect on XPU because
-`PlatformXPU.profiler_start`/`profiler_stop` are no-ops. It therefore defaults to
-`False` and no `+tool_config.vtune.*` override is needed.
+Environment variables:
 
-If you want the config to carry an explicit entry anyway, add it with Hydra's `+`
-— `VtuneProfiler` reuses `NsightToolConfig`'s shape:
+| Variable | Meaning |
+|---|---|
+| `VERL_VTUNE_WORKER_ARGS` | Required to enable the per-worker launch. VTune collection arguments; `-start-paused` and `-result-dir` are added by the plugin. |
+| `VERL_VTUNE_RESULT_DIR` | Parent of the per-worker results. Default `<cwd>/outputs/vtune`. Use a path every node can write. |
+| `VERL_VTUNE_BIN` | The `vtune` executable. Default `vtune` from `PATH`. |
+| `VERL_VTUNE_WORKER_RANKS` | Comma-separated worker-group ranks to launch under VTune. Default every rank. |
+
+The launch only applies when `VERL_VTUNE_WORKER_ARGS` is set, `global_profiler.steps`
+is non-empty and the worker group's device is `xpu`. Configuration is through
+environment variables because verl core has no `vtune` entry in its profiler
+config schema.
+
+Only ranks listed in `profiler.ranks` resume the collection. A worker launched
+under VTune whose rank is not profiled produces an empty result, so set
+`VERL_VTUNE_WORKER_RANKS` to the same ranks to avoid starting collectors that
+record nothing.
+
+`tool_config.discrete` keeps Nsight's meaning. `False` (the default) records the
+whole profiled step. `True` resumes the collection only inside each annotated
+stage. No `tool_config.vtune` entry is needed.
+
+### Choosing collection arguments
+
+- **Tracing only:** `-collect-with runss -knob enable-user-tasks=true -knob collect-programming-api=true`.
+  Records ITT tasks, GPU kernels and Level Zero API calls without CPU sampling.
+  It needs no perf permissions, so it works in containers with the default
+  `kernel.perf_event_paranoid` and no `CAP_PERFMON`.
+- **With CPU hardware sampling:** `-collect-with runsa -knob enable-user-tasks=true -knob collect-programming-api=true`.
+  Needs `kernel.perf_event_paranoid <= 2` or `CAP_PERFMON` on the node.
+- `-collect gpu-hotspots` keeps only ITT frames, not tasks, so verl's stage
+  ranges do not appear with it.
+
+## Reading the results
+
+Each profiled worker writes one VTune result directory under
+`VERL_VTUNE_RESULT_DIR`, named after the Ray actor (for example
+`<prefix>WorkerDict_0_0`). Nothing is written under `global_profiler.save_path`
+for the `vtune` tool. Open a result in the VTune GUI, or from the CLI:
 
 ```bash
-  +actor_rollout_ref.actor.profiler.tool_config.vtune._target_=verl.utils.profiler.config.NsightToolConfig \
-  +actor_rollout_ref.actor.profiler.tool_config.vtune.discrete=False
+vtune -report summary -r $VERL_VTUNE_RESULT_DIR/<worker>
+vtune -report hotspots -group-by=task -r $VERL_VTUNE_RESULT_DIR/<worker>
+vtune -report hotspots -group-by=computing-task -r $VERL_VTUNE_RESULT_DIR/<worker>
 ```
 
-This changes nothing functionally on XPU.
+The summary's Paused Time covers everything outside the profiled steps.
 
-## How this differs from Nsight/torch/NPU profiling
+## Limitations
 
-Nsight, torch, and NPU profiling are process-level: `profiler.start()`/`stop()`
-tell the backend when to begin and end recording, and each writes a self-contained
-trace file under `global_profiler.save_path`. **VTune does not work this way.**
-`PlatformXPU.profiler_start()`/`profiler_stop()` are no-ops by design — VTune
-attaches externally as a collector and observes `range_push`/`range_pop` events
-rather than being started/stopped by the profiled process itself. The real
-signal is the ITT range markers (`mark_start_range`/`mark_end_range`, wrapping
-each named stage — `compute_log_prob`, `update_actor`, etc. — via
-`profiler_markers()`), which are only visible when the training process runs
-*under* an actual VTune collector, e.g.:
-
-```bash
-vtune -collect hotspots -result-dir ./vtune_results -- \
-  python -m verl.trainer.main_ppo ... actor_rollout_ref.actor.profiler.tool=vtune ...
-```
-
-No trace file appears under `global_profiler.save_path` for the `vtune` tool —
-open `./vtune_results` in the VTune GUI/CLI instead. Because `profiler_start`/
-`profiler_stop` are no-ops, `tool_config.discrete` has little practical effect
-for `vtune` specifically (unlike `torch`/`nsys`, where it materially changes
-what gets recorded) — the ITT ranges are emitted the same way either way.
+- Only the training worker groups created by `RayWorkerGroup._create_worker()`
+  are launched under VTune. Rollout server processes are not.
+- VTune writes some per-thread data, the ITT task data (verl's stage ranges)
+  and CPU samples, when the worker process exits. Ray does not let the training
+  workers exit normally at the end of the run, so that data is truncated and a
+  result shows the GPU kernels and Level Zero calls of the profiled steps
+  without the stage timeline or CPU hotspots. Detaching the collector from the
+  worker (`ittapi.detach()`) to finalize it earlier killed the worker, so the
+  plugin does not detach.
+- Wrapping the whole job (`vtune ... -- python -m verl.trainer.main_ppo`) is not
+  recommended: VTune then follows every Ray process, and host memory can run out
+  before training starts.
 
 ## Troubleshooting
 
-- If `profiler.tool=vtune` appears to do nothing, confirm the running verl-core
-  build actually includes `profiler_markers()` (merged 2026-10-08; see
-  Prerequisites) — on an older checkout this is a silent no-op, not an error.
-- If no ITT ranges show up in VTune, confirm the process was launched *under* a
-  VTune collector (`vtune -collect ... -- python ...`), not run standalone —
-  standalone runs execute the same code but nothing is listening for the events.
-- If `vtune: command not found`, the collector isn't installed (see
-  Prerequisites). Check with `ls /opt/intel/oneapi` for a `vtune` entry; a
-  standalone run is still harmless, it just records nothing. To tell a missing
-  collector apart from broken ITT bindings, check
-  `python -c "import torch.profiler.itt as i; print(i.is_available())"` — `True`
-  means the plugin's markers are live and only the collector is absent.
+- **A result covers the whole run, not just the profiled steps.** The worker was
+  not started paused (the job was wrapped by hand), or `ittapi` is missing. Look
+  for the `ittapi` warning in the worker log.
+- **A result is empty.** That worker's rank is not in `profiler.ranks`, or
+  `ittapi` is missing.
+- **No per-worker results at all.** `VERL_VTUNE_WORKER_ARGS` did not reach the
+  process that creates the worker groups (see the existing-cluster note under
+  Enabling VTune), `global_profiler.steps` is empty, or the job's `runtime_env`
+  already sets `py_executable`. The plugin never replaces a custom launcher and
+  logs a warning when it skips one.
+  With `VERL_LOGGING_LEVEL=INFO` the driver logs one
+  `launching worker rank N under VTune` line per worker.
+- **No ITT ranges.** Check `python -c "import torch.profiler.itt as i; print(i.is_available())"`
+  prints `True`, that the verl checkout has `profiler_markers()`, and that the
+  collection arguments include `-knob enable-user-tasks=true`.
