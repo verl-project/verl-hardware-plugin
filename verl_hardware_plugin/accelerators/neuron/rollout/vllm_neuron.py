@@ -7,6 +7,7 @@ import asyncio
 import logging
 import os
 import time
+from typing import TypeAlias
 
 import ray
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, PlacementGroupSchedulingStrategy
@@ -23,8 +24,8 @@ except ModuleNotFoundError as exc:
         raise
     from verl.workers.rollout.vllm_rollout import vllm_async_server
 
-vLLMHttpServer = vllm_async_server.vLLMHttpServer
-vLLMReplica = vllm_async_server.vLLMReplica
+vLLMHttpServer: TypeAlias = vllm_async_server.vLLMHttpServer
+vLLMReplica: TypeAlias = vllm_async_server.vLLMReplica
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
