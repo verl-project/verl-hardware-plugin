@@ -5,12 +5,83 @@
 
 from pathlib import Path
 
+import pytest
+
 from scripts.check_verl_api import check_contract
 
 
 def _write(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+
+
+@pytest.mark.parametrize("layout", ["current", "legacy"])
+def test_contract_selects_available_relocated_api(tmp_path, layout):
+    plugin, verl = tmp_path / "plugin", tmp_path / "verl"
+    _write(
+        plugin / "adapter.py",
+        "try:\n    from verl.current import func\nexcept ImportError:\n    from verl.legacy import func\n",
+    )
+    _write(verl / f"{layout}.py", "def func(): pass\n")
+
+    requirements, missing = check_contract(plugin, verl)
+
+    assert [item.qualified_name for item in requirements] == [f"verl.{layout}.func"]
+    assert missing == []
+
+
+def test_contract_reports_broken_fallback(tmp_path):
+    plugin, verl = tmp_path / "plugin", tmp_path / "verl"
+    _write(
+        plugin / "adapter.py",
+        "try:\n    from verl.current import func\nexcept ImportError:\n    from verl.legacy import func\n",
+    )
+    _write(verl / "legacy.py", "other = 1\n")
+
+    _, missing = check_contract(plugin, verl)
+
+    assert [(item.requirement.qualified_name, item.reason) for item in missing] == [
+        ("verl.legacy.func", "symbol not found")
+    ]
+
+
+def test_contract_accepts_guarded_submodule_fallback_on_main(tmp_path):
+    plugin, verl = tmp_path / "plugin", tmp_path / "verl"
+    _write(
+        plugin / "adapter.py",
+        "try:\n    from verl.utils.tensor import tensordict_utils as tu\n"
+        "except ModuleNotFoundError as exc:\n"
+        "    if exc.name != 'verl.utils.tensor':\n        raise\n"
+        "    from verl.utils import tensordict_utils as tu\n",
+    )
+    _write(verl / "utils/tensor/__init__.py", "")
+    _write(verl / "utils/tensor/tensordict_utils.py", "")
+
+    _, missing = check_contract(plugin, verl)
+
+    assert missing == []
+
+
+@pytest.mark.parametrize(
+    ("handler", "fallback", "missing_name"),
+    [
+        ("ModuleNotFoundError", "func", "verl.current.func"),
+        ("ImportError", "other", "verl.legacy.other"),
+        ("ValueError", "func", "verl.current.func"),
+    ],
+)
+def test_contract_keeps_unhandled_and_unrelated_imports(tmp_path, handler, fallback, missing_name):
+    plugin, verl = tmp_path / "plugin", tmp_path / "verl"
+    _write(
+        plugin / "adapter.py",
+        f"try:\n    from verl.current import func\nexcept {handler}:\n    from verl.legacy import {fallback}\n",
+    )
+    _write(verl / "current.py", "func = 1\n" if fallback == "other" else "")
+    _write(verl / "legacy.py", "func = 1\n")
+
+    _, missing = check_contract(plugin, verl)
+
+    assert [item.requirement.qualified_name for item in missing] == [missing_name]
 
 
 def test_contract_accepts_definitions_and_reexports(tmp_path):
