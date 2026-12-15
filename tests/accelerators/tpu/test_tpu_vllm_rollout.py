@@ -112,16 +112,18 @@ def test_vllm_loader_defers_off_tpu_and_picks_tpu_replica_on_tpu():
     fake_tpu_module = ModuleType("verl_hardware_plugin.accelerators.tpu.rollout.tpu_vllm")
     fake_tpu_module.TPUvLLMReplica = sentinel_tpu
 
-    with mock.patch.dict(RolloutReplicaRegistry._registry, {"vllm": lambda: sentinel_upstream}):
+    platform = SimpleNamespace(ray_resource_name=mock.Mock(return_value="GPU"))
+    with (
+        mock.patch.dict(RolloutReplicaRegistry._registry, {"vllm": lambda: sentinel_upstream}),
+        mock.patch("verl.plugin.platform.get_platform", return_value=platform),
+    ):
         register_rollout()
+        platform.ray_resource_name.assert_not_called()
 
-        with mock.patch("verl.utils.distributed.device.get_resource_name", return_value="GPU"):
-            assert RolloutReplicaRegistry.get("vllm") is sentinel_upstream
+        assert RolloutReplicaRegistry.get("vllm") is sentinel_upstream
 
-        with (
-            mock.patch("verl.utils.distributed.device.get_resource_name", return_value="TPU"),
-            mock.patch.dict(sys.modules, {"verl_hardware_plugin.accelerators.tpu.rollout.tpu_vllm": fake_tpu_module}),
-        ):
+        platform.ray_resource_name.return_value = "TPU"
+        with mock.patch.dict(sys.modules, {fake_tpu_module.__name__: fake_tpu_module}):
             assert RolloutReplicaRegistry.get("vllm") is sentinel_tpu
 
 
