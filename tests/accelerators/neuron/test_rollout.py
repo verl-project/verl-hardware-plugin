@@ -151,6 +151,15 @@ def test_generate_validates_configuration_defaults(neuron_vllm, config_value):
         asyncio.run(instance.generate([1], {}, "request"))
 
 
+@pytest.mark.parametrize("neuron_vllm", ["vllm", "vllm_rollout"], indirect=True)
+def test_checkpoint_manager_can_fetch_layout_before_nixl_update(neuron_vllm):
+    instance = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
+    instance.collective_rpc = AsyncMock()
+    assert asyncio.run(instance.fetch_rollout_layout()) is None
+    instance.collective_rpc.assert_not_awaited()
+
+
+@pytest.mark.parametrize("neuron_vllm", ["vllm", "vllm_rollout"], indirect=True)
 @pytest.mark.parametrize("tokens,logprobs", [([2], [-0.4]), ([], None)])
 def test_generate_delegates_and_preserves_abort(neuron_vllm, monkeypatch, tokens, logprobs):
     from omegaconf import OmegaConf
@@ -161,7 +170,8 @@ def test_generate_delegates_and_preserves_abort(neuron_vllm, monkeypatch, tokens
     instance = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
     instance.config = OmegaConf.create({"full_determinism": False})
     params = {"logprobs": True}
-    assert asyncio.run(instance.generate([1], params, "request")) is result
+    assert asyncio.run(instance.generate([1], params, "request", session_id="conversation")) is result
+    assert generate.call_args.kwargs["session_id"] == "conversation"
     assert params == {"logprobs": True}
     assert generate.call_args.args[1]["detokenize"] is False
     if tokens:
