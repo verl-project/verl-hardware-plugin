@@ -247,7 +247,7 @@ def test_lora_converter_is_scoped_to_the_actor_model_registry():
 def test_lora_weight_sync_exports_only_adapters_and_disables_them_for_reference():
     from types import MethodType
 
-    from verl_hardware_plugin.accelerators.neuron.engines.lora import LoraSpec
+    from verl_hardware_plugin.accelerators.neuron.engines.lora import AdapterGather, LoraSpec
 
     linear = torch.nn.Linear(4, 6, bias=False)
     linear.requires_grad_(False)
@@ -263,6 +263,7 @@ def test_lora_weight_sync_exports_only_adapters_and_disables_them_for_reference(
     engine = SimpleNamespace(
         lora=LoraSpec(rank=2, alpha=4.0, target_modules=("wo",)),
         module=[model],
+        adapter_gather=AdapterGather([model], [], None, "cpu"),
         checkpointer=SimpleNamespace(sd_adapter=SimpleNamespace(to_hf=to_hf)),
         model_config=SimpleNamespace(hf_config=None),
         hf_parameters=Mock(side_effect=AssertionError("LoRA sync must not export the frozen base")),
