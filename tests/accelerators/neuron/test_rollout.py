@@ -23,23 +23,48 @@ class _FakeHttpServer:
 
 
 @pytest.fixture
-def neuron_vllm():
+def neuron_vllm(request):
     """Exercise our server hooks without importing or starting a vLLM engine."""
-    server_module = "verl.workers.rollout.vllm.vllm_async_server"
+    package = "verl.workers.rollout." + getattr(request, "param", "vllm")
+    server_module = f"{package}.vllm_async_server"
     target = "verl_hardware_plugin.accelerators.neuron.rollout.vllm_neuron"
     upstream = ModuleType(server_module)
     upstream.vLLMHttpServer = _FakeHttpServer
     upstream.vLLMReplica = type("_FakeReplica", (), {})
-    with mock.patch.dict(sys.modules, {server_module: upstream}):
+    parent = ModuleType(package)
+    parent.vllm_async_server = upstream
+    modules = {"verl.workers.rollout.vllm": None, "verl.workers.rollout.vllm_rollout": None}
+    modules.update({package: parent, server_module: upstream})
+    with mock.patch.dict(sys.modules, modules):
         sys.modules.pop(target, None)
         yield importlib.import_module(target)
         sys.modules.pop(target, None)
 
 
+@pytest.mark.parametrize("neuron_vllm", ["vllm", "vllm_rollout"], indirect=True)
 def test_rollout_entry_points_resolve(neuron_vllm):
+    assert issubclass(neuron_vllm.NeuronVLLMHttpServer, _FakeHttpServer)
     assert load_rollout() is neuron_vllm.NeuronVLLMReplica
     extension = neuron_vllm.NeuronVLLMHttpServer._get_worker_extension_cls(None)
     assert get_class(extension) is NeuronWorkerExtension
+
+
+def test_rollout_preserves_missing_vllm_dependency(monkeypatch):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def guarded_import(name, *args, **kwargs):
+        if name == "verl.workers.rollout.vllm":
+            raise ModuleNotFoundError("missing vllm dependency", name="vllm")
+        assert name != "verl.workers.rollout.vllm_rollout"
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.delitem(sys.modules, "verl_hardware_plugin.accelerators.neuron.rollout.vllm_neuron", raising=False)
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+    with pytest.raises(ModuleNotFoundError) as error:
+        load_rollout()
+    assert error.value.name == "vllm"
 
 
 def server(returns):

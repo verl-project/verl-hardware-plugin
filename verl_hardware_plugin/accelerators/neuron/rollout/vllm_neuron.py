@@ -13,9 +13,15 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, Place
 
 from verl.single_controller.ray.base import RayResourcePool
 from verl.workers.rollout.replica import RolloutMode
-from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer, vLLMReplica
 
 from ..runtime import CoreLease
+
+try:
+    from verl.workers.rollout.vllm import vllm_async_server
+except ModuleNotFoundError as exc:
+    if exc.name != "verl.workers.rollout.vllm":
+        raise
+    from verl.workers.rollout.vllm_rollout import vllm_async_server
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -42,7 +48,7 @@ def serving_environment():
     return environment
 
 
-class NeuronVLLMHttpServer(vLLMHttpServer):
+class NeuronVLLMHttpServer(vllm_async_server.vLLMHttpServer):
     async def collective_rpc(self, method, timeout=None, args=(), kwargs=None):
         # verl 0.9.1 awaits this RPC but drops the TP workers' acknowledgements.
         return await self.engine.collective_rpc(method=method, timeout=timeout, args=args, kwargs=kwargs)
@@ -201,7 +207,7 @@ class NeuronVLLMHttpServer(vLLMHttpServer):
             self._sync_connected = False
 
 
-class NeuronVLLMReplica(vLLMReplica):
+class NeuronVLLMReplica(vllm_async_server.vLLMReplica):
     async def init_hybrid(self, worker_group):
         raise ValueError("Trainium v1 requires trainer.v1.trainer_mode=separate_async")
 
