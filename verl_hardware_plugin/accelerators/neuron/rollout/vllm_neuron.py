@@ -23,6 +23,9 @@ except ModuleNotFoundError as exc:
         raise
     from verl.workers.rollout.vllm_rollout import vllm_async_server
 
+vLLMHttpServer = vllm_async_server.vLLMHttpServer
+vLLMReplica = vllm_async_server.vLLMReplica
+
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
@@ -48,7 +51,7 @@ def serving_environment():
     return environment
 
 
-class NeuronVLLMHttpServer(vllm_async_server.vLLMHttpServer):
+class NeuronVLLMHttpServer(vLLMHttpServer):
     async def collective_rpc(self, method, timeout=None, args=(), kwargs=None):
         # verl 0.9.1 awaits this RPC but drops the TP workers' acknowledgements.
         return await self.engine.collective_rpc(method=method, timeout=timeout, args=args, kwargs=kwargs)
@@ -207,7 +210,7 @@ class NeuronVLLMHttpServer(vllm_async_server.vLLMHttpServer):
             self._sync_connected = False
 
 
-class NeuronVLLMReplica(vllm_async_server.vLLMReplica):
+class NeuronVLLMReplica(vLLMReplica):
     async def init_hybrid(self, worker_group):
         raise ValueError("Trainium v1 requires trainer.v1.trainer_mode=separate_async")
 
