@@ -46,15 +46,59 @@ class ModuleSurface:
     star_exports: frozenset[str]
 
 
-def collect_requirements(plugin_root: Path) -> list[Requirement]:
-    """Collect every absolute verl import in the plugin package."""
+def _single_verl_import(node: ast.stmt) -> tuple[str, ast.alias] | None:
+    if (
+        isinstance(node, ast.ImportFrom)
+        and node.level == 0
+        and node.module
+        and (node.module == "verl" or node.module.startswith("verl."))
+        and len(node.names) == 1
+        and node.names[0].name != "*"
+    ):
+        return node.module, node.names[0]
+    return None
+
+
+def _inactive_imports(tree: ast.Module, verl_root: Path, cache: dict[str, ModuleSurface]) -> set[ast.stmt]:
+    """Select between two locations for the same API, leaving unrelated imports mandatory."""
+    inactive = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Try) or len(node.body) != 1 or len(node.handlers) != 1:
+            continue
+        handler = node.handlers[0]
+        if not isinstance(handler.type, ast.Name) or handler.type.id not in {"ImportError", "ModuleNotFoundError"}:
+            continue
+        primary, fallback = node.body[0], handler.body[-1]
+        preferred = _single_verl_import(primary)
+        alternate = _single_verl_import(fallback)
+        if not preferred or not alternate:
+            continue
+        module, first = preferred
+        _, second = alternate
+        if (first.name, first.asname) != (second.name, second.asname):
+            continue
+        reason = _missing_reason(verl_root, module, first.name, cache)
+        if reason is None:
+            inactive.add(fallback)
+        elif len(handler.body) == 1 and (handler.type.id == "ImportError" or reason == "module not found"):
+            # A guarded re-raise can reject a missing parent module. Keep those cases strict.
+            inactive.add(primary)
+    return inactive
+
+
+def collect_requirements(plugin_root: Path, verl_root: Path | None = None) -> list[Requirement]:
+    """Collect absolute verl imports, selecting active compatibility paths when given an upstream tree."""
 
     requirements: set[Requirement] = set()
+    cache: dict[str, ModuleSurface] = {}
     for source_path in sorted(plugin_root.rglob("*.py")):
         tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
         source = source_path.relative_to(plugin_root.parent).as_posix()
         module_aliases: dict[str, str] = {}
+        inactive = _inactive_imports(tree, verl_root, cache) if verl_root is not None else set()
         for node in ast.walk(tree):
+            if node in inactive:
+                continue
             if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 if node.module == "verl" or node.module.startswith("verl."):
                     for alias in node.names:
@@ -223,25 +267,26 @@ def module_exports(verl_root: Path, module: str, cache: dict[str, ModuleSurface]
     return set(_module_surface(verl_root, module, surfaces, set()).bindings)
 
 
+def _missing_reason(verl_root: Path, module: str, name: str | None, cache: dict[str, ModuleSurface]) -> str | None:
+    if _module_path(verl_root, module) is None:
+        return "module not found"
+    if name and name != "*" and name not in module_exports(verl_root, module, cache):
+        if _module_path(verl_root, f"{module}.{name}") is None:
+            return "symbol not found"
+    return None
+
+
 def check_contract(plugin_root: Path, verl_root: Path) -> tuple[list[Requirement], list[MissingRequirement]]:
     """Check plugin imports against a checked-out verl package directory."""
 
-    requirements = collect_requirements(plugin_root)
+    requirements = collect_requirements(plugin_root, verl_root)
     missing: list[MissingRequirement] = []
     export_cache: dict[str, ModuleSurface] = {}
 
     for requirement in requirements:
-        module_path = _module_path(verl_root, requirement.module)
-        if module_path is None:
-            missing.append(MissingRequirement(requirement, "module not found"))
-            continue
-        if requirement.name is None or requirement.name == "*":
-            continue
-
-        exports = module_exports(verl_root, requirement.module, export_cache)
-        submodule_path = _module_path(verl_root, f"{requirement.module}.{requirement.name}")
-        if requirement.name not in exports and submodule_path is None:
-            missing.append(MissingRequirement(requirement, "symbol not found"))
+        reason = _missing_reason(verl_root, requirement.module, requirement.name, export_cache)
+        if reason:
+            missing.append(MissingRequirement(requirement, reason))
 
     return requirements, missing
 
@@ -269,7 +314,7 @@ def render_report(
                 f"`{requirement.source}:{requirement.line}`"
             )
     else:
-        lines.append("All statically imported verl modules and symbols are present.")
+        lines.append("All required verl modules and symbols are present for this upstream layout.")
     return "\n".join(lines) + "\n"
 
 
