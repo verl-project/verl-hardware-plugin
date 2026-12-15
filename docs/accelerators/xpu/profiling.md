@@ -78,6 +78,7 @@ Environment variables:
 | `VERL_VTUNE_RESULT_DIR` | Parent of the per-worker results. Default `<cwd>/outputs/vtune`. Use a path every node can write. |
 | `VERL_VTUNE_BIN` | The `vtune` executable. Default `vtune` from `PATH`. |
 | `VERL_VTUNE_WORKER_RANKS` | Comma-separated worker-group ranks to launch under VTune. Default every rank. |
+| `VERL_VTUNE_PYTHON` | The Python command VTune starts. Default `python`, resolved on each worker's node after Ray's runtime-env activation (as Ray's nsight plugin does). Set it only if `python` is not on the workers' `PATH`. |
 
 The launch only applies when `VERL_VTUNE_WORKER_ARGS` is set, `global_profiler.steps`
 is non-empty and the worker group's device is `xpu`. Configuration is through

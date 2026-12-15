@@ -37,6 +37,12 @@ Environment:
 - ``VERL_VTUNE_BIN``: the ``vtune`` executable. Default ``vtune`` from ``PATH``.
 - ``VERL_VTUNE_WORKER_RANKS``: comma-separated worker-group ranks to launch
   under VTune. Default: every rank.
+- ``VERL_VTUNE_PYTHON``: the Python command VTune starts. Default ``python``,
+  resolved on the worker's node, as in Ray's nsight plugin (``nsys ... python``):
+  Ray runs ``py_executable`` after the runtime environment's activation
+  (e.g. the virtualenv of a ``pip``/``uv`` runtime_env), so a bare ``python`` is
+  that node's interpreter. An absolute path from the creating process would point
+  at its own node's environment instead.
 
 These variables are read in the process that creates the worker groups (verl's
 TaskRunner actor), not in the shell that starts the trainer. On a cluster that
@@ -58,7 +64,6 @@ import logging
 import os
 import re
 import shlex
-import sys
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -68,7 +73,8 @@ ARGS_ENV = "VERL_VTUNE_WORKER_ARGS"
 RESULT_DIR_ENV = "VERL_VTUNE_RESULT_DIR"
 BIN_ENV = "VERL_VTUNE_BIN"
 RANKS_ENV = "VERL_VTUNE_WORKER_RANKS"
-FORWARDED_ENVS = (ARGS_ENV, RESULT_DIR_ENV, BIN_ENV, RANKS_ENV)
+PYTHON_ENV = "VERL_VTUNE_PYTHON"
+FORWARDED_ENVS = (ARGS_ENV, RESULT_DIR_ENV, BIN_ENV, RANKS_ENV, PYTHON_ENV)
 
 _original_create_worker = None
 _warned_inherited_launcher = False
@@ -110,6 +116,7 @@ def vtune_worker_command(worker_name: str) -> Optional[str]:
     # Worker names look like "<prefix>WorkerDict_0:1"; keep them readable but path-safe.
     result_dir = os.path.join(result_root, re.sub(r"[^A-Za-z0-9_.-]", "_", worker_name))
     vtune = os.environ.get(BIN_ENV) or "vtune"
+    python = os.environ.get(PYTHON_ENV) or "python"
     return " ".join(
         [
             shlex.quote(vtune),
@@ -118,7 +125,7 @@ def vtune_worker_command(worker_name: str) -> Optional[str]:
             "-result-dir",
             shlex.quote(result_dir),
             "--",
-            shlex.quote(sys.executable),
+            shlex.quote(python),
         ]
     )
 

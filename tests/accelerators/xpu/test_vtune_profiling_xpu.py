@@ -159,8 +159,34 @@ def vtune_env(monkeypatch, tmp_path):
     monkeypatch.setenv(launch.RESULT_DIR_ENV, str(tmp_path))
     monkeypatch.setenv(launch.BIN_ENV, "/opt/vtune/bin64/vtune")
     monkeypatch.delenv(launch.RANKS_ENV, raising=False)
+    monkeypatch.delenv(launch.PYTHON_ENV, raising=False)
     monkeypatch.setattr(launch, "_inherited_py_executable", lambda: None)
     return tmp_path
+
+
+def test_vtune_profiler_keeps_async_stage_inside_its_range(fake_ittapi, monkeypatch):
+    """verl awaits async stages (e.g. update_weights) through the backend wrapper, so the
+    range end and the discrete-mode pause must wait for the coroutine to finish."""
+    import asyncio
+
+    platform = PlatformXPU.__new__(PlatformXPU)
+    events = []
+    monkeypatch.setattr(itt_profile_xpu, "get_platform", lambda: platform)
+    monkeypatch.setattr(itt_profile_xpu, "mark_start_range", lambda message=None: events.append("begin") or 7)
+    monkeypatch.setattr(itt_profile_xpu, "mark_end_range", lambda range_id: events.append("end"))
+
+    discrete = itt_profile_xpu.VtuneProfiler(rank=0, config=None, tool_config=types.SimpleNamespace(discrete=True))
+
+    async def update_weights():
+        await asyncio.sleep(0)
+        events.append(f"body, collection {fake_ittapi[-1]}")
+        return 3
+
+    wrapped = discrete.annotate("update_weights")(update_weights)
+    assert asyncio.iscoroutinefunction(wrapped)
+    assert asyncio.run(wrapped()) == 3
+    assert events == ["begin", "body, collection resume", "end"]
+    assert fake_ittapi == ["resume", "pause"]
 
 
 def _py_executable(cls_with_init):
@@ -173,10 +199,19 @@ def test_worker_runs_under_paused_vtune(worker_group_cls, vtune_env):
     command = _py_executable(cls_with_init)
     assert command == (
         "/opt/vtune/bin64/vtune -collect-with runsa -knob enable-user-tasks=true -start-paused "
-        f"-result-dir {vtune_env}/pfxWorkerDict_0_1 -- {sys.executable}"
+        f"-result-dir {vtune_env}/pfxWorkerDict_0_1 -- python"
     )
     # Core's own runtime_env entries are kept.
     assert cls_with_init.options[0]["runtime_env"]["env_vars"] == {"RANK": "1"}
+
+
+def test_worker_python_is_node_local_and_overridable(worker_group_cls, vtune_env, monkeypatch):
+    """A bare `python` resolves on the worker's node after Ray's runtime-env activation;
+    the creating process's own interpreter path is never baked into the command."""
+    assert _py_executable(_create(worker_group_cls())).endswith(" -- python")
+    assert sys.executable not in _py_executable(_create(worker_group_cls()))
+    monkeypatch.setenv(launch.PYTHON_ENV, "/opt/venv/bin/python3")
+    assert _py_executable(_create(worker_group_cls())).endswith(" -- /opt/venv/bin/python3")
 
 
 def test_shared_class_with_init_is_restored(worker_group_cls, vtune_env):

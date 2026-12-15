@@ -17,6 +17,7 @@ Three pieces, wired up separately:
 """
 
 import functools
+import inspect
 import logging
 import os
 from contextlib import contextmanager
@@ -184,21 +185,40 @@ class VtuneProfiler(DistProfiler):
         **kwargs_outer,
     ) -> Callable:
         def decorator(func):
-            @functools.wraps(func)
-            def wrapper(*args, **kwargs_inner):
-                profile_name = message or func.__name__
+            profile_name = message or func.__name__
 
+            def enter():
                 if self.discrete:
                     get_platform().profiler_start()
-                mark_range = mark_start_range(message=profile_name)
+                return mark_start_range(message=profile_name)
+
+            def leave(mark_range):
                 # Close the range and pause even if the stage raises: in discrete mode
                 # stop() is a no-op, so nothing else would pause the collection.
-                try:
-                    return func(*args, **kwargs_inner)
-                finally:
-                    mark_end_range(mark_range)
-                    if self.discrete:
-                        get_platform().profiler_stop()
+                mark_end_range(mark_range)
+                if self.discrete:
+                    get_platform().profiler_stop()
+
+            if inspect.iscoroutinefunction(func):
+                # Async stages (e.g. update_weights): keep the range open, and the
+                # collection resumed, until the coroutine has finished, not just been created.
+                @functools.wraps(func)
+                async def wrapper(*args, **kwargs_inner):
+                    mark_range = enter()
+                    try:
+                        return await func(*args, **kwargs_inner)
+                    finally:
+                        leave(mark_range)
+
+            else:
+
+                @functools.wraps(func)
+                def wrapper(*args, **kwargs_inner):
+                    mark_range = enter()
+                    try:
+                        return func(*args, **kwargs_inner)
+                    finally:
+                        leave(mark_range)
 
             return wrapper
 
