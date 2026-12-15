@@ -103,6 +103,8 @@ def build_synthetic_train_batch(
         "loss_mask": response_mask.clone(),
         "old_log_probs": old_log_probs,
         "rollout_log_probs": old_log_probs.clone(),
+        # Only read when the actor's KL loss is on (traced into the policy loss).
+        "ref_log_prob": old_log_probs.clone(),
         "advantages": advantages.contiguous(),
     }
     return TensorDict(fields, batch_size=[num_seqs])
