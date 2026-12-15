@@ -177,10 +177,20 @@ def install_local_device_count():
     torch.neuron.device_count = lambda: 1
 
 
+def verl_distributed():
+    """Return the module that owns the process-group initializers in this verl layout."""
+    from verl.utils import distributed
+
+    if not hasattr(distributed, "__path__"):  # verl v0.10.0 ships utils/distributed.py
+        return distributed
+    from verl.utils.distributed import distributed as implementation
+
+    return implementation
+
+
 def install_worker_setup():
     """Install process-group preparation before verl caches the initializer."""
-    from verl.utils.distributed import distributed
-
+    distributed = verl_distributed()
     for name in ("initialize_global_process_group", "initialize_global_process_group_ray"):
         original = getattr(distributed, name)
         if getattr(original, "_neuron_setup", False):

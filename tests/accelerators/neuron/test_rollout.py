@@ -23,23 +23,48 @@ class _FakeHttpServer:
 
 
 @pytest.fixture
-def neuron_vllm():
+def neuron_vllm(request):
     """Exercise our server hooks without importing or starting a vLLM engine."""
-    server_module = "verl.workers.rollout.vllm.vllm_async_server"
+    package = "verl.workers.rollout." + getattr(request, "param", "vllm")
+    server_module = f"{package}.vllm_async_server"
     target = "verl_hardware_plugin.accelerators.neuron.rollout.vllm_neuron"
     upstream = ModuleType(server_module)
     upstream.vLLMHttpServer = _FakeHttpServer
     upstream.vLLMReplica = type("_FakeReplica", (), {})
-    with mock.patch.dict(sys.modules, {server_module: upstream}):
+    parent = ModuleType(package)
+    parent.vllm_async_server = upstream
+    modules = {"verl.workers.rollout.vllm": None, "verl.workers.rollout.vllm_rollout": None}
+    modules.update({package: parent, server_module: upstream})
+    with mock.patch.dict(sys.modules, modules):
         sys.modules.pop(target, None)
         yield importlib.import_module(target)
         sys.modules.pop(target, None)
 
 
+@pytest.mark.parametrize("neuron_vllm", ["vllm", "vllm_rollout"], indirect=True)
 def test_rollout_entry_points_resolve(neuron_vllm):
+    assert issubclass(neuron_vllm.NeuronVLLMHttpServer, _FakeHttpServer)
     assert load_rollout() is neuron_vllm.NeuronVLLMReplica
     extension = neuron_vllm.NeuronVLLMHttpServer._get_worker_extension_cls(None)
     assert get_class(extension) is NeuronWorkerExtension
+
+
+def test_rollout_preserves_missing_vllm_dependency(monkeypatch):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def guarded_import(name, *args, **kwargs):
+        if name == "verl.workers.rollout.vllm":
+            raise ModuleNotFoundError("missing vllm dependency", name="vllm")
+        assert name != "verl.workers.rollout.vllm_rollout"
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.delitem(sys.modules, "verl_hardware_plugin.accelerators.neuron.rollout.vllm_neuron", raising=False)
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+    with pytest.raises(ModuleNotFoundError) as error:
+        load_rollout()
+    assert error.value.name == "vllm"
 
 
 def server(returns):
@@ -126,6 +151,15 @@ def test_generate_validates_configuration_defaults(neuron_vllm, config_value):
         asyncio.run(instance.generate([1], {}, "request"))
 
 
+@pytest.mark.parametrize("neuron_vllm", ["vllm", "vllm_rollout"], indirect=True)
+def test_checkpoint_manager_can_fetch_layout_before_nixl_update(neuron_vllm):
+    instance = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
+    instance.collective_rpc = AsyncMock()
+    assert asyncio.run(instance.fetch_rollout_layout()) is None
+    instance.collective_rpc.assert_not_awaited()
+
+
+@pytest.mark.parametrize("neuron_vllm", ["vllm", "vllm_rollout"], indirect=True)
 @pytest.mark.parametrize("tokens,logprobs", [([2], [-0.4]), ([], None)])
 def test_generate_delegates_and_preserves_abort(neuron_vllm, monkeypatch, tokens, logprobs):
     from omegaconf import OmegaConf
@@ -136,7 +170,8 @@ def test_generate_delegates_and_preserves_abort(neuron_vllm, monkeypatch, tokens
     instance = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
     instance.config = OmegaConf.create({"full_determinism": False})
     params = {"logprobs": True}
-    assert asyncio.run(instance.generate([1], params, "request")) is result
+    assert asyncio.run(instance.generate([1], params, "request", session_id="conversation")) is result
+    assert generate.call_args.kwargs["session_id"] == "conversation"
     assert params == {"logprobs": True}
     assert generate.call_args.args[1]["detokenize"] is False
     if tokens:

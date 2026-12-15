@@ -8,6 +8,11 @@ Trainium2 host.
 
 ## 1. Set up the environment
 
+Use the [Neuron installer](../../../scripts/accelerators/neuron/setup_neuron_public.sh)
+for this guide. It installs the plugin and selects the release sources from
+[`compat/neuron.json`](../../../compat/neuron.json). Keep this environment separate
+from environments that track the general verl main revision in `compat/verl-release.json`.
+
 ### Prepare the host
 
 Start with an idle **Ubuntu 26.04 Trainium2 host** with EFA enabled. Use the SDK
@@ -73,7 +78,7 @@ The [setup script](../../../scripts/accelerators/neuron/setup_neuron_public.sh)
 creates one virtual environment with Python 3.12.13, PyTorch 2.13.0 (CPU wheel),
 the fixed verl commit, Neuron TorchTitan, and vLLM-Neuron. All workers use this environment.
 
-### Source compatibility baseline
+#### Source compatibility baseline
 
 `compat/neuron.json` records release names and their immutable source revisions:
 
@@ -107,12 +112,11 @@ scheduler import adaptation to a separate verl install tree; source checkouts
 remain pristine.
 
 
-The existing **Tests** (`neuron-engine-import`) and daily **verl Main
-Compatibility** (`neuron_check`) workflows install these real CPU dependencies
-and run `tests/accelerators/neuron/test_installed_stack.py` plus
-`tests/accelerators/neuron/test_engine.py` with `REQUIRE_NEURON_ENGINE_IMPORT=1`.
-A failed import fails the job instead of skipping engine tests. No separate
-workflow file is added.
+The **Tests** job `neuron-engine-import` runs the Neuron CPU suite against the pinned
+release. The daily **verl Main Compatibility** job `neuron_check` runs the installed
+stack and engine tests against the upstream main revision under evaluation.
+Both jobs require a successful engine import. CPU rollout tests use stand-ins
+for the vLLM server and replica.
 
 Advance these pins through reviewed PRs after the import and CPU engine tests
 pass. A candidate passing CPU CI is not hardware certification: rerun the
@@ -122,6 +126,8 @@ hardware recipe used verl 0.9.1; the SDK 2.34 release combination requires renew
 hardware validation. Keep the previous environment for rollback. Do not install
 floating `main` in production or automatically promote the daily tracking job.
 
+
+#### Run the installer
 
 Run the following from the plugin checkout. Set `PUBLIC_ENV_ROOT` to an absolute,
 writable path with room for the environment, model weights, and compiler caches.

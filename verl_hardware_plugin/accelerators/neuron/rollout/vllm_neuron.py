@@ -7,15 +7,25 @@ import asyncio
 import logging
 import os
 import time
+from typing import TypeAlias
 
 import ray
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, PlacementGroupSchedulingStrategy
 
 from verl.single_controller.ray.base import RayResourcePool
 from verl.workers.rollout.replica import RolloutMode
-from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer, vLLMReplica
 
 from ..runtime import CoreLease
+
+try:
+    from verl.workers.rollout.vllm import vllm_async_server
+except ModuleNotFoundError as exc:
+    if exc.name != "verl.workers.rollout.vllm":
+        raise
+    from verl.workers.rollout.vllm_rollout import vllm_async_server
+
+vLLMHttpServer: TypeAlias = vllm_async_server.vLLMHttpServer
+vLLMReplica: TypeAlias = vllm_async_server.vLLMReplica
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -58,6 +68,7 @@ class NeuronVLLMHttpServer(vLLMHttpServer):
         mm_processor_kwargs=None,
         priority=0,
         kv_transfer_params=None,
+        session_id=None,
     ):
         # 0.9.1 has no preprocessing/postprocessing hooks. Resolve the same
         # defaults as its generate() before validating the actual sampling policy.
@@ -79,6 +90,7 @@ class NeuronVLLMHttpServer(vLLMHttpServer):
             mm_processor_kwargs=mm_processor_kwargs,
             priority=priority,
             kv_transfer_params=kv_transfer_params,
+            **({"session_id": session_id} if session_id is not None else {}),
         )
         self._validate_output(output, wants_logprobs)
         return output
@@ -194,6 +206,11 @@ class NeuronVLLMHttpServer(vLLMHttpServer):
             "timing_s/neuron_nixl/receive": time.monotonic() - started,
             "neuron_nixl/verified_replicated_parameters": len(self._sync_checksums),
         }
+
+    async def fetch_rollout_layout(self):
+        # This server doubles as the checkpoint worker. Neuron NIXL already
+        # exchanges its layout in init_process_group and needs no ownership RPC.
+        return None
 
     async def close_weight_sync(self):
         if getattr(self, "_sync_connected", False):

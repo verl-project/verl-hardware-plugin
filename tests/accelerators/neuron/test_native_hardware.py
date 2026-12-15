@@ -19,19 +19,28 @@ def test_native_forward_backward_and_checkpoint(tmp_path, monkeypatch, request):
     from tensordict import TensorDict
 
     from verl.trainer.config import CheckpointConfig
-    from verl.utils.distributed.distributed import initialize_global_process_group
-    from verl.utils.logger.metric import Metric
-    from verl.utils.tensor.padding import no_padding_2_padding
-    from verl.utils.tensor.tensordict_utils import assign_non_tensor
     from verl.workers.config import HFModelConfig, TorchtitanOptimizerConfig
     from verl.workers.config.actor import ActorConfig
     from verl.workers.engine_workers import TrainingWorker
     from verl.workers.utils.losses import ppo_loss
     from verl_hardware_plugin.accelerators.neuron.engines.config import NeuronTorchtitanEngineConfig
     from verl_hardware_plugin.accelerators.neuron.engines.torchtitan_neuron import TorchTitanNeuronEngineWithLMHead
+    from verl_hardware_plugin.accelerators.neuron.runtime import verl_distributed
+
+    try:
+        from verl.utils.tensor.padding import no_padding_2_padding
+    except ModuleNotFoundError as exc:
+        if exc.name != "verl.utils.tensor":
+            raise
+        from verl.utils.metric import Metric
+        from verl.utils.tensordict_utils import assign_non_tensor
+        from verl.workers.utils.padding import no_padding_2_padding
+    else:
+        from verl.utils.logger.metric import Metric
+        from verl.utils.tensor.tensordict_utils import assign_non_tensor
 
     monkeypatch.chdir(tmp_path)
-    initialize_global_process_group()
+    verl_distributed().initialize_global_process_group()
     request.addfinalizer(torch.distributed.destroy_process_group)
     world_size = torch.distributed.get_world_size()
     tensor_parallel_size = int(os.environ.get("NEURON_TEST_TP", "1"))
