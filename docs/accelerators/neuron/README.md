@@ -351,9 +351,8 @@ RUN_DIR="$NEURON_EXAMPLE_DIR/runs/longer-$(date +%Y%m%d-%H%M%S)" \
 
 The trainer and each rollout replica still fit on one host each, but they can
 sit on different Trainium2 hosts. `neuron_nixl` then writes every TP slice from
-a trainer rank's HBM to the rollout HBM on the other host over EFA. Each
-receiver is paired with a trainer rank on its own host when one is free;
-receivers on other hosts are spread evenly over the trainer hosts.
+a trainer rank's HBM to the rollout HBM on the other host over EFA. Receivers
+are assigned to trainer ranks round-robin, as on one host.
 
 Prepare every host the same way, with the same absolute paths for
 `PUBLIC_ENV_ROOT`, the model, the data, and the NKI cache: Ray starts every

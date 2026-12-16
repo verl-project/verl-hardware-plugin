@@ -175,11 +175,10 @@ def checkpoint_engine():
         yield importlib.import_module("verl_hardware_plugin.accelerators.neuron.weight_sync.checkpoint_engine")
 
 
-def actor_metadata(node="host-a"):
+def actor_metadata():
     return {
         "schedule": [("model.norm.weight", (4,), "bfloat16")],
         "bucket_size": 1024,
-        "node": node,
         "host": "localhost",
         "port": 12345,
         "timeout_s": 30,
@@ -187,8 +186,8 @@ def actor_metadata(node="host-a"):
     }
 
 
-def rollout_metadata(node="host-a", host="10.0.0.1", rollout_tp=2):
-    return {"rollout_tp": rollout_tp, "node": node, "host": host}
+def rollout_metadata(host="10.0.0.1", rollout_tp=2):
+    return {"rollout_tp": rollout_tp, "host": host}
 
 
 def test_nixl_topology_is_local_and_assigns_every_replica(checkpoint_engine):
@@ -308,10 +307,7 @@ def test_sync_transfers_only_resident_weights_and_skips_empty_buckets(checkpoint
 
 
 def test_nixl_topology_across_hosts_names_every_receiver_host(checkpoint_engine):
-    metadata = [actor_metadata("trainer")] * 4 + [
-        rollout_metadata("rollout-a", "10.0.0.2"),
-        rollout_metadata("rollout-b", "10.0.0.3"),
-    ]
+    metadata = [actor_metadata()] * 4 + [rollout_metadata("10.0.0.2"), rollout_metadata("10.0.0.3")]
     trainer, rollout = checkpoint_engine.NeuronNixlCheckpointEngine.build_topology(4, 2, metadata)
     assert sorted(key for keys in trainer["receivers"] for key in keys) == [(0, 0), (0, 1), (1, 0), (1, 1)]
     assert [len(keys) for keys in trainer["receivers"]] == [1, 1, 1, 1]
@@ -319,25 +315,22 @@ def test_nixl_topology_across_hosts_names_every_receiver_host(checkpoint_engine)
     assert trainer["spec"][0].store_host == "localhost"
 
 
-@pytest.mark.parametrize("missing", ["node", "host"])
-def test_nixl_topology_rejects_a_replica_without_its_host(checkpoint_engine, missing):
+def test_nixl_topology_rejects_a_replica_without_its_host(checkpoint_engine):
     replica = rollout_metadata()
-    del replica[missing]
-    with pytest.raises(ValueError, match="report its Ray node"):
+    del replica["host"]
+    with pytest.raises(ValueError, match="report its host"):
         checkpoint_engine.NeuronNixlCheckpointEngine.build_topology(
             1, 2, [actor_metadata(), rollout_metadata(), replica]
         )
 
 
 @pytest.mark.parametrize("rank", [0, 1])
-def test_every_trainer_rank_reports_its_ray_node(checkpoint_engine, monkeypatch, rank):
+def test_only_trainer_rank_zero_reports_the_store_host(checkpoint_engine, monkeypatch, rank):
     import ray
 
-    monkeypatch.setattr(ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "node-a"))
     monkeypatch.setattr(ray.util, "get_node_ip_address", lambda: "10.0.0.1")
     instance = SimpleNamespace(schedule=[], bucket_size=8, verify_weights=False, rank=rank, port=1234, timeout_s=30)
     metadata = checkpoint_engine.NeuronNixlCheckpointEngine.prepare(instance)
-    assert metadata["node"] == "node-a"
     assert ("host" in metadata) == (rank == 0)
 
 
@@ -348,20 +341,11 @@ def connect_instance(rank, world_size):
 
 
 @pytest.mark.parametrize(
-    "actor_nodes,replica_nodes,rollout_tp",
-    [
-        (["a"] * 32, ["a"] * 4, 8),
-        (["a"] * 2, ["a"], 2),
-        (["a"] * 3, ["a"] * 2, 4),
-        (["a"] * 8, ["a"], 2),
-        (["a"] * 2, ["b"], 2),
-        (["a"] * 64, ["b"] * 8, 8),
-        (["a"] * 4 + ["b"] * 4, ["c"] * 3, 2),
-        (["a"] * 4 + ["b"] * 4, ["a", "b"], 4),
-    ],
+    "world_size,replicas,rollout_tp",
+    [(32, 4, 8), (2, 1, 2), (3, 2, 4), (8, 1, 2), (64, 8, 8), (8, 3, 2)],
 )
-def test_nixl_fanout_assigns_every_receiver_once(
-    checkpoint_engine, monkeypatch, actor_nodes, replica_nodes, rollout_tp
+def test_nixl_fanout_assigns_every_receiver_once_round_robin(
+    checkpoint_engine, monkeypatch, world_size, replicas, rollout_tp
 ):
     stores = []
 
@@ -373,11 +357,10 @@ def test_nixl_fanout_assigns_every_receiver_once(
     monkeypatch.setattr(
         checkpoint_engine, "NixlEndpoint", lambda *args, **kwargs: SimpleNamespace(store=Mock(get=lambda key: b"{}"))
     )
-    world_size, replicas = len(actor_nodes), len(replica_nodes)
-    metadata = [actor_metadata(node) for node in actor_nodes]
-    metadata += [rollout_metadata(node, f"10.0.1.{index}", rollout_tp) for index, node in enumerate(replica_nodes)]
+    metadata = [actor_metadata() for _ in range(world_size)]
+    metadata += [rollout_metadata(f"10.0.1.{index}", rollout_tp) for index in range(replicas)]
     trainer, _ = checkpoint_engine.NeuronNixlCheckpointEngine.build_topology(world_size, replicas, metadata)
-    ownership, loads, pairs = [], [], []
+    ownership, loads = [], []
     for rank in range(world_size):
         instance = connect_instance(rank, world_size)
         checkpoint_engine.NeuronNixlCheckpointEngine.init_process_group(
@@ -386,12 +369,10 @@ def test_nixl_fanout_assigns_every_receiver_once(
         assert instance.connected
         ownership.extend(instance.endpoints)
         loads.append(len(instance.endpoints))
-        pairs.extend((actor_nodes[rank], replica_nodes[replica]) for replica, _ in instance.endpoints)
+        assert all((replica * rollout_tp + tp) % world_size == rank for replica, tp in instance.endpoints)
     assert sorted(ownership) == [(replica, rank) for replica in range(replicas) for rank in range(rollout_tp)]
     assert max(loads) - min(loads) <= 1
     assert stores == [True, *([False] * (world_size - 1))]
-    if set(replica_nodes) <= set(actor_nodes):
-        assert all(sender == receiver for sender, receiver in pairs)
 
 
 def test_reconnect_with_another_assignment_is_rejected(checkpoint_engine, monkeypatch):

@@ -164,7 +164,6 @@ class NeuronVLLMHttpServer(vLLMHttpServer):
             return {
                 "role": "rollout",
                 "rollout_tp": self.config.tensor_model_parallel_size,
-                "node": ray.get_runtime_context().get_node_id(),
                 "host": ray.util.get_node_ip_address(),
             }
         if method == "finalize":
