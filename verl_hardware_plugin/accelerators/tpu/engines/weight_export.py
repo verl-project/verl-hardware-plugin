@@ -139,14 +139,27 @@ def _is_replicated(param: Any) -> bool:
     return not isinstance(param, DTensor) or all(p.is_replicate() for p in param.placements)
 
 
+def _standalone(tensor: torch.Tensor) -> torch.Tensor:
+    """A copy of ``tensor`` in a buffer allocated in ``tensor``'s own shape.
+
+    tpu-sync binds whole device buffers, so an exported tensor must not alias a parameter or be a view into a
+    larger buffer. Under TorchTitan's scan over layers each layer's weight is a row of its layer stack; this gives
+    it its own buffer (validated on TPU for the stack rows of Qwen3.5-35B with bf16 parameters). It is not enough
+    for the gathered layers of flattened stacks, whose device buffer has another shape; see ``_reuploaded``.
+    """
+    out = torch.empty(tuple(tensor.shape), dtype=tensor.dtype, device=tensor.device)
+    out.copy_(tensor)
+    return out
+
+
 def _bf16_on(tensor: torch.Tensor, device: Any) -> torch.Tensor:
     """A bf16 copy of ``tensor`` on ``device`` that never aliases the trainer's parameter storage."""
     out = tensor.to(device, dtype=torch.bfloat16, non_blocking=True)
     if out is tensor or out._base is not None:
         # Already bf16 on the device (or a view): .to() returned the parameter/view itself. The receiver reads the
         # exported tensor as a standalone buffer after the export returns, so it must own its storage and not change
-        # under a later optimizer step.
-        out = out.clone()
+        # under a later optimizer step. Under scan this is every layer's block (a row of its layer stack).
+        out = _standalone(out)
     return out
 
 
@@ -158,7 +171,32 @@ def _owned(tensor: torch.Tensor, aliases_param: bool) -> torch.Tensor:
     the parameter itself, or a view of it (e.g. Qwen3.5's q / k / v rows of the fused ``in_proj_qkv``), which
     tpu-sync rejects and a later optimizer step would mutate.
     """
-    return tensor.clone() if aliases_param or tensor._base is not None else tensor
+    return _standalone(tensor) if aliases_param or tensor._base is not None else tensor
+
+
+def _reuploaded(tensor: torch.Tensor) -> torch.Tensor:
+    """``tensor`` copied to host memory and back: a new device buffer laid out in ``tensor``'s logical shape.
+
+    For the gathered layers of flattened scan stacks (``_is_split_mesh_layer``). Their ``full_tensor()`` comes out of
+    a gather over the split ``(A, ranks // A)`` mesh whose device buffer has another shape, and on TPU neither
+    ``clone()`` nor ``torch.empty(...).copy_()`` gives it a buffer of its own shape: Qwen3.5-35B's
+    ``shared_expert_gate`` (``[1, 2048]``) still failed ``WeightSynchronizer::Create`` with ``base storage buffer
+    shape [2048, 1]`` after either. A host round trip uploads a fresh buffer of the logical shape. These stacks are
+    the ones with fewer rows than the FSDP degree, so the tensors are small (e.g. ``[64, 4096]`` for Qwen3.5-397B).
+    """
+    if tensor.device.type == "cpu":
+        return _standalone(tensor)
+    return tensor.to("cpu").to(tensor.device)
+
+
+def _is_split_mesh_layer(param: DTensor) -> bool:
+    """Whether ``param`` is one layer of a flattened TorchTitan scan stack (``LayerStackHolder.as_layer_shape``).
+
+    Such a layer is viewed in its original ``[A, B, ...]`` shape on a mesh whose FSDP axis is split into
+    ``(A, ranks // A)``, with ``Shard(0), Shard(1)`` on the split axes. Its gathered tensor is a reshape of the
+    stack's flattened row and needs its own buffer (``_standalone``).
+    """
+    return sum(isinstance(p, Shard) for p in param.placements) > 1
 
 
 class TrainerWeights:
@@ -435,4 +473,7 @@ class TrainerWeights:
                 f"placements={param.placements}, shape={tuple(param.shape)}, local={tuple(param.to_local().shape)})"
             )
         converted = param.to(self._device, dtype=wire_dtype, non_blocking=True)
-        return _owned(converted.full_tensor(), aliases_param=converted is param), None, kind
+        full = converted.full_tensor()
+        if _is_split_mesh_layer(param):
+            return _reuploaded(full), None, kind
+        return _owned(full, aliases_param=converted is param), None, kind

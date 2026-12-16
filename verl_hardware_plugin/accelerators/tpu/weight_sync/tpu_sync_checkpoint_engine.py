@@ -246,9 +246,12 @@ def validate_and_sanitize_tensors(
         if not t.is_contiguous():
             t = t.contiguous()
         # tpu-sync transfers whole device buffers, so a view into a larger buffer (e.g. a slice of a fused or
-        # all-gathered tensor) needs its own storage.
+        # all-gathered tensor) needs its own storage. Allocate it in the view's shape and copy, rather than clone():
+        # on TPU a clone can keep the source buffer's shape (see weight_export._standalone).
         if t._base is not None or t.storage_offset() != 0:
-            t = t.clone()
+            own = torch.empty(tuple(t.shape), dtype=t.dtype, device=t.device)
+            own.copy_(t)
+            t = own
 
         sanitized.append((name, t))
 
@@ -456,6 +459,16 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
         cuda_device = gpu_trainer.optional_cuda_device(sorted_weights)
         target_device = cuda_device if cuda_device is not None else torch.device(TPU_SYNC_DEVICE)
         valid_weights = validate_and_sanitize_tensors(sorted_weights, device=target_device)
+        if os.environ.get("VERL_TPU_SYNC_DEBUG_BUFFERS") == "1":
+            # Debug: what tpu-sync is about to bind (WeightSynchronizer::Create checks each tensor against its buffer).
+            for name, t in valid_weights:
+                base = t._base
+                logger.warning(
+                    f"Trainer Rank {self.rank}: tpu-sync bind {name} shape={tuple(t.shape)} stride={t.stride()} "
+                    f"offset={t.storage_offset()} storage_bytes={t.untyped_storage().nbytes()} "
+                    f"need={t.numel() * t.element_size()} base={None if base is None else tuple(base.shape)} "
+                    f"shard={shard_info.get(name)}"
+                )
         self._shard_info = {name: shard_info[name] for name, _ in valid_weights if name in shard_info}
         self._shard_dims = {}
         if self._effective_receive_into_vllm is not False:
