@@ -245,7 +245,10 @@ def _resolve_local_rank() -> Optional[int]:
     """
     import ray
 
-    from verl.utils.distributed.device import get_resource_name
+    try:
+        from verl.utils.distributed.device import get_resource_name
+    except ImportError:  # verl v0.10.0 and older: verl/utils/device.py
+        from verl.utils.device import get_resource_name
 
     if ray.is_initialized():
         return int(ray.get_runtime_context().get_accelerator_ids()[get_resource_name()][0])
@@ -282,7 +285,10 @@ def apply() -> None:
     if _applied:
         return
 
-    import verl.utils.distributed.distributed as distributed
+    from verl.utils import distributed
+
+    if hasattr(distributed, "__path__"):  # verl main: the verl/utils/distributed/ package
+        from verl.utils.distributed import distributed
 
     original_set_numa_affinity = distributed.set_numa_affinity
 
@@ -314,4 +320,4 @@ def apply() -> None:
     distributed.set_numa_affinity = _patched_set_numa_affinity
     _rebind_importers(original_set_numa_affinity, _patched_set_numa_affinity)
     _applied = True
-    logger.info("[verl_hardware_plugin] Patched verl.utils.distributed.distributed.set_numa_affinity for XPU")
+    logger.info("[verl_hardware_plugin] Patched %s.set_numa_affinity for XPU", distributed.__name__)

@@ -207,7 +207,10 @@ def _ray_physical_index():
         if not ray.is_initialized():
             return None
 
-        from verl.utils.distributed.device import get_resource_name
+        try:
+            from verl.utils.distributed.device import get_resource_name
+        except ImportError:  # verl v0.10.0 and older: verl/utils/device.py
+            from verl.utils.device import get_resource_name
 
         accelerator_ids = ray.get_runtime_context().get_accelerator_ids().get(get_resource_name())
         if not accelerator_ids:
