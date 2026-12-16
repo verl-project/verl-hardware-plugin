@@ -87,6 +87,11 @@ from verl_hardware_plugin.accelerators.tpu.engines.cp_layer_transforms import (
     module_available,
 )
 from verl_hardware_plugin.accelerators.tpu.engines.fused_logprob import fused_linear_logprobs_tpu
+from verl_hardware_plugin.accelerators.tpu.engines.scan_names import (
+    collect_trainer_state_dict,
+    is_scan_stack_param_name,
+    scan_aware_param_name,
+)
 from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (
     TPU_PADDED_VALUES_ATTR,
     ContextParallelGather,
@@ -905,9 +910,17 @@ def _partition_params_into_chunks(
         ]
 
     buckets: dict[tuple[int, int, int], list[torch.nn.Parameter]] = {}
+    stack_index: dict[str, int] = {}
     for p, name in zip(params, param_names, strict=True):
         m = _LAYER_FQN_RE.search(name)
-        layer_key = (0, int(m.group(1)) // layers_per_chunk) if m is not None else (1, 0)
+        if m is not None:
+            layer_key = (0, int(m.group(1)) // layers_per_chunk)
+        elif is_scan_stack_param_name(name):
+            # A scan stack already holds one weight kind of every cycle (e.g. 15 layers' experts for Qwen3.5-397B):
+            # give each its own chunk instead of putting all of them in the non-layer chunk.
+            layer_key = (2, stack_index.setdefault(name, len(stack_index)))
+        else:
+            layer_key = (1, 0)
         key = (*layer_key, _mesh_slot(p))
         buckets.setdefault(key, []).append(p)
 
@@ -1582,6 +1595,11 @@ class TorchTitanTPUEngine(BaseEngine):
         ):
             if moe_override not in self.config.override.imports:
                 self.config.override.imports.append(moe_override)
+        # Scan over layers: TorchTitan's MoE router writes its token counter even with the balancer off, which a scan
+        # body rejects; graph_trainer_mode.scan_override_imports adds TorchTitan's override that discards the write.
+        for override_import in graph_trainer_mode.scan_override_imports(tpu_options):
+            if override_import not in self.config.override.imports:
+                self.config.override.imports.append(override_import)
         # engine_kwargs.tpu.splash_attention: torchtitan SplashKnobs for the SplashAttention modules installed below.
         if tpu_options.splash_attention and not self._use_splash_attention:
             raise ValueError("engine_kwargs.tpu.splash_attention needs use_splash_attention")
@@ -1858,7 +1876,10 @@ class TorchTitanTPUEngine(BaseEngine):
             self.lr_scheduler = self.trainer.lr_schedulers
             if self._tpu_options.frozen_param_regex:
                 pattern = re.compile(self._tpu_options.frozen_param_regex)
-                self._frozen_params = [p for m in self.module for n, p in m.named_parameters() if pattern.search(n)]
+                # scan_aware_param_name: under scan, match the stacks' per-layer FQNs (layer_stacks.* names).
+                self._frozen_params = [
+                    p for m in self.module for n, p in m.named_parameters() if pattern.search(scan_aware_param_name(n))
+                ]
                 logger.info(
                     "frozen_param_regex=%r freezes %d parameters",
                     self._tpu_options.frozen_param_regex,
@@ -3237,9 +3258,7 @@ class TorchTitanTPUEngine(BaseEngine):
         if self._is_offload_param:
             self.to(device=get_device_name(), model=True, optimizer=False, grad=False)
 
-        params = {}
-        for module in self.module:
-            params.update(module.state_dict())
+        params = collect_trainer_state_dict(self.module)
 
         if self._is_offload_param:
             self.to(device="cpu", model=True, optimizer=False, grad=False)
