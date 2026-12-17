@@ -50,6 +50,7 @@ PLATFORMS = {
     "tpu": "platform_tpu",
     "neuron": "platform_neuron",
     "supa": "platform_supa",
+    "ppu": "platform_ppu",
 }
 ENGINES = {
     "flagos": ("fsdp_flagos", "megatron_flagos"),
