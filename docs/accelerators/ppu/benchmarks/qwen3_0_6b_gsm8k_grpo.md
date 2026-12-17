@@ -25,12 +25,23 @@ NVIDIA H20 GPUs. Run IDs refer to the [PPU SwanLab project](https://swanlab.cn/@
 ## Repository reference
 
 The [repository reference](https://swanlab.cn/@heavyrain/verl_grpo_gsm8k_math/runs/8h196r8o/chart)
-uses FSDP with **vLLM**, not SGLang. In separate PPU runs, mean reward rose
-from 0.431 to 0.787 for [FSDP](https://swanlab.cn/@zyfzjsc988/verl_ppu/runs/uhpfbh71/chart)
-and from 0.455 to 0.800 for [Megatron](https://swanlab.cn/@zyfzjsc988/verl_ppu/runs/gkjzaa0m/chart)
-(steps 1–10 vs. 91–100). The reference peaked at 0.828 at step 48 and fell to
-0.634 at step 100. The early rise is similar, but the trajectories diverge:
-correlations with the vLLM reference were 0.357 and 0.374, respectively.
+uses FSDP with vLLM. Rewards rise early in both the reference and the PPU runs,
+but the curves diverge later in the first 100 steps. The quantitative comparison
+above uses SGLang on both PPU and H20 to keep the rollout engine consistent.
+
+## Long-run training stability
+
+In separate runs on eight PPU-ZW810E devices, both training backends completed
+all 1,740 GRPO steps with Qwen3-0.6B on GSM8K using SGLang rollout.
+
+| Training backend | Steps completed | Training log |
+| --- | ---: | --- |
+| FSDP | 1,740 / 1,740 | [SwanLab](https://swanlab.cn/@zyfzjsc988/verl_ppu/runs/uhpfbh71/chart) |
+| Megatron | 1,740 / 1,740 | [SwanLab](https://swanlab.cn/@zyfzjsc988/verl_ppu/runs/gkjzaa0m/chart) |
+
+To inspect training and validation over the full schedule, see
+`critic/rewards/mean` and `val-core/openai/gsm8k/acc/mean@4` in each log.
+The H20 comparison above covers only the matched 100-step runs.
 
 ## Reproduce the matched PPU runs
 
