@@ -77,8 +77,8 @@ def rollout_replicas(manager: Any) -> list:
 
 
 def _actor_key(handle: Any) -> Any:
-    actor_id = getattr(handle, "_actor_id", None)
-    return actor_id.hex() if hasattr(actor_id, "hex") else id(handle)
+    to_hex = getattr(getattr(handle, "_actor_id", None), "hex", None)
+    return to_hex() if callable(to_hex) else id(handle)
 
 
 async def refresh_rollout_replicas(manager: Any) -> list:

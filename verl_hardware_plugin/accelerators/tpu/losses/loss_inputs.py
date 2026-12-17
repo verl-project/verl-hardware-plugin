@@ -61,9 +61,10 @@ ROW_PADDING_INVARIANT_POLICY_LOSSES = frozenset(
 )
 # Policy losses whose results count every row: ``geo_mean`` (``torch.mean`` of the per-sequence losses, so pad rows
 # rescale the loss and its gradients) and ``bypass_mode`` (its ``rollout_corr/*`` metrics, e.g. ``training_ppl``,
-# average over every row). They, and losses not listed above (e.g. custom ``register_policy_loss`` losses), keep the
-# exact number of rows.
-ROW_PADDING_VARIANT_POLICY_LOSSES = frozenset({"geo_mean", "bypass_mode"})
+# average over every row). ``triage`` (verl's TRIAGE Gate/Repair loss) is listed here until its row-padding invariance
+# is checked: it needs ``rollout_log_probs`` and its Repair term divides by a per-update segment count. They, and
+# losses not listed above (e.g. custom ``register_policy_loss`` losses), keep the exact number of rows.
+ROW_PADDING_VARIANT_POLICY_LOSSES = frozenset({"geo_mean", "bypass_mode", "triage"})
 # ``agg_loss`` modes: masked sums, with the per-sequence modes dropping rows without valid tokens (``seq_mask``).
 _ROW_PADDING_INVARIANT_AGG_MODES = frozenset(
     {"token-mean", "token-sum", "seq-mean-token-sum", "seq-mean-token-sum-norm", "seq-mean-token-mean"}
