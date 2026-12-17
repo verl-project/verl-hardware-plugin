@@ -38,6 +38,7 @@ import inspect
 import logging
 import math
 import os
+import re
 from collections.abc import Sequence
 from typing import Any, Callable, Optional
 
@@ -215,6 +216,131 @@ def check_kda_document_budget(budget: int, num_documents: int) -> None:
         )
 
 
+# Memory policies scan supports (the scan body is fully recomputed in backward).
+_SCAN_MEMORY_POLICIES = ("full", "full_and_scan_offload")
+
+
+def _env_bool(value: str) -> bool:
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def apply_scan_env_overrides(user_cfg: dict[str, Any], tpu_cfg: dict[str, Any]) -> None:
+    """Applies the ``VERL_TPU_*`` scan env vars in place; they take precedence over the recipe."""
+    _set_from_env(user_cfg, "use_scan_layers", "VERL_TPU_SCAN_LAYERS", _env_bool)
+    _set_from_env(user_cfg, "memory_policy", "VERL_TPU_SCAN_MEMORY_POLICY", str)  # full | full_and_scan_offload
+    _set_from_env(tpu_cfg, "scan_allow_ep_cp", "VERL_TPU_SCAN_ALLOW_EP_CP", _env_bool)
+    _set_from_env(tpu_cfg, "ep_roe_fused_w13_gather", "VERL_TPU_EP_ROE_FUSED_W13_GATHER", _env_bool)
+
+
+def _set_from_env(cfg: dict[str, Any], key: str, env: str, parse: Callable[[str], Any]) -> None:
+    """Sets ``cfg[key] = parse(os.environ[env])`` if ``env`` is set and non-empty."""
+    if value := os.environ.get(env):
+        cfg[key] = parse(value)
+
+
+# With the expert-bias balancer off (Qwen3.5), the MoE router still updates its token counter each forward, and a
+# scan body cannot write to an outside buffer. This TorchTitan override drops that unused write.
+SCAN_DISCARDED_TOKEN_COUNTER_OVERRIDE = (
+    "torchtitan.experiments.tpu.overrides.discarded_token_counter.tpu_discarded_token_counter"
+)
+
+
+def scan_layers_enabled(options: TPUEngineOptions) -> bool:
+    """Whether scan is on, after the ``VERL_TPU_SCAN_*`` env overrides."""
+    user_cfg = dict(options.graph_trainer or {})
+    apply_scan_env_overrides(user_cfg, {})
+    return bool(user_cfg.get("use_scan_layers"))
+
+
+def scan_override_imports(options: TPUEngineOptions) -> list[str]:
+    """TorchTitan ``override.imports`` needed for scan (empty when scan is off)."""
+    if is_graph_trainer_mode(options) and scan_layers_enabled(options):
+        return [SCAN_DISCARDED_TOKEN_COUNTER_OVERRIDE]
+    return []
+
+
+# Parameter names under scan: ``named_parameters()`` returns stacked weights, one per weight kind and position in the
+# layer period, e.g. ``layer_stacks.p3__moe__router__gate__weight`` holds ``moe.router.gate.weight`` of layers 3, 7, ...
+# Routed experts are in ``layer_expert_stacks``; with several scan segments both get a ``_<i>`` suffix.
+# ``state_dict()`` still returns per-layer ``layers.<i>.*`` names.
+_SCAN_STACK_RE = re.compile(r"(?:^|\.)layer_(?:expert_)?stacks(?:_\d+)?\.")
+
+
+def is_scan_stack_param_name(name: str) -> bool:
+    """Whether ``name`` (from ``named_parameters()``) is a scan stack."""
+    return _SCAN_STACK_RE.search(name) is not None
+
+
+def scan_aware_param_name(name: str) -> str:
+    """Turns a stack name back into dotted form so per-layer regexes still match it.
+
+    ``layer_stacks.p3__moe__router__gate__weight`` -> ``layer_stacks.p3.moe.router.gate.weight``. Other names are
+    returned unchanged.
+    """
+    m = _SCAN_STACK_RE.search(name)
+    if m is None:
+        return name
+    return name[: m.end()] + name[m.end() :].replace("__", ".")
+
+
+def collect_trainer_state_dict(modules: Any) -> dict[str, Any]:
+    """Merged ``state_dict()`` of all model parts, with per-layer names, for the weight export.
+
+    Uses ``state_dict()`` because under scan it is the only call that returns per-layer weights (views into the
+    stacks). Raises if a stack name leaks through.
+    """
+    params: dict[str, Any] = {}
+    for module in modules:
+        params.update(module.state_dict())
+    leaked = sorted(name for name in params if is_scan_stack_param_name(name))
+    if leaked:
+        raise RuntimeError(
+            f"weight export got scan layer stacks instead of per-layer weights: {leaked[:4]}"
+            f"{' ...' if len(leaked) > 4 else ''}; state_dict() must return the per-layer views"
+        )
+    return params
+
+
+def sanitize_scan_compile_config(user_cfg: dict[str, Any]) -> list[str]:
+    """Replaces graph-trainer settings that don't work with scan; returns the list of changes.
+
+    * ``memory_policy`` -> ``full`` unless it is already ``full`` or ``full_and_scan_offload``.
+    * ``save_regions`` / ``save_last_n_layers`` cleared (only used by ``tpu_selective``).
+    * ``graph_split`` off (scan runs as one program).
+    * Remat and FSDP barriers off (they need per-layer graph nodes).
+    * ``fsdp_allreduce_slice_parameter_patterns`` cleared (they match per-layer names, which scan replaces).
+    """
+    changes: list[str] = []
+
+    def _set(key: str, value: Any) -> None:
+        if key in user_cfg and user_cfg[key] == value:
+            return
+        if key in user_cfg:
+            changes.append(f"{key}: {user_cfg[key]!r} -> {value!r}")
+        user_cfg[key] = value
+
+    policy = user_cfg.get("memory_policy")
+    if policy not in _SCAN_MEMORY_POLICIES:
+        _set("memory_policy", "full")
+    if user_cfg.get("save_regions"):
+        _set("save_regions", ())
+    if user_cfg.get("save_last_n_layers"):
+        _set("save_last_n_layers", {})
+    gs = user_cfg.get("graph_split")
+    if gs is not None and (gs.get("enabled", False) if isinstance(gs, dict) else getattr(gs, "enabled", False)):
+        changes.append("graph_split.enabled: True -> False")
+        user_cfg.pop("graph_split")
+    if user_cfg.get("enable_remat_barriers"):
+        _set("enable_remat_barriers", False)
+    if user_cfg.get("fsdp_barrier_policy", "none") != "none":
+        _set("fsdp_barrier_policy", "none")
+    if user_cfg.get("fsdp_allreduce_slice_parameter_patterns"):
+        _set("fsdp_allreduce_slice_parameter_patterns", ())
+    # Barriers default to on for tpu_selective; scan never uses them.
+    user_cfg.setdefault("enable_remat_barriers", False)
+    return changes
+
+
 def resolve_memory_policy(options: TPUEngineOptions, activation_checkpoint: str) -> str:
     """TorchTitan graph-trainer memory policy: ``options.graph_trainer``, else analogue of ``activation_checkpoint``."""
     if options.graph_trainer and "memory_policy" in options.graph_trainer:
@@ -255,6 +381,18 @@ def build_graph_trainer_config(
 
     raw_user_cfg = dict(options.graph_trainer or {})
     user_cfg = dict(raw_user_cfg)
+    # graph_trainer.tpu_config holds extra TorchTitan TPUConfig fields (e.g. scan_allow_ep_cp).
+    tpu_cfg_overrides = dict(user_cfg.pop("tpu_config", None) or {})
+    apply_scan_env_overrides(user_cfg, tpu_cfg_overrides)
+    if user_cfg.get("use_scan_layers"):
+        changes = sanitize_scan_compile_config(user_cfg)
+        logger.warning(
+            "TPU trainer_mode=graph_trainer: scan over layers (use_scan_layers, memory_policy=%s); scan adjusted: %s",
+            user_cfg.get("memory_policy"),
+            "; ".join(changes) or "nothing",
+        )
+    elif user_cfg.get("memory_policy") == "full_and_scan_offload":
+        raise ValueError("graph_trainer.memory_policy=full_and_scan_offload needs use_scan_layers=True")
 
     # Normalize save_regions if passed as string or list
     if "save_regions" in user_cfg:
@@ -330,7 +468,13 @@ def build_graph_trainer_config(
 
     # bld_block_layout=False keeps packed [T, D] inputs for the plugin's Splash / varlen attention modules, as in
     # eager_blocks mode.
-    tpu_config = TPUConfig(use_simple_fsdp=True, bld_block_layout=False)
+    tpu_config_fields = {f.name for f in dataclasses.fields(TPUConfig)}
+    unknown = sorted(set(tpu_cfg_overrides) - tpu_config_fields)
+    if unknown:
+        raise ValueError(
+            f"engine_kwargs.tpu.graph_trainer.tpu_config: {unknown} are not fields of this TorchTitan's TPUConfig"
+        )
+    tpu_config = TPUConfig(use_simple_fsdp=True, bld_block_layout=False, **tpu_cfg_overrides)
     compile_config = TpuGraphTrainerCompileConfig(**compile_kwargs)
 
     kwargs = dict(trainer_config_kwargs)
