@@ -3531,3 +3531,84 @@ def test_qwen3_5_ep_fp8_fused_moe_decode_end_to_end(fake_tpu_sync, worker_ext, s
     )
     with pytest.raises(parity.TPUSyncParityError, match=err_pat):
         asyncio.run(tpu_sync_engine.update_tpu_sync_weights(bad_manager, global_steps=0))
+
+
+class _FakeRolloutPool:
+    """verl's ``RolloutPoolHandle`` (verl#8855): the replicas live in the ``LLMServerManager`` actor (``_manager``),
+    and the trainer only sees their actors through ``weight_transfer_targets``."""
+
+    def __init__(self, servers, workers_per_replica, addresses=None):
+        self.servers, self.workers_per_replica = servers, workers_per_replica
+        self.removed: list = []
+        registry = dict(zip(addresses or [], servers, strict=False))
+        pool = self
+
+        class _Owner:
+            def get_server_registry(self):
+                return registry
+
+            def remove_servers(self, server_ids):
+                pool.removed.extend(server_ids)
+
+        self._manager = _FakeActorHandle(_Owner())
+
+    async def weight_transfer_targets(self):
+        return SimpleNamespace(
+            worker_handles=[w for workers in self.workers_per_replica for w in workers],
+            server_handles=list(self.servers),
+            replica_world_sizes=[len(workers) for workers in self.workers_per_replica],
+            wake_server_handles=[],
+            requires_global_steps=False,
+        )
+
+
+def test_rollout_replicas_from_a_rollout_pool():
+    """With a rollout pool the replicas are built from its weight-transfer targets, workers split by world size, and
+    their load-balancer address looked up in the pool owner's server registry."""
+    from verl_hardware_plugin.accelerators.tpu.weight_sync import rollout_replicas as rr
+
+    servers = [_FakeActorHandle(SimpleNamespace()) for _ in range(2)]
+    pool = _FakeRolloutPool(servers, [["w0", "w1"], ["w2", "w3"]], addresses=["10.0.0.1:8000", "10.0.0.2:8000"])
+    # _FakeActorHandle has no _actor_id: the registry is keyed by object identity in this fake.
+    manager = SimpleNamespace(replicas=None, _rollout=pool)
+
+    replicas = asyncio.run(rr.refresh_rollout_replicas(manager))
+
+    assert [(r.replica_rank, r.world_size, r.workers, r.server_address) for r in replicas] == [
+        (0, 2, ["w0", "w1"], "10.0.0.1:8000"),
+        (1, 2, ["w2", "w3"], "10.0.0.2:8000"),
+    ]
+    assert [r.server_handle for r in replicas] == servers
+    assert rr.rollout_replicas(manager) is replicas
+    assert asyncio.run(rr.remove_from_load_balancer(manager, ["10.0.0.2:8000"])) is True
+    assert pool.removed == ["10.0.0.2:8000"]
+    # A manager that keeps its own replicas is used as it is.
+    own = SimpleNamespace(replicas=["a"], _rollout=None)
+    assert asyncio.run(rr.refresh_rollout_replicas(own)) == ["a"] and rr.rollout_pool(own) is None
+
+
+def test_update_tpu_sync_weights_with_a_rollout_pool(fake_tpu_sync, worker_ext):
+    """verl >= #8855 builds the CheckpointEngineManager with a rollout pool (``manager.replicas`` is None): every
+    replica of the pool registers under its own job name, receives in the one transfer and gets its install."""
+    tp, num_replicas = 2, 2
+    weights = _trainer_weights()
+    models = [[_FakeVllmModel(tp) for _ in range(tp)] for _ in range(num_replicas)]
+    samplers = [[_make_sampler(worker_ext, rank, tp, model) for rank, model in enumerate(group)] for group in models]
+    events: list = []
+    manager, _ = _make_manager(
+        [_trainer_engine(0)], lambda rank: iter(weights.items()), None, events, replica_samplers=samplers
+    )
+    servers = [replica.server_handle for replica in manager.replicas]
+    manager.replicas = None
+    manager._rollout = _FakeRolloutPool(servers, [[f"worker{r}.{k}" for k in range(tp)] for r in range(num_replicas)])
+
+    for step in (0, 1):
+        asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=step))
+    assert events.count("install_tpu_sync_weights") == 2 * num_replicas
+    assert [server._obj.global_steps for server in servers] == [1, 1]
+    for group in models:
+        for rank, model in enumerate(group):
+            _assert_state(model, _expected_vllm_state(weights, rank, tp))
+    assert fake_tpu_sync.transfers[-1]["dst_units"] == [
+        TpuSyncId(f"sampler{replica}", str(rank), "weights") for replica in range(num_replicas) for rank in range(tp)
+    ]

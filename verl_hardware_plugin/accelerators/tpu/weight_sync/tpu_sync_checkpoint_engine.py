@@ -49,6 +49,11 @@ from verl_hardware_plugin.accelerators.tpu.engines.weight_export import TrainerW
 from verl_hardware_plugin.accelerators.tpu.options import TPU_SYNC_DEFAULT_PARALLELISM, get_tpu_sync_options
 from verl_hardware_plugin.accelerators.tpu.profilers import timeline
 from verl_hardware_plugin.accelerators.tpu.weight_sync import gpu_trainer, tpu_sync_api
+from verl_hardware_plugin.accelerators.tpu.weight_sync.rollout_replicas import (
+    refresh_rollout_replicas,
+    remove_from_load_balancer,
+    rollout_replicas,
+)
 from verl_hardware_plugin.accelerators.tpu.weight_sync.tpu_sync_parity import (
     post_trainer_stats,
     report_exact_parity,
@@ -839,7 +844,7 @@ def _sampler_job_name(replica: Any, index: int) -> str:
     A rollout worker registers as (job name, rank within its replica). With several replicas the ranks
     ``0..TP-1`` would all collide under one name, and the controller would wait for ranks ``TP..N*TP-1``
     that nothing registers. The name is keyed on ``replica_rank``, not on the replica's position in
-    ``manager.replicas``, so a replica keeps its name (and the registration its workers memoize on the
+    the rollout's replica list, so a replica keeps its name (and the registration its workers memoize on the
     first sync) when replicas are added or removed.
     """
     return f"sampler{_replica_rank(replica, index)}"
@@ -970,9 +975,12 @@ async def update_tpu_sync_weights(manager: Any, global_steps: Optional[int] = No
     # job names, so its planner puts rank k of every replica into one broadcast tree, seeds a few of them from
     # the trainer and relays between the rollout hosts. One transfer per replica would make the trainer push
     # every byte once per replica instead.
+    # With verl's rollout pool (verl#8855) the replicas live in the LLMServerManager actor: look them up for this
+    # sync; every helper below reads the same list (rollout_replicas).
+    replicas = await refresh_rollout_replicas(manager)
     dst_units = [
         tpu_sync_api.unit_id(_sampler_job_name(replica, replica_idx), str(rank))
-        for replica_idx, replica in enumerate(manager.replicas)
+        for replica_idx, replica in enumerate(replicas)
         for rank in range(_rollout_world_size(replica))
     ]
 
@@ -993,9 +1001,9 @@ async def update_tpu_sync_weights(manager: Any, global_steps: Optional[int] = No
     #    - With receive_into_vllm ("auto" or "on"), the trainer exports dense weights in vLLM's layout when supported.
     #    - Even when receive_into_vllm is "off", ``moe_quant`` / ``moe_quant_ineligible_reason`` let ``TrainerWeights``
     #      auto-discover (or fail fast on) trainer-side MoE quantization without activating dense receive_into_vllm.
-    if manager.replicas and not getattr(manager, "_tpu_sync_vllm_params_checked", False):
+    if replicas and not getattr(manager, "_tpu_sync_vllm_params_checked", False):
         try:
-            described = await manager.replicas[0].server_handle.collective_rpc.remote(method="describe_vllm_params")
+            described = await replicas[0].server_handle.collective_rpc.remote(method="describe_vllm_params")
         except Exception:
             if options.receive_into_vllm != "off":
                 raise
@@ -1437,10 +1445,12 @@ def _dead_replica_keys(manager: Any) -> set[str]:
 
 
 def _live_replicas(manager: Any) -> list[tuple[int, Any]]:
-    """``(index, replica)`` of every replica in ``manager.replicas`` that has not been dropped."""
+    """``(index, replica)`` of every rollout replica (``rollout_replicas``) that has not been dropped."""
     dead = _dead_replica_keys(manager)
     return [
-        (index, replica) for index, replica in enumerate(manager.replicas) if _replica_key(replica, index) not in dead
+        (index, replica)
+        for index, replica in enumerate(rollout_replicas(manager))
+        if _replica_key(replica, index) not in dead
     ]
 
 
@@ -1464,7 +1474,7 @@ def _rollout_load_balancers() -> list[tuple[list[str], Any]]:
 async def _drop_replicas(manager: Any, failed: list[tuple[int, Any, BaseException]], what: str, global_steps) -> None:
     """Drops replicas that failed or timed out on a weight-sync RPC, from the sync and from request routing.
 
-    A dropped replica keeps its place in ``manager.replicas`` (and its units in the transfer, whose plan is cached for
+    A dropped replica keeps its place in the replica list (and its units in the transfer, whose plan is cached for
     that destination), so the remaining replicas reuse the cached plan; it is only skipped by every RPC from now on.
     Taking it out of the load balancer matters as much as unblocking the sync: a dead engine fails its requests at
     once, so a least-in-flight balancer would otherwise send it most new sessions.
@@ -1478,8 +1488,14 @@ async def _drop_replicas(manager: Any, failed: list[tuple[int, Any, BaseExceptio
         logger.error(
             f"[TPU-SYNC] Step {global_steps}: rollout replica {_replica_rank(replica, index)} ({key}) failed "
             f"{what} ({type(err).__name__}: {err}); dropping it from the weight sync and from request routing for the "
-            f"rest of the run ({len(dead)}/{len(manager.replicas)} replicas dropped)"
+            f"rest of the run ({len(dead)}/{len(rollout_replicas(manager))} replicas dropped)"
         )
+    # verl >= #8855: the load balancer lives in the LLMServerManager actor that owns the rollout pool.
+    pool_addresses = [replica.server_address for _, replica, _ in failed if getattr(replica, "server_address", None)]
+    try:
+        await remove_from_load_balancer(manager, pool_addresses)
+    except Exception as e:
+        logger.warning(f"[TPU-SYNC] Failed to remove {pool_addresses} from the rollout load balancer: {e}")
     for addresses, balancer in _rollout_load_balancers():
         gone = [key for key in keys if key in addresses]
         if not gone:
@@ -1488,7 +1504,7 @@ async def _drop_replicas(manager: Any, failed: list[tuple[int, Any, BaseExceptio
             await asyncio.wait_for(balancer.remove_servers.remote(gone), timeout=60)
         except Exception as e:
             logger.warning(f"[TPU-SYNC] Failed to remove {gone} from the rollout load balancer: {e}")
-    if len(dead) >= len(manager.replicas):
+    if len(dead) >= len(rollout_replicas(manager)):
         first_error = failed[0][2]
         raise RuntimeError(
             f"[TPU-SYNC] Step {global_steps}: every rollout replica failed {what}; cannot continue "
@@ -1545,10 +1561,11 @@ async def _run_on_live_replicas(manager: Any, what: str, manager_call, replica_c
 
 
 def _replica_labels(manager: Any) -> list[str]:
-    """Names each of ``manager.replicas`` in the parity log lines (empty strings with one replica)."""
-    if len(manager.replicas) == 1:
+    """Names each rollout replica in the parity log lines (empty strings with one replica)."""
+    replicas = rollout_replicas(manager)
+    if len(replicas) == 1:
         return [""]
-    return [f" | replica {_replica_rank(replica, index)}" for index, replica in enumerate(manager.replicas)]
+    return [f" | replica {_replica_rank(replica, index)}" for index, replica in enumerate(replicas)]
 
 
 async def _verify_parity(manager: Any, global_steps: Optional[int]) -> None:
