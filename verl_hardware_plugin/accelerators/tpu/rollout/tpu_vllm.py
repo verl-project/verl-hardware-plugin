@@ -30,6 +30,7 @@ import inspect
 import logging
 import os
 import socket
+import time
 import uuid
 
 import ray
@@ -45,6 +46,10 @@ from verl_hardware_plugin.accelerators.tpu.platform_tpu import (
     single_host_tpu_topology,
 )
 from verl_hardware_plugin.accelerators.tpu.profilers.tpu_vllm_timeline import vLLMServerTimelineMixin
+from verl_hardware_plugin.accelerators.tpu.rollout.keep_kv_errors import (
+    KeepKVUnsupportedError,
+    SubmissionGateTimeoutError,
+)
 from verl_hardware_plugin.accelerators.tpu.rollout.tpu_vllm_patches import (
     SUBHOST_ENGINE_ID_ENV,
     SUBHOST_MEGASCALE_PORT_ENV,
@@ -53,6 +58,11 @@ from verl_hardware_plugin.accelerators.tpu.rollout.tpu_vllm_patches import (
 from verl_hardware_plugin.accelerators.tpu.weight_sync.weight_sync_backends import TPU_SYNC_BACKEND, canonical_backend
 
 logger = logging.getLogger(__name__)
+
+try:  # verl's own bound for abort_all_requests' gate barrier, so both pause paths wait the same.
+    from verl.workers.rollout.vllm.vllm_async_server import _GATE_BARRIER_TIMEOUT_S
+except ImportError:  # a verl without the gate barrier; pause_generation_keep_kv refuses to run there
+    _GATE_BARRIER_TIMEOUT_S = 60.0
 
 # vLLM imports the worker extension by name in its worker processes.
 TPU_SYNC_WORKER_EXTENSION_CLS = (
@@ -249,6 +259,18 @@ def subhost_engine_env(slot: int, devices_per_engine: int, replica_rank: int) ->
     }
 
 
+_KEEP_NEEDS_VLLM_032 = "keep_kv_across_sync needs vLLM >= 0.32, whose AsyncLLM.pause_generation takes mode='keep'"
+
+
+def _accepts_keyword(fn, name: str) -> bool:
+    """Whether ``fn`` takes keyword ``name`` (True when its signature cannot be read or it takes ``**kwargs``)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return True
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 class TPUvLLMHttpServer(vLLMServerTimelineMixin, vLLMHttpServer):
     """``vLLMHttpServer`` with the TPU engine arguments."""
 
@@ -285,27 +307,92 @@ class TPUvLLMHttpServer(vLLMServerTimelineMixin, vLLMHttpServer):
         The tpu-sync checkpoint engine calls this instead of ``abort_all_requests`` when
         ``engine_kwargs.tpu-sync.keep_kv_across_sync`` is set. vLLM's ``keep`` mode freezes the scheduler with the
         requests in place, and ``clear_cache=False`` keeps their KV blocks and the prefix cache, so after
-        ``resume_generation`` the requests continue decoding with the new weights. Requests that arrive meanwhile are
-        queued by the engine and scheduled after the resume.
+        ``resume_generation`` the requests continue decoding with the new weights.
+
+        Like ``abort_all_requests``, this closes verl's submission gate first and waits for the admissions already
+        past it to land in the engine. Requests that arrive during the sync park at the gate until
+        ``resume_generation`` reopens it, after ``set_global_steps``, so they are salted (``prefix_cache_salt``) and
+        tagged with the weights they actually run on. If the pause fails, the gate is reopened before the error
+        propagates.
+
+        Requests admitted before the gate closed keep the salt of the version they were admitted on, including
+        those still waiting in vLLM's scheduler queue without a prefill: after the resume they prefill on the new
+        weights and may read and write blocks under that older salt. Like the running requests, they straddle the
+        sync by design, and their start version is the admission version. No request admitted after the gate
+        closes uses an older salt.
 
         Returns:
             The number of requests kept in flight (0 on the actors of a multi-node replica that own no engine).
 
         Raises:
-            RuntimeError: vLLM's ``pause_generation`` takes no ``mode`` (vLLM older than 0.32).
+            KeepKVUnsupportedError: vLLM's ``pause_generation`` takes no ``mode`` (vLLM older than 0.32), or this
+                verl has no submission gate. The caller may abort instead.
+            SubmissionGateTimeoutError: with ``external_kv_cache_invalidation="salt"``, an admission did not land
+                before the gate timeout. The weight update must not proceed.
         """
-        # Only node rank 0 owns AsyncLLM (see vLLMHttpServer.abort_all_requests).
+        # Only node rank 0 owns AsyncLLM and serves generate (see vLLMHttpServer.abort_all_requests).
         if self.node_rank != 0:
             return 0
-        kept = len(self.engine.output_processor.request_states)
+        if not all(hasattr(self, name) for name in ("_submission_paused", "_resume_event", "_admitting")):
+            raise KeepKVUnsupportedError(
+                "keep_kv_across_sync needs a verl whose vLLMHttpServer has the submission gate"
+            )
+        # Checked before closing the gate, so an unsupported vLLM falls back to aborting without first waiting out
+        # the in-flight admissions.
+        if not _accepts_keyword(self.engine.pause_generation, "mode"):
+            raise KeepKVUnsupportedError(_KEEP_NEEDS_VLLM_032)
         try:
-            await self.engine.pause_generation(mode="keep", clear_cache=False)
-        except TypeError as e:
-            raise RuntimeError(
-                "keep_kv_across_sync needs vLLM >= 0.32, whose AsyncLLM.pause_generation takes mode='keep'"
-            ) from e
+            await self._close_submission_gate_for_sync()
+            kept = len(self.engine.output_processor.request_states)
+            try:
+                await self.engine.pause_generation(mode="keep", clear_cache=False)
+            except TypeError as e:
+                # The signature check above normally catches an old vLLM; a TypeError raised inside pause_generation is
+                # classified the same way, which only makes the sync abort (re-closing the gate and clearing caches).
+                raise KeepKVUnsupportedError(_KEEP_NEEDS_VLLM_032) from e
+        except BaseException:
+            # Never leave the gate closed behind a failed pause: requests would park until some later resume.
+            await self._reopen_submission_gate()
+            raise
         logger.info(f"Paused generation for a weight sync, keeping {kept} requests and their KV cache")
         return kept
+
+    async def _reopen_submission_gate(self) -> None:
+        """Reopens verl's submission gate after a failed keep pause.
+
+        Calls verl's ``vLLMHttpServer.open_submission_gate`` directly, bypassing the timeline's wrapper (there was no
+        completed pause to record); a verl without it gets the same state set here.
+        """
+        open_gate = getattr(vLLMHttpServer, "open_submission_gate", None)
+        if open_gate is not None:
+            await open_gate(self)
+            return
+        self._rejecting = False
+        self._submission_paused = False
+        self._resume_event.set()
+
+    async def _close_submission_gate_for_sync(self) -> None:
+        """Closes verl's submission gate and waits for in-flight admissions, as ``abort_all_requests`` does.
+
+        New requests park in ``_park_until_admitted`` until ``open_submission_gate`` (run by
+        ``resume_generation``). Under ``external_kv_cache_invalidation="salt"`` a straggler would run on the new
+        weights under the old salt, so a timeout raises; otherwise it logs and proceeds.
+        """
+        self._submission_paused = True
+        self._rejecting = False
+        self._resume_event.clear()
+        deadline = time.monotonic() + _GATE_BARRIER_TIMEOUT_S
+        while self._admitting > 0:
+            if time.monotonic() > deadline:
+                if getattr(self.config, "external_kv_cache_invalidation", "reset") == "salt":
+                    raise SubmissionGateTimeoutError(
+                        f"Submission gate barrier timed out with {self._admitting} admission(s) in flight"
+                    )
+                logger.warning(
+                    "Submission gate barrier timed out with %d admission(s) in flight, proceeding", self._admitting
+                )
+                break
+            await asyncio.sleep(0.01)
 
 
 class TPUvLLMReplica(vLLMReplica):
