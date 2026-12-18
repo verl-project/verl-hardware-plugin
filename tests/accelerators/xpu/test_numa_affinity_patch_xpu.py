@@ -44,14 +44,23 @@ class _Recorder:
         self.pinned_ranks = []
 
 
-@pytest.fixture
-def stub_verl(monkeypatch):
+_NEW_LAYOUT_ONLY = ("verl.utils.distributed.distributed", "verl.utils.distributed.device")
+
+
+@pytest.fixture(params=["package", "legacy"])
+def stub_verl(request, monkeypatch):
     """Build a fake verl package mimicking the real dispatch shape.
 
     Returns a factory so each test can choose the selected platform, whether
     Ray is initialised, and what LOCAL_RANK is set to.
+
+    Parametrized over verl's two module layouts: "package" is verl main, where
+    `verl/utils/distributed/` is a package holding `distributed.py` and
+    `device.py`; "legacy" is verl v0.10.0 and older, with `verl/utils/distributed.py`
+    and `verl/utils/device.py`. Every test runs on both.
     """
     created = []
+    legacy = request.param == "legacy"
 
     def factory(
         platform_device_name="xpu", ray_initialized=False, accel_id="3", local_rank=None, platform_raises=False
@@ -70,22 +79,30 @@ def stub_verl(monkeypatch):
         utils.__path__ = []
         verl.utils = utils
 
-        distributed_pkg = mod("verl.utils.distributed")
-        distributed_pkg.__path__ = []
-        utils.distributed = distributed_pkg
-
-        distributed = mod("verl.utils.distributed.distributed")
-
         def set_numa_affinity():
             """Stand-in for verl-core's pynvml implementation."""
             recorder.original_calls += 1
 
-        distributed.set_numa_affinity = set_numa_affinity
-        distributed_pkg.distributed = distributed
+        if legacy:
+            # A plain module, not a package: the new-layout submodules must not
+            # resolve, even if a real verl imported earlier left them in sys.modules.
+            for name in _NEW_LAYOUT_ONLY:
+                monkeypatch.delitem(sys.modules, name, raising=False)
+            distributed = mod("verl.utils.distributed")
+            utils.distributed = distributed
+            device = mod("verl.utils.device")
+            utils.device = device
+        else:
+            distributed_pkg = mod("verl.utils.distributed")
+            distributed_pkg.__path__ = []
+            utils.distributed = distributed_pkg
+            distributed = mod("verl.utils.distributed.distributed")
+            distributed_pkg.distributed = distributed
+            device = mod("verl.utils.distributed.device")
+            distributed_pkg.device = device
 
-        device = mod("verl.utils.distributed.device")
+        distributed.set_numa_affinity = set_numa_affinity
         device.get_resource_name = lambda: "GPU"
-        distributed_pkg.device = device
 
         plugin = mod("verl.plugin")
         plugin.__path__ = []
