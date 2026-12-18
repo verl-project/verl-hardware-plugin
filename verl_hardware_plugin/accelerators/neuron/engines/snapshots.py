@@ -17,11 +17,16 @@ def _sharded_parameters(model):
     return dict(model.named_parameters())
 
 
+def _trainable_parameters(model):
+    # A frozen LoRA base never changes between policy versions.
+    return {name: parameter for name, parameter in _sharded_parameters(model).items() if parameter.requires_grad}
+
+
 def save_model_parts(model_parts):
     snapshots = []
     for module in model_parts:
         snapshot = {}
-        for name, parameter in _sharded_parameters(module).items():
+        for name, parameter in _trainable_parameters(module).items():
             local = parameter.to_local() if isinstance(parameter, DTensor) else parameter
             spec = parameter._spec if isinstance(parameter, DTensor) else None
             snapshot[name] = (local.detach().to("cpu", copy=True), spec)
@@ -32,7 +37,7 @@ def save_model_parts(model_parts):
 @torch.no_grad()
 def restore_model_parts(model_parts, snapshots):
     for module, snapshot in zip(model_parts, snapshots, strict=True):
-        parameters = _sharded_parameters(module)
+        parameters = _trainable_parameters(module)
         if parameters.keys() != snapshot.keys():
             raise ValueError("Policy snapshot parameter names changed")
         for name, parameter in parameters.items():
