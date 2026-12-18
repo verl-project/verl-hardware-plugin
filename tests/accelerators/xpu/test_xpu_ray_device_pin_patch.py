@@ -25,8 +25,18 @@ class _DeviceRecorder:
 
     def __init__(self):
         self.pinned = []
+        self.count = 2  # devices torch enumerates after init()
+
+    def init(self):
+        pass
+
+    def device_count(self):
+        return self.count
 
     def set_device(self, index):
+        if not 0 <= index < self.count:
+            # What torch.xpu.set_device() raises for an index it does not have.
+            raise RuntimeError(f"The device index is out of range. It must be in [0, {self.count}), but got {index}")
         self.pinned.append(index)
 
 
@@ -68,7 +78,16 @@ def recorder(monkeypatch):
 def ray_actor(monkeypatch):
     """Fake a Ray actor that holds accelerator ids, plus the worker env."""
 
-    state = {"ids": ["1"], "initialized": True, "runtime_context_calls": 0}
+    # startup_mask: ZE_AFFINITY_MASK when the process was exec'd (None = unset,
+    # an OSError instance = /proc/self/environ unreadable).
+    # ray_manages_ze: Ray's Intel GPU manager owns "GPU" (dpctl installed), so its ids are card numbers.
+    state = {
+        "ids": ["1"],
+        "initialized": True,
+        "runtime_context_calls": 0,
+        "startup_mask": None,
+        "ray_manages_ze": True,
+    }
 
     class _RuntimeContext:
         def get_accelerator_ids(self):
@@ -92,6 +111,16 @@ def ray_actor(monkeypatch):
     }.items():
         monkeypatch.setenv(key, val)
     monkeypatch.delenv("LOCAL_RANK", raising=False)
+    monkeypatch.delenv("ZE_AFFINITY_MASK", raising=False)
+
+    # Never read the test runner's own /proc/self/environ.
+    def _startup_affinity_mask():
+        if isinstance(state["startup_mask"], OSError):
+            raise state["startup_mask"]
+        return state["startup_mask"]
+
+    monkeypatch.setattr(patch, "_startup_affinity_mask", _startup_affinity_mask)
+    monkeypatch.setattr(patch, "_ray_manages_ze_affinity_mask", lambda: state["ray_manages_ze"])
     # Ray's default: it masks the actor itself, so no NOSET variable is set.
     for key in list(os.environ):
         if key.startswith("RAY_EXPERIMENTAL_NOSET_"):
@@ -109,7 +138,9 @@ def test_core_alone_leaves_every_rank_on_device_zero(ray_actor, recorder):
     assert worker._local_rank == 0
 
 
-def test_patch_pins_the_physical_id_ray_assigned(ray_actor, recorder):
+def test_patch_pins_rays_card_when_nothing_is_masked(ray_actor, recorder):
+    """No mask at process start: torch sees every card in card order, so the
+    card number Ray assigned is also its torch index."""
     patch.apply()
 
     worker = Worker()
@@ -345,3 +376,208 @@ def test_apply_is_idempotent(ray_actor, recorder):
     Worker()
 
     assert recorder.pinned == [1]
+
+
+# Ray's accelerator id is a card number from ZE_AFFINITY_MASK; set_device()
+# takes a position among the devices torch enumerated. Ray narrows the worker's
+# mask to its card only after the process started, and torch-xpu keeps the
+# devices of the mask at start, so the index is the card's position there --
+# or 0 in Ray's one-card mask, if torch ever honours it.
+@pytest.mark.parametrize(
+    "startup_mask, ray_mask, count, card, expected",
+    [
+        (None, "3", 8, "3", 3),  # nothing masked at start: every card visible
+        ("0,1", "1", 2, "1", 1),  # mask starting at 0: card number == index
+        ("2,3", "2", 2, "2", 0),
+        ("2,3", "3", 2, "3", 1),  # used to call set_device(3): out of range
+        ("1", "1", 1, "1", 0),  # used to call set_device(1): out of range
+        ("4,6", "6", 2, "6", 1),  # not contiguous
+        ("2,3", "3", 1, "3", 0),  # torch honours Ray's mask: one device
+        ("3,1", "3", 2, "3", 1),  # Level Zero lists cards in card order, not mask order
+        ("3,1", "1", 2, "1", 0),
+        ("2,0,3", "2", 3, "2", 1),
+        ("3,2,1,0", "3", 4, "3", 3),
+    ],
+)
+def test_patch_pins_the_cards_position_in_the_mask_torch_enumerated(
+    ray_actor, recorder, monkeypatch, startup_mask, ray_mask, count, card, expected
+):
+    ray_actor["startup_mask"] = startup_mask
+    ray_actor["ids"] = [card]
+    monkeypatch.setenv("ZE_AFFINITY_MASK", ray_mask)
+    recorder.count = count
+    patch.apply()
+
+    worker = Worker()
+
+    assert recorder.pinned == [expected]
+    assert os.environ["LOCAL_RANK"] == str(expected)
+    assert worker._local_rank == expected
+
+
+def test_two_ranks_on_cards_2_and_3_get_different_devices(ray_actor, recorder, monkeypatch):
+    """The regression that mapping in Ray's current mask would cause: card 2 in
+    ["2"] and card 3 in ["3"] are both 0, so every rank lands on one card."""
+    ray_actor["startup_mask"] = "2,3"
+    patch.apply()
+
+    for card in ("2", "3"):
+        ray_actor["ids"] = [card]
+        monkeypatch.setenv("ZE_AFFINITY_MASK", card)
+        Worker()
+
+    assert recorder.pinned == [0, 1]
+
+
+def test_card_outside_every_mask_raises_instead_of_pinning_a_wrong_device(ray_actor, recorder, monkeypatch):
+    ray_actor["startup_mask"] = "2,3"
+    ray_actor["ids"] = ["5"]
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "5")
+
+    patch.apply()
+
+    with pytest.raises(RuntimeError, match="card 5"):
+        Worker()
+    assert recorder.pinned == []
+
+
+def test_late_fallback_maps_the_card_too(ray_actor, recorder, monkeypatch):
+    """Same conversion on the ``_configure_with_store`` fallback path."""
+    ray_actor["startup_mask"] = "2,3"
+    ray_actor["ids"] = ["3"]
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "3")
+    original_setup = Worker._setup_env_cuda_visible_devices
+
+    def _setup_that_builds_the_platform(self):
+        patch.apply()
+        return original_setup(self)
+
+    with monkeypatch.context() as m:
+        m.setattr(Worker, "_setup_env_cuda_visible_devices", _setup_that_builds_the_platform)
+        worker = Worker()
+
+    assert recorder.pinned == [1]
+    assert worker._local_rank == 1
+
+
+def test_in_flight_fallback_maps_the_card_too(ray_actor, recorder, monkeypatch):
+    """Same conversion on the in-flight ``_configure_with_store`` path."""
+    monkeypatch.setenv("VERL_PLATFORM", "intel")
+    ray_actor["startup_mask"] = "2,3"
+    ray_actor["ids"] = ["3"]
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "3")
+    original_env_keys = Worker.env_keys.__func__
+
+    def _env_keys_that_builds_the_platform(cls):
+        patch.apply()
+        return original_env_keys(cls)
+
+    monkeypatch.setattr(Worker, "env_keys", classmethod(_env_keys_that_builds_the_platform))
+
+    worker = Worker()
+
+    assert recorder.pinned == [1]
+    assert worker._local_rank == 1
+
+
+def test_startup_affinity_mask_reads_the_exec_environment(tmp_path):
+    """``_startup_affinity_mask()`` returns the mask the process was started
+    with, not a later ``os.environ`` change (what Ray does in a worker)."""
+    import subprocess
+    import sys
+
+    script = (
+        "import os\n"
+        "from verl_hardware_plugin.accelerators.xpu.patches import ray_device_pin_patch as p\n"
+        "os.environ['ZE_AFFINITY_MASK'] = '3'\n"
+        "print(p._startup_affinity_mask())\n"
+    )
+    env = dict(os.environ, ZE_AFFINITY_MASK="2,3")
+    out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True, env=env)
+
+    assert out.stdout.split()[-1] == "2,3"
+
+
+def test_without_rays_intel_manager_the_id_is_already_the_index(ray_actor, recorder, monkeypatch):
+    """No dpctl: Ray's "GPU" is NVIDIA-managed, it leaves ZE_AFFINITY_MASK at the
+    startup value and hands out positions 0..n-1, which must not be looked up as
+    card numbers (card 0 is not in "2,3")."""
+    ray_actor["ray_manages_ze"] = False
+    ray_actor["startup_mask"] = "2,3"
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "2,3")
+    patch.apply()
+
+    for position in ("0", "1"):
+        ray_actor["ids"] = [position]
+        Worker()
+
+    assert recorder.pinned == [0, 1]
+
+
+def test_without_rays_intel_manager_an_out_of_range_id_raises(ray_actor, recorder, monkeypatch):
+    """Ray told about more GPUs than torch sees: position 2 of 2 devices must
+    not be looked up as card 2 in "2,3" (index 0, already rank 0's device)."""
+    ray_actor["ray_manages_ze"] = False
+    ray_actor["startup_mask"] = "2,3"
+    ray_actor["ids"] = ["2"]
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "2,3")
+    patch.apply()
+
+    with pytest.raises(RuntimeError, match="GPU 2"):
+        Worker()
+    assert recorder.pinned == []
+
+
+def test_unreadable_startup_mask_is_not_taken_as_unset(ray_actor, recorder, monkeypatch):
+    """Started under "1,3", Ray narrowed to "1", torch sees 2 devices: if the
+    startup mask cannot be read, card 1 must not fall back to index 1 (card 3)."""
+    ray_actor["startup_mask"] = OSError("no /proc")
+    ray_actor["ids"] = ["1"]
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "1")
+    patch.apply()
+
+    with pytest.raises(RuntimeError, match="unreadable"):
+        Worker()
+    assert recorder.pinned == []
+
+
+def test_unreadable_startup_mask_still_maps_through_the_current_mask(ray_actor, recorder, monkeypatch):
+    """NOSET case: Ray left the mask alone, so the current one is what torch enumerated."""
+    ray_actor["startup_mask"] = OSError("no /proc")
+    ray_actor["ids"] = ["3"]
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "1,3")
+    patch.apply()
+
+    Worker()
+
+    assert recorder.pinned == [1]
+
+
+def test_startup_affinity_mask_raises_when_environ_is_unreadable(monkeypatch):
+    import builtins
+
+    real_open = builtins.open
+
+    def _open(path, *args, **kwargs):
+        if path == "/proc/self/environ":
+            raise PermissionError(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", _open)
+
+    with pytest.raises(OSError):
+        patch._startup_affinity_mask()
+
+
+@pytest.mark.parametrize("env_var, expected", [("ZE_AFFINITY_MASK", True), ("CUDA_VISIBLE_DEVICES", False)])
+def test_ray_manages_ze_affinity_mask_asks_rays_gpu_manager(monkeypatch, env_var, expected):
+    import ray._private.accelerators as accelerators
+
+    class _Manager:
+        @staticmethod
+        def get_visible_accelerator_ids_env_var():
+            return env_var
+
+    monkeypatch.setattr(accelerators, "get_accelerator_manager_for_resource", lambda name: _Manager)
+
+    assert patch._ray_manages_ze_affinity_mask() is expected
