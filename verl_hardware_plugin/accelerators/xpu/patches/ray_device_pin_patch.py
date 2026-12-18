@@ -91,14 +91,13 @@ def _split_mask(mask: Optional[str]) -> list[str]:
 
 def _startup_affinity_mask() -> Optional[str]:
     """``ZE_AFFINITY_MASK`` as it was when this process was exec'd, before Ray
-    rewrote ``os.environ`` for the worker. None if unset or unreadable."""
-    try:
-        with open("/proc/self/environ", "rb") as f:
-            for entry in f.read().split(b"\0"):
-                if entry.startswith(b"ZE_AFFINITY_MASK="):
-                    return entry.split(b"=", 1)[1].decode()
-    except OSError:
-        pass
+    rewrote ``os.environ`` for the worker. None if it was unset; raises
+    ``OSError`` if ``/proc/self/environ`` cannot be read, since an unknown
+    startup mask must not be mistaken for an absent one."""
+    with open("/proc/self/environ", "rb") as f:
+        for entry in f.read().split(b"\0"):
+            if entry.startswith(b"ZE_AFFINITY_MASK="):
+                return entry.split(b"=", 1)[1].decode()
     return None
 
 
@@ -133,24 +132,41 @@ def _torch_device_index(physical: int) -> int:
     # devices torch will use.
     device.init()
     count = device.device_count()
-    if not _ray_manages_ze_affinity_mask() and 0 <= physical < count:
-        # Ray's id is already a position among the devices torch sees.
-        return physical
+    if not _ray_manages_ze_affinity_mask():
+        # Ray's id is a position among the devices torch sees, never a card
+        # number: one past the end is a misconfiguration (Ray told about more
+        # GPUs than torch enumerates), not a card to look up in the mask.
+        if 0 <= physical < count:
+            return physical
+        raise RuntimeError(
+            f"[verl_hardware_plugin] Ray assigned GPU {physical}, but this process sees {count} XPU device(s); "
+            "Ray's GPU resource is not managed by its Intel GPU manager, so the id is a device position "
+            "and must be below the device count."
+        )
     current = os.environ.get("ZE_AFFINITY_MASK")
-    startup = _startup_affinity_mask()
-    for mask in (_split_mask(current), _split_mask(startup)):
+    masks = [_split_mask(current)]
+    try:
+        startup: Optional[str] = _startup_affinity_mask()
+        startup_known = True
+    except OSError:
+        startup, startup_known = None, False
+    if startup_known:
+        masks.append(_split_mask(startup))
+    for mask in masks:
         if len(mask) == count and str(physical) in mask:
             # Level Zero enumerates the selected cards in card order, not in mask order.
             if all(entry.isdigit() for entry in mask):
                 mask = sorted(mask, key=int)
             return mask.index(str(physical))
     # Nothing masked at start: torch sees every card, in card order. (Ray's
-    # per-worker mask may still be set; torch did not apply it.)
-    if not _split_mask(startup) and 0 <= physical < count:
+    # per-worker mask may still be set; torch did not apply it.) Only when
+    # the startup mask is known to be absent, not merely unreadable.
+    if startup_known and not _split_mask(startup) and 0 <= physical < count:
         return physical
+    startup_desc = repr(startup) if startup_known else "unreadable"
     raise RuntimeError(
         f"[verl_hardware_plugin] Ray assigned XPU card {physical}, but this process sees {count} device(s) "
-        f"and neither ZE_AFFINITY_MASK={current!r} (current) nor {startup!r} (at process start) "
+        f"and neither ZE_AFFINITY_MASK={current!r} (current) nor {startup_desc} (at process start) "
         "lists that many cards including it, so the card's torch device index is unknown."
     )
 

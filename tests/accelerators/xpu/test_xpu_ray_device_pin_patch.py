@@ -78,7 +78,8 @@ def recorder(monkeypatch):
 def ray_actor(monkeypatch):
     """Fake a Ray actor that holds accelerator ids, plus the worker env."""
 
-    # startup_mask: ZE_AFFINITY_MASK when the process was exec'd (None = unset).
+    # startup_mask: ZE_AFFINITY_MASK when the process was exec'd (None = unset,
+    # an OSError instance = /proc/self/environ unreadable).
     # ray_manages_ze: Ray's Intel GPU manager owns "GPU" (dpctl installed), so its ids are card numbers.
     state = {
         "ids": ["1"],
@@ -111,8 +112,14 @@ def ray_actor(monkeypatch):
         monkeypatch.setenv(key, val)
     monkeypatch.delenv("LOCAL_RANK", raising=False)
     monkeypatch.delenv("ZE_AFFINITY_MASK", raising=False)
+
     # Never read the test runner's own /proc/self/environ.
-    monkeypatch.setattr(patch, "_startup_affinity_mask", lambda: state["startup_mask"])
+    def _startup_affinity_mask():
+        if isinstance(state["startup_mask"], OSError):
+            raise state["startup_mask"]
+        return state["startup_mask"]
+
+    monkeypatch.setattr(patch, "_startup_affinity_mask", _startup_affinity_mask)
     monkeypatch.setattr(patch, "_ray_manages_ze_affinity_mask", lambda: state["ray_manages_ze"])
     # Ray's default: it masks the actor itself, so no NOSET variable is set.
     for key in list(os.environ):
@@ -505,6 +512,61 @@ def test_without_rays_intel_manager_the_id_is_already_the_index(ray_actor, recor
         Worker()
 
     assert recorder.pinned == [0, 1]
+
+
+def test_without_rays_intel_manager_an_out_of_range_id_raises(ray_actor, recorder, monkeypatch):
+    """Ray told about more GPUs than torch sees: position 2 of 2 devices must
+    not be looked up as card 2 in "2,3" (index 0, already rank 0's device)."""
+    ray_actor["ray_manages_ze"] = False
+    ray_actor["startup_mask"] = "2,3"
+    ray_actor["ids"] = ["2"]
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "2,3")
+    patch.apply()
+
+    with pytest.raises(RuntimeError, match="GPU 2"):
+        Worker()
+    assert recorder.pinned == []
+
+
+def test_unreadable_startup_mask_is_not_taken_as_unset(ray_actor, recorder, monkeypatch):
+    """Started under "1,3", Ray narrowed to "1", torch sees 2 devices: if the
+    startup mask cannot be read, card 1 must not fall back to index 1 (card 3)."""
+    ray_actor["startup_mask"] = OSError("no /proc")
+    ray_actor["ids"] = ["1"]
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "1")
+    patch.apply()
+
+    with pytest.raises(RuntimeError, match="unreadable"):
+        Worker()
+    assert recorder.pinned == []
+
+
+def test_unreadable_startup_mask_still_maps_through_the_current_mask(ray_actor, recorder, monkeypatch):
+    """NOSET case: Ray left the mask alone, so the current one is what torch enumerated."""
+    ray_actor["startup_mask"] = OSError("no /proc")
+    ray_actor["ids"] = ["3"]
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "1,3")
+    patch.apply()
+
+    Worker()
+
+    assert recorder.pinned == [1]
+
+
+def test_startup_affinity_mask_raises_when_environ_is_unreadable(monkeypatch):
+    import builtins
+
+    real_open = builtins.open
+
+    def _open(path, *args, **kwargs):
+        if path == "/proc/self/environ":
+            raise PermissionError(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", _open)
+
+    with pytest.raises(OSError):
+        patch._startup_affinity_mask()
 
 
 @pytest.mark.parametrize("env_var, expected", [("ZE_AFFINITY_MASK", True), ("CUDA_VISIBLE_DEVICES", False)])
