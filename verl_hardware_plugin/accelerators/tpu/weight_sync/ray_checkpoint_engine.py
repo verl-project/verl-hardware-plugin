@@ -21,6 +21,7 @@ from torch.distributed.tensor import DTensor
 
 from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegistry
 from verl_hardware_plugin.accelerators.tpu.device_api import tpu_synchronize
+from verl_hardware_plugin.accelerators.tpu.weight_sync.rollout_replicas import refresh_rollout_replicas
 from verl_hardware_plugin.accelerators.tpu.weight_sync.weight_sync_backends import (
     RAY_PLASMA_STORE_BACKEND,
     apply_checkpoint_engine_manager_hooks,
@@ -584,9 +585,11 @@ async def update_ray_weights(manager: Any, global_steps: int | None = None) -> d
         )
     del published
 
+    # With verl's rollout pool (verl#8855) the replicas live in the LLMServerManager actor.
+    replicas = await refresh_rollout_replicas(manager)
     futures = [
         replica.server_handle.collective_rpc.remote(method="load_weights_from_ray_registry", args=(step_key,))
-        for replica in manager.replicas
+        for replica in replicas
     ]
     results = await asyncio.gather(*futures)
 
@@ -594,7 +597,7 @@ async def update_ray_weights(manager: Any, global_steps: int | None = None) -> d
     # version they serve now. The trainer stamps every trajectory with that version
     # (``min_global_steps`` / ``max_global_steps``) and its staleness metrics require an int.
     cache_and_step_futures = []
-    for replica in manager.replicas:
+    for replica in replicas:
         cache_and_step_futures.append(replica.server_handle.clear_kv_cache.remote())
         if global_steps is not None:
             cache_and_step_futures.append(replica.server_handle.set_global_steps.remote(global_steps))

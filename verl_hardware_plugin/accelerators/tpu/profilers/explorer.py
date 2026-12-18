@@ -44,7 +44,7 @@ import sys
 from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Sequence
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 from verl_hardware_plugin.accelerators.tpu.profilers import make_report as mr
 from verl_hardware_plugin.accelerators.tpu.profilers.timeline import TRAINER, TRAINER_WORKERS
@@ -1150,7 +1150,7 @@ def build_run(
                 a, b = _span(e)
                 server.append({"n": e["name"], "a": rel(a), "b": rel(b), "args": e.get("args")})
                 server_ev.append(e)
-        weights.sort(key=lambda w: w[0])
+        weights.sort(key=lambda w: cast(float, w[0]))
         ivs = replica_intervals(reqs, server_ev)
         in_engine, queued = [], []
         for r in reqs:
@@ -1324,7 +1324,7 @@ def build_run(
                     sorted({r[R_REP] for r in rs}),
                 ]
             )
-        trajectories.sort(key=lambda x: -x[3])
+        trajectories.sort(key=lambda x: -cast(float, x[3]))
 
     # --- HBM ----------------------------------------------------------------------------------------------------
     hbm: dict[str, list] = defaultdict(lambda: [[], [], None])
