@@ -33,7 +33,16 @@ from verl.checkpoint_engine.base import (
     merge_weight_chunks,
     split_weight_chunks,
 )
-from verl.utils.distributed.net_utils import get_free_port, is_valid_ipv6_address
+
+# One name per fallback, so scripts/check_verl_api.py recognises each pair.
+try:
+    from verl.utils.distributed.net_utils import get_free_port
+except ImportError:  # verl v0.10.0 and older: verl/utils/net_utils.py
+    from verl.utils.net_utils import get_free_port
+try:
+    from verl.utils.distributed.net_utils import is_valid_ipv6_address
+except ImportError:  # verl v0.10.0 and older: verl/utils/net_utils.py
+    from verl.utils.net_utils import is_valid_ipv6_address
 
 if not (hasattr(torch, "xpu") and dist.is_available()):
     raise ImportError("XCCLCheckpointEngine needs a torch build with XPU support.")
