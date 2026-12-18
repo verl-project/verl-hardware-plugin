@@ -1,0 +1,21 @@
+--- a/sglang/srt/weight_sync/utils.py
++++ b/sglang/srt/weight_sync/utils.py
+@@ -98,9 +98,17 @@
+             load_format=load_format,
+         )
+
+-        return await engine.update_weights_from_tensor(update_weights_request)
++        result = await engine.update_weights_from_tensor(update_weights_request)
++    else:
++        result = None
+
++    # VERL_PATCH_IPC_BARRIER: per-bucket barrier on the infer TP group, so no rank
++    # opens the next bucket's CUDA IPC handles while the server is still closing
++    # the previous bucket's (libhggc open/close race on PPU).
++    dist.barrier(group=device_mesh[device_mesh_key].get_group())
++    return result
+
++
+ def _preprocess_tensor_for_update_weights(tensor: torch.Tensor):
+     """
+     Preprocess the tensor for update weights.
