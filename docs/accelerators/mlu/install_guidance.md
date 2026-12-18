@@ -52,6 +52,7 @@ verl is the RL training framework. For detailed installation options, see: [verl
 verl-hardware-plugin provides the Cambricon hardware platform integration for verl. For detailed information, see: [verl-hardware-plugin](https://github.com/verl-project/verl-hardware-plugin).
 
 In [requirements_mlu.txt](./requirements_mlu.txt), we provide all other packages needed for MLU.
+The same file is the `mlu` pip extra: `pip install ".[mlu]"` installs exactly these packages.
 
 ```bash
 # Install verl
