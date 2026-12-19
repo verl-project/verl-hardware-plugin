@@ -62,7 +62,7 @@ def check(require_hardware=False):
     expected = {
         "torch": "2.13.0+cpu",
         "ray": "2.55.0",
-        "TransferQueue": "0.1.11",
+        "TransferQueue": "0.1.12",
         "neuronx-cc": "2.29.16866.0+afdc7c06",
         "nki": "0.8.0+44686950052.g5b291982",
         "nixl-cu12": "1.3.2",
