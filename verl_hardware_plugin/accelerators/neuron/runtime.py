@@ -213,4 +213,10 @@ def install_worker_setup():
             initialize._neuron_setup = True
             return initialize
 
-        setattr(distributed, name, wrap(original))
+        wrapper = wrap(original)
+        setattr(distributed, name, wrapper)
+        # verl v0.10.0 workers import verl.workers.engine_workers, which binds these initializers with
+        # `from ... import`, before the platform loads this plugin. Rebind those copies too.
+        for module in list(sys.modules.values()):
+            if getattr(module, "__dict__", {}).get(name) is original:
+                setattr(module, name, wrapper)

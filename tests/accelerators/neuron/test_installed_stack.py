@@ -30,6 +30,29 @@ def test_worker_setup_wraps_installed_verl_initializers_once(monkeypatch):
         assert getattr(owner, name) is wrapper
 
 
+def test_worker_setup_rebinds_initializers_imported_before_the_plugin(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from verl_hardware_plugin.accelerators.neuron.runtime import install_worker_setup
+
+    owner = importlib.import_module("verl.utils.distributed")
+    if hasattr(owner, "__path__"):
+        owner = importlib.import_module("verl.utils.distributed.distributed")
+
+    def initialize():
+        return "initialized"
+
+    monkeypatch.setattr(owner, "initialize_global_process_group_ray", initialize)
+    # A worker module that ran `from verl.utils.distributed import initialize_global_process_group_ray` first.
+    early = ModuleType("early_worker_module")
+    early.initialize_global_process_group_ray = initialize
+    monkeypatch.setitem(sys.modules, early.__name__, early)
+    install_worker_setup()
+    assert early.initialize_global_process_group_ray is owner.initialize_global_process_group_ray
+    assert early.initialize_global_process_group_ray.__wrapped__ is initialize
+
+
 def test_installed_neuron_engine_import():
     if os.environ.get("REQUIRE_NEURON_ENGINE_IMPORT") != "1":
         pytest.skip("Real Neuron dependencies are checked in the dependency CI job")
