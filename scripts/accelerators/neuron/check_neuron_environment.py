@@ -53,6 +53,27 @@ def _check_source_revisions(report):
     return pins
 
 
+def _import_training_engine(executable, prefix):
+    """Import the engine as a training worker does.
+
+    Use the trainer role, no vLLM platform plugin (it would load the lite runtime next to torch_neuronx), and the
+    venv's libpython, which TorchXLA links against. The installer and the README call this check from a shell that
+    has none of these.
+    """
+    library_path = os.pathsep.join(filter(None, [str(Path(prefix) / "lib"), os.environ.get("LD_LIBRARY_PATH")]))
+    subprocess.check_call(
+        [executable, "-c", "import verl_hardware_plugin.accelerators.neuron.engines.torchtitan_neuron"],
+        env={
+            **os.environ,
+            "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
+            "VERL_USE_EXTERNAL_PLUGINS": "none",
+            "VERL_NEURON_PROCESS_ROLE": "trainer",
+            "VLLM_PLUGINS": "",
+            "LD_LIBRARY_PATH": library_path,
+        },
+    )
+
+
 def check(require_hardware=False):
     executable = os.environ["VERL_NEURON_PYTHON"]
     report = json.loads(
@@ -84,10 +105,7 @@ def check(require_hardware=False):
         if packages.get(name) != version:
             raise SystemExit(f"Expected {name}=={version}, found {packages.get(name)}")
     pins = _check_source_revisions(report)
-    subprocess.check_call(
-        [executable, "-c", "import verl_hardware_plugin.accelerators.neuron.engines.torchtitan_neuron"],
-        env={**os.environ, "TORCH_DEVICE_BACKEND_AUTOLOAD": "0", "VERL_USE_EXTERNAL_PLUGINS": "none"},
-    )
+    _import_training_engine(executable, report["prefix"])
     reports = {"environment": report, "source_revisions": pins}
     reports["system"] = check_system()
     if require_hardware:

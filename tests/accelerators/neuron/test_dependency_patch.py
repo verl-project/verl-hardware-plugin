@@ -38,6 +38,20 @@ def test_source_revisions_reject_missing_or_stale_pins(tmp_path, contents):
         check_neuron_environment._check_source_revisions({"prefix": str(tmp_path)})
 
 
+def test_engine_import_runs_as_a_training_worker(monkeypatch):
+    calls = []
+    monkeypatch.setattr(check_neuron_environment.subprocess, "check_call", lambda command, env: calls.append(env))
+    # The README runs the check from a controller shell; the installer runs it without VLLM_PLUGINS.
+    monkeypatch.setenv("VERL_NEURON_PROCESS_ROLE", "controller")
+    monkeypatch.setenv("VLLM_PLUGINS", "neuron")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/opt/aws/neuron/lib")
+    check_neuron_environment._import_training_engine("python", "/env")
+    (env,) = calls
+    assert env["VERL_NEURON_PROCESS_ROLE"] == "trainer"
+    assert env["VLLM_PLUGINS"] == ""
+    assert env["LD_LIBRARY_PATH"].split(os.pathsep) == [str(Path("/env/lib")), "/opt/aws/neuron/lib"]
+
+
 def test_scheduler_patch_is_narrow_and_repeatable(tmp_path):
     target = tmp_path / "verl/workers/engine/torchtitan/transformer_impl.py"
     target.parent.mkdir(parents=True)
