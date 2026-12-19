@@ -166,10 +166,27 @@ def _sampler_sharding(
     return _SamplerSlice(spec_axes, local_shape, mesh_shape, global_shard_indices, replicas)
 
 
-def _slice_from_spec(spec: list[str], local_shape: list[int], tp_size: int) -> _SamplerSlice:
-    """``_SamplerSlice`` of a tensor split evenly over the TP ranks along the ``"tp"`` dimension of ``spec``."""
+def _slice_from_spec(
+    spec: list[str],
+    local_shape: list[int],
+    tp_size: int,
+    *,
+    dp_size: int = 1,
+    tp_rank: int = 0,
+    ep_size: Optional[int] = None,
+    ep_rank: Optional[int] = None,
+) -> _SamplerSlice:
+    eff_ep = ep_size if ep_size and ep_size > 0 else dp_size * tp_size
+    eff_ep_rank = ep_rank if ep_rank is not None else tp_rank
+    if "ep" in spec:
+        norm_spec = ["tp" if axis == "ep" else axis for axis in spec]
+        mesh_shape = [eff_ep if axis == "tp" else 1 for axis in norm_spec]
+        shard_indices = [eff_ep_rank] if dp_size > 1 else []
+        return _SamplerSlice(norm_spec, local_shape, mesh_shape, shard_indices, eff_ep // math.prod(mesh_shape))
     mesh_shape = [tp_size if axis == "tp" else 1 for axis in spec]
-    return _SamplerSlice(spec, local_shape, mesh_shape, [], tp_size // math.prod(mesh_shape))
+    shard_indices = [tp_rank] if (dp_size > 1 and "tp" in spec) else []
+    replicas = (eff_ep // math.prod(mesh_shape)) if dp_size > 1 else (tp_size // math.prod(mesh_shape))
+    return _SamplerSlice(spec, local_shape, mesh_shape, shard_indices, replicas)
 
 
 def _uses_vllm_weight_loader(vllm_model: Any, global_shapes: dict[str, list[int]]) -> bool:
@@ -196,6 +213,35 @@ class TPUSyncWorkerMixin:
         worker: Any = getattr(self, "worker", self)
         parallel_config = getattr(getattr(worker, "vllm_config", None), "parallel_config", None)
         return getattr(parallel_config, "tensor_parallel_size", None)
+
+    def _get_dp_info(self) -> tuple[int, int]:
+        """``(dp_size, dp_rank)``; under DP the rank in vLLM's DP group, from which vLLM's FusedMoE derives ep_rank."""
+        worker: Any = getattr(self, "worker", self)
+        pc = getattr(getattr(worker, "vllm_config", None), "parallel_config", None)
+        dp_size = int(getattr(pc, "data_parallel_size", 1) or 1)
+        dp_rank = int(getattr(pc, "data_parallel_rank", 0) or 0)
+        if dp_size > 1:
+            # FusedMoEParallelConfig.make: ep_rank = get_dp_group().rank_in_group * tp + get_tp_rank(). That equals
+            # data_parallel_rank * tp + self.rank only when the global ranks are DP-major, which vllm-torchtpu's
+            # executor-assigned slice placement (TORCH_TPU_SLICE_RANK) does not guarantee.
+            try:
+                from vllm.distributed import get_dp_group
+
+                dp_rank = int(get_dp_group().rank_in_group)
+            except Exception:
+                pass
+        return dp_size, dp_rank
+
+    def _get_tp_rank(self, tp_size: int, dp_size: int = 1) -> int:
+        """This worker's TP rank: vLLM's TP group rank under DP (see ``_get_dp_info``), else ``rank % tp_size``."""
+        if dp_size > 1:
+            try:
+                from vllm.distributed import get_tensor_model_parallel_rank
+
+                return int(get_tensor_model_parallel_rank())
+            except Exception:
+                pass
+        return int(getattr(self, "rank", 0)) % tp_size
 
     def _get_model_config(self) -> Any:
         """Return the rollout engine's model config (exposing ``hf_text_config`` and ``get_total_num_kv_heads``)."""
@@ -256,6 +302,10 @@ class TPUSyncWorkerMixin:
                 f"from worker.vllm_config.parallel_config!"
             )
 
+        dp_size, dp_rank = self._get_dp_info()
+        tp_rank = self._get_tp_rank(tp_size, dp_size)
+        ep_size = dp_size * tp_size
+        ep_rank = dp_rank * tp_size + tp_rank
         if receive_into_vllm:
             return self._init_receive_into_vllm(
                 vllm_model,
@@ -266,6 +316,10 @@ class TPUSyncWorkerMixin:
                 job_name,
                 control_ip,
                 listener_port,
+                dp_size=dp_size,
+                tp_rank=tp_rank,
+                ep_size=ep_size,
+                ep_rank=ep_rank,
             )
 
         # Models with a direct-install layout (``direct_install``: e.g. Qwen3.5, Qwen3 MoE) install each rank's slices
@@ -278,9 +332,11 @@ class TPUSyncWorkerMixin:
             global_shapes_map,
             hf_text_config,
             tp_size,
-            rank_val,
+            tp_rank,
             allow_quantized_moe=direct_install_quantized_moe,
             global_dtypes=global_dtypes,
+            ep_size=ep_size,
+            ep_rank=ep_rank,
         )
         dense_quant_reason = direct_install.non_moe_quantized_reason(vllm_model) if layout is None else ""
         if dense_quant_reason:
@@ -326,6 +382,7 @@ class TPUSyncWorkerMixin:
         # this worker's TP rank: a single rollout replica without pipeline parallelism, as the registration below
         # ("sampler/<rank>" on mesh [1, tp_size]) already assumes.
         num_kv_heads = model_config.get_total_num_kv_heads()
+        staged_bytes = 0  # device staging allocated below (tensors not received zero-copy into vLLM's weights)
         # Tensors received straight into the rollout weights instead of an HBM staging buffer (see
         # DirectInstallLayout.zero_copy_targets).
         zero_copy: dict[str, torch.Tensor] = {}
@@ -342,16 +399,31 @@ class TPUSyncWorkerMixin:
             g_shape = list(g_shape)
             rule = layout.sharding_rule(name, g_shape, tp_size, plan) if layout is not None else None
             if rule is not None:
-                shard = _slice_from_spec(*rule, tp_size)
+                shard = _slice_from_spec(
+                    *rule, tp_size, dp_size=dp_size, tp_rank=tp_rank, ep_size=ep_size, ep_rank=ep_rank
+                )
             else:
                 shard = _sampler_sharding(
                     name,
                     g_shape,
                     tp_size,
-                    tp_rank=rank_val,
+                    tp_rank=tp_rank,
                     num_kv_heads=num_kv_heads,
                     use_vllm_loaders=use_vllm_loaders,
                 )
+                if dp_size > 1:
+                    sidx = (
+                        shard.global_shard_indices
+                        if shard.global_shard_indices
+                        else ([tp_rank] if "tp" in shard.sharding_spec else [])
+                    )
+                    shard = _SamplerSlice(
+                        shard.sharding_spec,
+                        shard.local_shape,
+                        shard.mesh_shape,
+                        sidx,
+                        ep_size // math.prod(shard.mesh_shape),
+                    )
             replicas[name] = shard.replicas
 
             # Allocate a local staging buffer with matching layout (the trainer sends bf16), or receive straight
@@ -381,7 +453,16 @@ class TPUSyncWorkerMixin:
                         f"got staging dtype {wire_dtype} (missing global_dtypes?)"
                     )
                 device = torch.device(tpu_sync_engine.TPU_SYNC_DEVICE)
-                t = torch.empty(shard.local_shape, dtype=wire_dtype, device=device)
+                try:
+                    t = torch.empty(shard.local_shape, dtype=wire_dtype, device=device)
+                except RuntimeError as e:
+                    raise RuntimeError(
+                        f"tpu-sync Sampler Rank {rank_val}: allocating the {name} staging buffer "
+                        f"{shard.local_shape} failed after {staged_bytes / 2**30:.2f} GiB of device staging; every "
+                        "tensor not received zero-copy is staged on the device next to vLLM's weights and KV cache "
+                        "(lower gpu_memory_utilization to leave room for it)"
+                    ) from e
+                staged_bytes += t.numel() * t.element_size()
             staging_tensors[name] = t
             staging_sharded[name] = "tp" in shard.sharding_spec
             valid_params.append((name, t))
@@ -404,6 +485,10 @@ class TPUSyncWorkerMixin:
         self._sorted_vllm_params = valid_params
         self._tpu_sync_replicas = replicas
         self._tpu_sync_zero_copy_names = frozenset(zero_copy)
+        logger.warning(
+            f"tpu-sync Sampler Rank {rank_val}: {staged_bytes / 2**30:.2f} GiB of device staging for "
+            f"{len(valid_params) - len(zero_copy)} tensors (kept across syncs)"
+        )
         if zero_copy:
             logger.info(
                 f"tpu-sync Sampler Rank {rank_val}: {len(zero_copy)} tensors "
@@ -436,13 +521,15 @@ class TPUSyncWorkerMixin:
 
         try:
             ctrl_client = tpu_sync_api.controller_client(controller_addr)
-            unit_id = tpu_sync_api.unit_id(job_name, str(rank_val))
-            data_address = tpu_sync_engine.data_plane_address(self._tpu_sync_ws, control_ip, rank_val)
+            reg_rank = ep_rank if dp_size > 1 else rank_val
+            reg_mesh_size = ep_size if dp_size > 1 else tp_size
+            unit_id = tpu_sync_api.unit_id(job_name, str(reg_rank))
+            data_address = tpu_sync_engine.data_plane_address(self._tpu_sync_ws, control_ip, reg_rank)
             ctrl_client.register_work_unit(
                 unit_id,
                 [data_address],
                 f"{control_ip}:{self._tpu_sync_ws.listener_port}",
-                mesh_shape=[1, tp_size],
+                mesh_shape=[1, reg_mesh_size],
                 variables=variable_protos,
                 mesh_axes=["fsdp", "tp"],
             )
@@ -451,8 +538,8 @@ class TPUSyncWorkerMixin:
             raise
         logger.info(
             f"tpu-sync Sampler Rank {rank_val} bound {len(valid_params)} dynamic staging tensors and registered "
-            f"directly with the tpu-sync controller ({controller_addr}) as {job_name}/{rank_val}: "
-            f"mesh_shape=[1, {tp_size}], "
+            f"directly with the tpu-sync controller ({controller_addr}) as {job_name}/{reg_rank}: "
+            f"mesh_shape=[1, {reg_mesh_size}] (dp={dp_size}, tp={tp_size}, ep={ep_size}), "
             f"data_address={data_address}, listener_port={self._tpu_sync_ws.listener_port}"
         )
 
@@ -509,12 +596,15 @@ class TPUSyncWorkerMixin:
         if unsupported_reason:
             result["unsupported_reason"] = unsupported_reason
         rank_attr = getattr(self, "rank", None)
-        tp_rank = int(rank_attr) if isinstance(rank_attr, int) else None
-        moe_quant = moe_weights.describe_moe_quant(vllm_model, tp_size=tp_size, tp_rank=tp_rank)
+        dp_size, dp_rank = self._get_dp_info()
+        tp_rank = self._get_tp_rank(tp_size, dp_size) if isinstance(rank_attr, int) and tp_size > 0 else None
+        ep_size = dp_size * tp_size
+        ep_rank = (dp_rank * tp_size + tp_rank) if tp_rank is not None else None
+        moe_quant = moe_weights.describe_moe_quant(vllm_model, tp_size=ep_size, tp_rank=ep_rank)
         if moe_quant is not None:
             result["moe_quant"] = moe_quant
         else:
-            ineligible = moe_weights.moe_quant_ineligible_reason(vllm_model, tp_size=tp_size, tp_rank=tp_rank)
+            ineligible = moe_weights.moe_quant_ineligible_reason(vllm_model, tp_size=ep_size, tp_rank=ep_rank)
             if ineligible:
                 result["moe_quant_ineligible_reason"] = ineligible
         return result
@@ -529,14 +619,22 @@ class TPUSyncWorkerMixin:
         job_name: str,
         control_ip: str,
         listener_port: int,
+        *,
+        dp_size: int = 1,
+        tp_rank: int = 0,
+        ep_size: Optional[int] = None,
+        ep_rank: Optional[int] = None,
     ) -> bool:
         """``init_tpu_sync_on_worker`` for ``receive_into_vllm``: bind vLLM's parameters as the receive buffers.
 
         ``global_shapes`` is keyed by vLLM parameter name and holds the trainer's virtual global shape of each (the
-        rollout ranks' local weights concatenated along the TP dim). A dim whose global size is ``tp_size`` times
-        the local size is the TP dim; equal sizes are replicated. No model knowledge is needed here.
+        rollout ranks' local weights concatenated along the TP/EP dim). Supports both ``dp_size == 1`` (sharded over
+        ``tp_size``) and ``dp_size > 1`` (dense/GDN sharded over ``tp_size`` with ``global_shard_indices=[tp_rank]``,
+        MoE experts sharded over ``ep_size = dp_size * tp_size`` with ``global_shard_indices=[ep_rank]``).
         """
         rank_val = getattr(self, "rank", 0)
+        eff_ep = ep_size if ep_size and ep_size > 0 else dp_size * tp_size
+        eff_ep_rank = ep_rank if ep_rank is not None else rank_val
         model_sd = vllm_model.state_dict()
         bound: dict[str, torch.Tensor] = {}
         replicas: dict[str, int] = {}
@@ -553,18 +651,34 @@ class TPUSyncWorkerMixin:
                 problems.append(f"{name}: vLLM weight is not a contiguous whole buffer of rank {len(g_shape)}")
                 continue
             spec, mesh = [""] * len(g_shape), [1] * len(g_shape)
+            is_ep_sharded = False
             for d, (g, l_) in enumerate(zip(g_shape, t.shape, strict=True)):
-                if g == l_ * tp_size and tp_size > 1:
+                if dp_size > 1 and g == l_ * eff_ep and eff_ep > 1:
+                    spec[d], mesh[d] = "tp", eff_ep
+                    is_ep_sharded = True
+                elif g == l_ * tp_size and tp_size > 1:
                     spec[d], mesh[d] = "tp", tp_size
                 elif g != l_:
-                    problems.append(f"{name}: global {list(g_shape)} vs vLLM local {list(t.shape)} at TP={tp_size}")
+                    problems.append(
+                        f"{name}: global {list(g_shape)} vs vLLM local {list(t.shape)} at TP={tp_size}, EP={eff_ep}"
+                    )
                     break
             else:
                 if spec.count("tp") > 1:
-                    problems.append(f"{name}: more than one TP dim in {list(g_shape)} vs {list(t.shape)}")
+                    problems.append(f"{name}: more than one TP/EP dim in {list(g_shape)} vs {list(t.shape)}")
                     continue
                 bound[name] = t
-                replicas[name] = tp_size // math.prod(mesh)
+                if dp_size > 1:
+                    if is_ep_sharded:
+                        shard_indices = [eff_ep_rank]
+                    elif "tp" in spec:
+                        shard_indices = [tp_rank]
+                    else:
+                        shard_indices = []
+                    replicas[name] = eff_ep // math.prod(mesh)
+                else:
+                    shard_indices = []
+                    replicas[name] = tp_size // math.prod(mesh)
                 variable_protos.append(
                     tpu_sync_api.variable_metadata(
                         name=name,
@@ -574,7 +688,7 @@ class TPUSyncWorkerMixin:
                         item_size=t.element_size(),
                         layer_idx=idx,
                         sharding_spec=spec,
-                        global_shard_indices=[],
+                        global_shard_indices=shard_indices,
                     )
                 )
         if problems:
@@ -596,8 +710,11 @@ class TPUSyncWorkerMixin:
         self._tpu_sync_plan = None
         self._tpu_sync_use_vllm_loaders = False
         tpu_sync_engine.tpu_synchronize()
+        reg_rank = eff_ep_rank if dp_size > 1 else rank_val
+        reg_mesh_size = eff_ep if dp_size > 1 else tp_size
         logger.info(
-            f"tpu-sync Sampler Rank {rank_val}: receive_into_vllm binds {len(bound)} vLLM parameters "
+            f"tpu-sync Sampler Rank {reg_rank} (dp_rank={eff_ep_rank // tp_size if dp_size > 1 else 0}, "
+            f"tp_rank={tp_rank}): receive_into_vllm binds {len(bound)} vLLM parameters "
             f"({sum(t.numel() * t.element_size() for t in bound.values()) / 2**30:.2f} GiB) as the receive buffers"
         )
 
@@ -609,10 +726,10 @@ class TPUSyncWorkerMixin:
         )
         ctrl_client = tpu_sync_api.controller_client(controller_addr)
         ctrl_client.register_work_unit(
-            tpu_sync_api.unit_id(job_name, str(rank_val)),
+            tpu_sync_api.unit_id(job_name, str(reg_rank)),
             [tpu_sync_engine.data_plane_address(self._tpu_sync_ws, control_ip, rank_val)],
             f"{control_ip}:{self._tpu_sync_ws.listener_port}",
-            mesh_shape=[1, tp_size],
+            mesh_shape=[1, reg_mesh_size],
             variables=variable_protos,
             mesh_axes=["fsdp", "tp"],
         )
@@ -862,6 +979,8 @@ class TPUSyncWorkerMixin:
         res["rank"] = getattr(self, "rank", 0)
         # How many TP ranks hold each tensor's slice, so the parity check counts every slice once.
         res["replicas"] = dict(getattr(self, "_tpu_sync_replicas", None) or {})
+        # Under DP the replicas count all dp_size * tp_size workers, but the driver only sees DP engine 0's.
+        res["dp_size"] = self._get_dp_info()[0]
         return res
 
 
