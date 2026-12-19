@@ -234,3 +234,93 @@ def test_lora_rollout_serves_the_merged_model(neuron_vllm, lora_rank, merged):
     server = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
     config = server._init_model_config(model_config)
     assert config.lora.get("merge", False) is merged
+
+
+@pytest.fixture
+def host_sampling_platform():
+    """vLLM-Neuron 0.32.0.1.3.0's request check when on_device_sampling_config=None selects the V1 CPU sampler."""
+
+    class Platform:
+        _reject_v1_cpu_sampled = True
+        checked = []
+
+        @classmethod
+        def validate_request(cls, processed_inputs, params):
+            from vllm.exceptions import VLLMValidationError
+            from vllm.sampling_params import SamplingType
+
+            if cls._reject_v1_cpu_sampled and getattr(params, "sampling_type", None) != SamplingType.GREEDY:
+                raise VLLMValidationError("The CPU sampler of the V1 model runner supports only greedy requests")
+            cls.checked.append(params)
+
+    return Platform
+
+
+def test_host_sampling_admits_sampled_requests_after_the_worker_patch(neuron_vllm, host_sampling_platform, monkeypatch):
+    platforms = pytest.importorskip("vllm.platforms")
+    SamplingParams = pytest.importorskip("vllm.sampling_params").SamplingParams
+    monkeypatch.setattr(platforms, "current_platform", host_sampling_platform(), raising=False)
+    calls = []
+
+    async def run_server(self, args):
+        # The upstream server compiles the engine and patches the workers' sampler here.
+        calls.append(args)
+        assert host_sampling_platform._reject_v1_cpu_sampled
+
+    monkeypatch.setattr(_FakeHttpServer, "run_server", run_server, raising=False)
+    server = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
+    asyncio.run(server.run_server("args"))
+    assert calls == ["args"]
+    accepted = [
+        SamplingParams(temperature=1.0, top_k=-1, top_p=1.0),
+        SamplingParams(temperature=0.7, top_k=20, top_p=0.9),
+        SamplingParams(temperature=0.0, seed=1234),
+    ]
+    for params in accepted:
+        host_sampling_platform.validate_request(None, params)
+    assert host_sampling_platform.checked == accepted
+    VLLMValidationError = pytest.importorskip("vllm.exceptions").VLLMValidationError
+    with pytest.raises(VLLMValidationError, match="bad_words"):
+        host_sampling_platform.validate_request(None, SamplingParams(temperature=1.0, bad_words=["x"]))
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"seed": 1},
+        {"repetition_penalty": 1.1},
+        {"presence_penalty": 0.5},
+        {"frequency_penalty": 0.5},
+        {"allowed_token_ids": [1, 2]},
+        {"min_p": 0.1},
+        {"min_tokens": 4},
+        {"logit_bias": {1: 5.0}},
+        {"bad_words": ["x"]},
+        {"temperature": 0.0, "logit_bias": {1: 5.0}},
+        {"temperature": 0.0, "bad_words": ["x"]},
+    ],
+)
+def test_host_sampling_rejects_options_its_sampler_cannot_apply(neuron_vllm, host_sampling_platform, options):
+    SamplingParams = pytest.importorskip("vllm.sampling_params").SamplingParams
+    VLLMValidationError = pytest.importorskip("vllm.exceptions").VLLMValidationError
+    # As with on-device sampling, where vLLM-Neuron does not reject sampled requests: the option check is separate.
+    host_sampling_platform._reject_v1_cpu_sampled = False
+    neuron_vllm.reject_unsupported_sampling_options(host_sampling_platform)
+    name = next(name for name in options if name != "temperature")
+    with pytest.raises(VLLMValidationError, match=f"Native Neuron sampling does not support {name}"):
+        host_sampling_platform.validate_request(None, SamplingParams(**{"temperature": 1.0, **options}))
+    pooling = object()
+    host_sampling_platform.validate_request(None, pooling)
+    assert host_sampling_platform.checked == [pooling]
+
+
+def test_host_sampling_option_check_refuses_a_changed_validate_request(neuron_vllm):
+    class Platform:
+        @classmethod
+        def validate_request(cls, prompt, params, lora_request):
+            pass
+
+    original = Platform.validate_request
+    with pytest.raises(RuntimeError, match="Incompatible native vLLM hook validate_request"):
+        neuron_vllm.reject_unsupported_sampling_options(Platform)
+    assert Platform.validate_request == original
