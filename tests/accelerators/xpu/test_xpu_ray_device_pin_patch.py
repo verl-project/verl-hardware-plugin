@@ -492,8 +492,9 @@ def test_startup_affinity_mask_reads_the_exec_environment(tmp_path):
         "os.environ['ZE_AFFINITY_MASK'] = '1'\n"
         "print(p._startup_affinity_mask())\n"
     )
-    # Card 0 exists on every XPU host: a startup mask naming only absent cards (e.g. "2,3" on a 2-card host)
-    # leaves no visible device, and the child dies in the import chain (SIGSEGV) before the code under test runs.
+    # Card 0 exists on every XPU host. A startup mask naming only absent cards (e.g. "2,3" on a 2-card host)
+    # leaves no visible device, and on some setups the child then segfaults in the import chain before the
+    # code under test runs, so keep the mask to a card that is always there.
     env = dict(os.environ, ZE_AFFINITY_MASK="0")
     out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True, env=env)
 
