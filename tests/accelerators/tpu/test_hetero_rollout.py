@@ -208,6 +208,122 @@ def test_plugin_registration_registers_the_hetero_sync_trainer(monkeypatch):
     importlib.reload(registration)
 
     assert trainer_base.TRAINER_REGISTRY["hetero_sync"].__name__ == "PPOTrainerHeteroSync"
+    assert trainer_base.TRAINER_REGISTRY["hetero_async"].__name__ == "PPOTrainerHeteroAsync"
+
+
+@pytest.mark.parametrize(("backend", "ok"), [("ray-plasma-store", True), ("tpu", True), ("tpu-sync", False)])
+def test_hetero_async_validates_backend_and_sets_separate_async_mode(monkeypatch, backend, ok):
+    trainer = pytest.importorskip("verl_hardware_plugin.accelerators.tpu.hetero.trainer")
+
+    seen = {}
+
+    def base_init(self, config):
+        seen["mode"] = config.trainer.v1.trainer_mode
+        seen["nnodes"] = config.actor_rollout_ref.rollout.nnodes
+        seen["n_gpus_per_node"] = config.actor_rollout_ref.rollout.n_gpus_per_node
+
+    monkeypatch.setattr(trainer.PPOTrainerSeparateAsync, "__init__", base_init)
+    config = OmegaConf.create(
+        {
+            "hetero": {"tpu": {"num_replicas": 1, "tensor_parallel_size": 4}, "gpu": {"num_replicas": 1}},
+            "trainer": {"v1": {"trainer_mode": "hetero_async", "separate_async": {"parameter_sync_step": 2}}},
+            "actor_rollout_ref": {"rollout": {"checkpoint_engine": {"backend": backend}}},
+        }
+    )
+    if ok:
+        trainer.PPOTrainerHeteroAsync(config)
+        assert seen == {"mode": "separate_async", "nnodes": 1, "n_gpus_per_node": 1}
+    else:
+        with pytest.raises(ValueError, match="ray-plasma-store"):
+            trainer.PPOTrainerHeteroAsync(config)
+
+
+def test_hetero_async_rejects_hybrid_rollout_switch():
+    trainer = pytest.importorskip("verl_hardware_plugin.accelerators.tpu.hetero.trainer")
+    config = OmegaConf.create(
+        {
+            "hetero": {"tpu": {"num_replicas": 1, "tensor_parallel_size": 4}},
+            "trainer": {
+                "v1": {
+                    "trainer_mode": "hetero_async",
+                    "separate_async": {"parameter_sync_step": 1, "hybrid_rollout": {"enable_switch": True}},
+                }
+            },
+            "actor_rollout_ref": {"rollout": {"checkpoint_engine": {"backend": "tpu-sync"}}},
+        }
+    )
+    with pytest.raises(ValueError, match="enable_switch=True"):
+        trainer.PPOTrainerHeteroAsync(config)
+
+
+def test_hetero_async_setup_wires_hetero_standalone_managers_and_throughput(monkeypatch):
+    trainer = pytest.importorskip("verl_hardware_plugin.accelerators.tpu.hetero.trainer")
+
+    calls = []
+    monkeypatch.setattr(trainer.PPOTrainer, "_setup", lambda self: calls.append("base_setup"))
+    monkeypatch.setattr(
+        trainer.PPOTrainerSeparateAsync,
+        "_setup",
+        lambda self: (_ for _ in ()).throw(AssertionError("should bypass homogeneous separate_async _setup")),
+    )
+
+    fake_server_mgr = SimpleNamespace(
+        get_replicas=lambda: ["r-tpu", "r-gpu"],
+        replicas_of=lambda kind: ["r-tpu"] if kind == "tpu" else ["r-gpu"],
+    )
+    monkeypatch.setattr(
+        trainer.HeteroLLMServerManager,
+        "create",
+        classmethod(lambda cls, config, samplers: (calls.append(("hetero_mgr", samplers)) or fake_server_mgr)),
+    )
+    monkeypatch.setattr(trainer, "omega_conf_to_dataclass", lambda cfg: cfg)
+    monkeypatch.setattr(
+        trainer,
+        "CheckpointEngineManager",
+        lambda *, config, actor_wg, replicas: SimpleNamespace(
+            backend=config.backend, actor_wg=actor_wg, replicas=replicas
+        ),
+    )
+
+    inst = object.__new__(trainer.PPOTrainerHeteroAsync)
+    inst.config = OmegaConf.create(
+        {
+            "trainer": {"v1": {"separate_async": {"parameter_sync_step": 2}}},
+            "actor_rollout_ref": {"rollout": {"checkpoint_engine": {"backend": "ray-plasma-store"}}},
+        }
+    )
+    inst.samplers = trainer.hetero_sampler_config(
+        OmegaConf.create(
+            {
+                "hetero": {
+                    "tpu": {"num_replicas": 2, "tensor_parallel_size": 4},
+                    "gpu": {"num_replicas": 1, "tensor_parallel_size": 1},
+                }
+            }
+        )
+    )
+    inst.actor_rollout_wg = "actor-wg"
+    inst.resource_pool_manager = SimpleNamespace(get_n_gpus=lambda: 2)
+
+    inst._setup()
+
+    assert calls[0] == "base_setup"
+    assert inst.standalone_server_manager is fake_server_mgr
+    assert inst.standalone_checkpoint_manager.replicas == ["r-tpu", "r-gpu"]
+    assert inst.standalone_checkpoint_manager.backend == "ray-plasma-store"
+    assert inst.current_mode == trainer.HybridEngineMode.TRAINER
+    # 2 trainer GPUs + (2 * 4) TPU devices + (1 * 1) GPU sampler = 11
+    assert inst._get_n_gpus_for_throughput() == 11
+
+
+def test_hetero_sync_on_step_end_waits_for_background_weight_update(monkeypatch):
+    trainer = pytest.importorskip("verl_hardware_plugin.accelerators.tpu.hetero.trainer")
+    events = []
+    monkeypatch.setattr(trainer.PPOTrainerSync, "on_step_end", lambda self: events.append("sync_step_end"))
+    inst = object.__new__(trainer.PPOTrainerHeteroSync)
+    inst.checkpoint_manager = SimpleNamespace(wait_for_weight_update=lambda: events.append("wait"))
+    inst.on_step_end()
+    assert events == ["sync_step_end", "wait"]
 
 
 @pytest.fixture
