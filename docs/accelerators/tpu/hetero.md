@@ -29,6 +29,23 @@ environment (`VERL_PLATFORM=tpu`, `PJRT_DEVICE=TPU`, `LIBTPU_INIT_ARGS`) on its 
 TPU nodes can join with `--num-cpus=0`, which keeps the driver's CPU-only actors on the head. Such a replica spans one
 TPU host (its tensor parallel size is at most the chips of one host).
 
+## Delta weight sync (`ray-plasma-store`)
+
+For large models or slower links (e.g. mixed TPU + GPU samplers over `ray-plasma-store`), opt-in delta weight sync
+transmits sparse and/or int8-quantized weight deltas and accumulates them in-place on the samplers' live weights, with
+error feedback on the trainer, periodic full-weight resyncs, and optional L2 norm drift checks:
+
+```bash
+++actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.ray-plasma-store.delta_sync=True \
+++actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.ray-plasma-store.delta_mode=sparse_int8 \
+++actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.ray-plasma-store.delta_full_sync_interval=20 \
+++actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.ray-plasma-store.delta_verify_interval=10
+```
+
+Supported `delta_mode` values: `sparse_bf16` (lossless when `delta_threshold=0`), `sparse_int8` (default), and `int8`.
+If a sampler misses a step (`base_mismatch`) or exceeds `delta_max_drift_tol`, the driver automatically falls back to
+a full resync.
+
 ## Node setup
 
 - **Every node**: verl and this plugin, the same model at the same absolute path, and network reach to every other

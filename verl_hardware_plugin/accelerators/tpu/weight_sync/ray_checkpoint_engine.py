@@ -21,6 +21,15 @@ from torch.distributed.tensor import DTensor
 
 from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegistry
 from verl_hardware_plugin.accelerators.tpu.device_api import tpu_synchronize
+from verl_hardware_plugin.accelerators.tpu.weight_sync.delta_sync import (
+    DELTA_META_KEY,
+    DeltaWeightEncoder,
+    check_norm_drift,
+    compute_tensor_l2_norm,
+    decode_delta_entry,
+    get_delta_sync_options,
+    is_delta_payload,
+)
 from verl_hardware_plugin.accelerators.tpu.weight_sync.weight_sync_backends import (
     RAY_PLASMA_STORE_BACKEND,
     apply_checkpoint_engine_manager_hooks,
@@ -266,15 +275,187 @@ def _load_single_group_on_worker(
     return num_keys
 
 
+def _verify_worker_norms(
+    model_sd: dict[str, torch.Tensor],
+    expected_norms: dict[str, float],
+    max_drift_tol: float,
+) -> tuple[bool, float, str | None]:
+    """Compare unsharded (replicated) model parameters' L2 norms against trainer-side expected norms."""
+    if not expected_norms:
+        return True, 0.0, None
+    actual_norms: dict[str, float] = {}
+    for clean_k in expected_norms:
+        target_k = resolve_model_key(clean_k, model_sd)
+        if target_k not in model_sd:
+            continue
+        target_v = model_sd[target_k]
+        local_v = target_v.to_local() if isinstance(target_v, DTensor) else target_v
+        # Only verify tensors that are not TP-sharded (shape matches global) so no cross-rank all-reduce is needed.
+        if local_v.ndim <= 1:
+            actual_norms[clean_k] = compute_tensor_l2_norm(local_v)
+    return check_norm_drift(expected_norms, actual_norms, max_drift_tol)
+
+
+def _apply_delta_weights_on_worker(
+    vllm_model: Any,
+    state_dict: dict[str, Any],
+    rank: int,
+    target_device: str = "tpu",
+    worker_state: Any = None,
+) -> int | dict[str, Any]:
+    """Decode a delta payload and accumulate it in-place onto ``vllm_model`` on ``target_device``."""
+    meta = state_dict[DELTA_META_KEY]
+    step = meta["step"]
+    base_step = meta["base_step"]
+    if worker_state is not None:
+        last_step = getattr(worker_state, "_delta_last_step", None)
+        if last_step != base_step:
+            logger.warning(
+                "Worker %d: delta base_step mismatch (have=%s, need=%s); requesting full resync",
+                rank,
+                last_step,
+                base_step,
+            )
+            return {"status": "base_mismatch", "have": last_step, "need": base_step}
+
+    deltas_map: dict[str, dict[str, Any]] = state_dict.get("deltas", {})
+    raw_delta: dict[str, torch.Tensor] = {}
+    raw_full: dict[str, torch.Tensor] = {}
+    zero_shapes: dict[str, tuple[tuple[int, ...], torch.dtype]] = {}
+
+    for key, entry in deltas_map.items():
+        clean_k = get_clean_name(key)
+        tensor, is_full = decode_delta_entry(entry)
+        if tensor is None:
+            zero_shapes[clean_k] = (tuple(entry["shape"]), entry["dtype"])
+            continue
+        if is_full:
+            raw_full[clean_k] = tensor
+            if "tok_embeddings.weight" in clean_k:
+                raw_full[clean_k.replace("tok_embeddings", "lm_head")] = tensor
+        else:
+            raw_delta[clean_k] = tensor
+            if "tok_embeddings.weight" in clean_k:
+                raw_delta[clean_k.replace("tok_embeddings", "lm_head")] = tensor
+
+    # For fused projections (qkv_proj, gate_up_proj), if some source projections changed and a sibling was "zero",
+    # fill the unchanged sibling with zeros so _build_fused_shard produces the exact fused delta.
+    for key in list(raw_delta.keys()):
+        for suffix in (".weight", ".bias"):
+            if not key.endswith(suffix):
+                continue
+            base = key[: -len(suffix)]
+            for sources in _FUSED_PROJECTIONS.values():
+                for src in sources:
+                    if not base.endswith(src):
+                        continue
+                    prefix = base[: -len(src)]
+                    siblings = [f"{prefix}{s}{suffix}" for s in sources]
+                    if any(sib in raw_full for sib in siblings):
+                        return {"status": "needs_full_resync", "reason": f"mixed full/delta fused projection {prefix}"}
+                    for sib in siblings:
+                        if sib not in raw_delta and sib in zero_shapes:
+                            z_shape, z_dtype = zero_shapes[sib]
+                            raw_delta[sib] = torch.zeros(z_shape, dtype=z_dtype)
+
+    model_sd = vllm_model.state_dict() if hasattr(vllm_model, "state_dict") else vllm_model.model.state_dict()
+    module_dict = dict(vllm_model.named_modules()) if hasattr(vllm_model, "named_modules") else {}
+    effective_device = target_device if (target_device != "tpu" or hasattr(torch, "tpu")) else "cpu"
+
+    applied = 0
+    temp_dev_tensors: list[torch.Tensor] = []
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        for is_full, raw_map in ((True, raw_full), (False, raw_delta)):
+            if not raw_map:
+                continue
+            keys = list(raw_map.keys())
+            sliced_results = list(
+                executor.map(
+                    lambda k, rt=raw_map: _slice_parameter_for_rank(k, rt, rank, model_sd, module_dict),
+                    keys,
+                )
+            )
+            by_dtype: dict[torch.dtype, list[tuple[str, torch.Size, int, torch.Tensor]]] = {}
+            for res in sliced_results:
+                if res is None:
+                    continue
+                target_key, target_shape, target_numel, flat_t = res
+                by_dtype.setdefault(flat_t.dtype, []).append((target_key, target_shape, target_numel, flat_t))
+
+            for items in by_dtype.values():
+                local_items: list[tuple[str, torch.Size, int, int]] = []
+                tensors_to_cat: list[torch.Tensor] = []
+                local_offset = 0
+                for target_key, target_shape, target_numel, flat_t in items:
+                    tensors_to_cat.append(flat_t)
+                    local_items.append((target_key, target_shape, target_numel, local_offset))
+                    local_offset += target_numel
+                flat_local_cpu = torch.cat(tensors_to_cat)
+                for i in range(0, len(local_items), TPU_COPY_CHUNK_SIZE_PARAMETERS):
+                    chunk = local_items[i : i + TPU_COPY_CHUNK_SIZE_PARAMETERS]
+                    c_start = chunk[0][3]
+                    c_end = chunk[-1][3] + chunk[-1][2]
+                    flat_dev = flat_local_cpu[c_start:c_end].to(effective_device)
+                    temp_dev_tensors.append(flat_dev)
+                    for target_key, local_shape, local_numel, offset in chunk:
+                        rel = offset - c_start
+                        slice_dev = flat_dev[rel : rel + local_numel].view(local_shape)
+                        target_v = model_sd[target_key]
+                        target_local = target_v.to_local() if isinstance(target_v, DTensor) else target_v
+                        if is_full:
+                            target_local.copy_(slice_dev)
+                        else:
+                            target_local.add_(slice_dev)
+                        applied += 1
+
+    if effective_device == "tpu":
+        tpu_synchronize()
+    elif effective_device == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize()
+    del temp_dev_tensors
+    gc.collect()
+
+    if worker_state is not None:
+        worker_state._delta_last_step = step
+
+    # Always report at least 1 key applied when a delta payload had only unchanged ("zero") tensors.
+    count = max(applied, len(deltas_map))
+    expected_norms = meta.get("expected_norms") or {}
+    if expected_norms:
+        max_tol = float(meta.get("max_drift_tol", 1e-3))
+        ok, max_drift, worst_key = _verify_worker_norms(model_sd, expected_norms, max_tol)
+        if not ok:
+            logger.warning(
+                "Worker %d: delta norm drift exceeded tolerance (%.3e > %.3e on %s); requesting full resync",
+                rank,
+                max_drift,
+                max_tol,
+                worst_key,
+            )
+            return {
+                "status": "drift_exceeded",
+                "count": count,
+                "max_rel_drift": max_drift,
+                "worst_key": worst_key,
+            }
+        return {"status": "ok", "count": count, "max_rel_drift": max_drift}
+    return count
+
+
 def load_weights_on_worker(
     vllm_model: Any,
     state_dict: dict[str, Any] | None,
     rank: int,
     target_device: str = "tpu",
-) -> int:
-    """Loads packed trainer weights into a vLLM worker model via CPU sharding and chunked TPU copies."""
+    worker_state: Any = None,
+) -> int | dict[str, Any]:
+    """Loads packed trainer weights (or compressed deltas) into a vLLM worker model."""
     if state_dict is None:
         return 0
+    if is_delta_payload(state_dict):
+        return _apply_delta_weights_on_worker(
+            vllm_model, state_dict, rank, target_device=target_device, worker_state=worker_state
+        )
 
     t_start = time.perf_counter()
     grouped_dict = state_dict["grouped"] if "grouped" in state_dict else {"all": state_dict}
@@ -295,6 +476,9 @@ def load_weights_on_worker(
     tpu_synchronize()
     del temp_tpu_tensors
     gc.collect()
+
+    if worker_state is not None and DELTA_META_KEY in state_dict:
+        worker_state._delta_last_step = state_dict[DELTA_META_KEY].get("step")
 
     if rank == 0:
         logger.info("Worker 0: Loaded %d keys in %.3fs", total_keys, time.perf_counter() - t_start)
@@ -401,10 +585,10 @@ def load_weights_from_ray_registry(self: Any, step_key: int) -> int:
 
     worker_inst = self.worker if getattr(self, "worker", None) is not None else self
     vllm_model = worker_inst.get_model() if hasattr(worker_inst, "get_model") else worker_inst.model_runner.model
-    num_keys = load_weights_on_worker(vllm_model, state_dict_data, rank_val)
+    result = load_weights_on_worker(vllm_model, state_dict_data, rank_val, worker_state=self)
     del state_dict_data
     gc.collect()
-    return num_keys
+    return result
 
 
 @CheckpointEngineRegistry.register(RAY_PLASMA_STORE_BACKEND)
@@ -444,6 +628,10 @@ class RayPlasmaCheckpointEngine(CheckpointEngine):
         self.is_master = is_master
         self.bucket_size = bucket_size
         self.registry: Any = None
+        self.delta_options = get_delta_sync_options(kwargs)
+        self._delta_encoder: DeltaWeightEncoder | None = (
+            DeltaWeightEncoder(self.delta_options) if self.delta_options.delta_sync else None
+        )
 
         if ray.is_initialized():
             self.registry = get_ray_weight_registry()
@@ -453,6 +641,11 @@ class RayPlasmaCheckpointEngine(CheckpointEngine):
                     ray.get(self.registry.clear.remote())
                 except Exception as e:
                     logger.warning("Could not reset RayWeightRegistry left over from a previous job: %s", e)
+
+    def request_full_resync(self) -> None:
+        """Force the next ``send_weights`` call to send a full weight snapshot (used on sampler mismatch/drift)."""
+        if self._delta_encoder is not None:
+            self._delta_encoder.request_full_resync()
 
     def prepare(self) -> dict[str, Any]:
         return {}
@@ -506,7 +699,7 @@ class RayPlasmaCheckpointEngine(CheckpointEngine):
         self,
         weights: Generator[tuple[str, torch.Tensor], None, None],
         global_steps: int | None = None,
-    ) -> None:
+    ) -> dict[str, float] | None:
         """All-gathers and packs weights on trainer rank 0, publishing the ``ObjectRef`` to ``RayWeightRegistry``."""
         t_start = time.perf_counter()
         tpu_synchronize()
@@ -516,13 +709,33 @@ class RayPlasmaCheckpointEngine(CheckpointEngine):
                 del tensor
             tpu_synchronize()
             gc.collect()
-            return
+            return None
 
         step_key = global_steps if global_steps is not None else 0
         logger.info("RayPlasmaCheckpointEngine: [Step %s] Start send_weights...", step_key)
 
         t_offload_start = time.perf_counter()
-        state_dict = self.pack_weights_to_grouped_dict(weights)
+        delta_metrics: dict[str, float] = {}
+        if self._delta_encoder is not None:
+            state_dict, delta_metrics = self._delta_encoder.encode(
+                weights,
+                step_key,
+                clean_name_fn=get_clean_name,
+                pack_full_fn=self.pack_weights_to_grouped_dict,
+            )
+            state_dict[DELTA_META_KEY]["max_drift_tol"] = self.delta_options.delta_max_drift_tol
+            logger.info(
+                "RayPlasmaCheckpointEngine [Step %s]: delta_sync kind=%s ratio=%.2fx sparsity=%.1f%% "
+                "(wire=%.2f MiB / raw=%.2f MiB)",
+                step_key,
+                state_dict[DELTA_META_KEY]["kind"],
+                delta_metrics["delta_sync/compression_ratio"],
+                delta_metrics["delta_sync/sparsity"] * 100.0,
+                delta_metrics["delta_sync/wire_bytes"] / 2**20,
+                delta_metrics["delta_sync/raw_bytes"] / 2**20,
+            )
+        else:
+            state_dict = self.pack_weights_to_grouped_dict(weights)
         tpu_synchronize()
         t_offload = time.perf_counter() - t_offload_start
 
@@ -546,6 +759,7 @@ class RayPlasmaCheckpointEngine(CheckpointEngine):
             t_put,
             t_reg,
         )
+        return delta_metrics or None
 
     async def receive_weights(
         self,
@@ -559,6 +773,46 @@ CheckpointEngineRegistry.register("tpu")(RayPlasmaCheckpointEngine)
 TPUCheckpointEngine = RayPlasmaCheckpointEngine
 
 
+def _classify_worker_results(
+    results: list[Any],
+) -> tuple[bool, bool, bool, float]:
+    """Inspect ``load_weights_from_ray_registry`` returns across replicas.
+
+    Returns ``(loaded_any, needs_immediate_full_resync, drift_exceeded, max_rel_drift)``.
+    """
+    loaded_any = False
+    needs_resync = False
+    drift_exceeded = False
+    max_rel_drift = 0.0
+    for replica_result in results:
+        items = list(replica_result) if isinstance(replica_result, list | tuple) else [replica_result]
+        for item in items:
+            if isinstance(item, int):
+                if item > 0:
+                    loaded_any = True
+            elif isinstance(item, dict):
+                status = item.get("status")
+                if status in ("base_mismatch", "needs_full_resync"):
+                    needs_resync = True
+                elif status == "drift_exceeded":
+                    drift_exceeded = True
+                    loaded_any = loaded_any or int(item.get("count", 0)) > 0
+                    max_rel_drift = max(max_rel_drift, float(item.get("max_rel_drift", 0.0)))
+                elif status == "ok":
+                    loaded_any = loaded_any or int(item.get("count", 0)) > 0
+                    max_rel_drift = max(max_rel_drift, float(item.get("max_rel_drift", 0.0)))
+    return loaded_any, needs_resync, drift_exceeded, max_rel_drift
+
+
+def _request_trainer_full_resync(manager: Any) -> None:
+    exec_fn = getattr(manager.actor_wg, "execute_checkpoint_engine", None)
+    if callable(exec_fn):
+        world_size = getattr(manager.actor_wg, "world_size", 1)
+        refs = exec_fn(["request_full_resync"] * world_size)
+        if refs is not None:
+            ray.get(refs)
+
+
 async def update_ray_weights(manager: Any, global_steps: int | None = None) -> dict[str, Any]:
     """Synchronizes weights from the trainer worker group to vLLM rollout replicas on TPU (``ray-plasma-store``)."""
     t_abort_start = time.perf_counter()
@@ -570,25 +824,60 @@ async def update_ray_weights(manager: Any, global_steps: int | None = None) -> d
     t_abort = time.perf_counter() - t_abort_start
 
     t_total_start = time.perf_counter()
-    actor_refs = manager.actor_wg.update_weights(global_steps=global_steps, mode=manager.backend)
-    if actor_refs is not None:
-        ray.get(actor_refs)
-
     step_key = global_steps if global_steps is not None else 0
     registry = ray.get_actor(RAY_WEIGHT_REGISTRY_ACTOR_NAME, namespace=RAY_WEIGHT_REGISTRY_NAMESPACE)
-    published = ray.get(registry.get_weights.remote(step_key))
-    if published is None:
-        raise RuntimeError(
-            f"TPU weight sync failed: no weights published under step_key={step_key}. "
-            "The trainer-side send_weights never reached the registry."
-        )
-    del published
+    replicas = manager.replicas
 
-    futures = [
-        replica.server_handle.collective_rpc.remote(method="load_weights_from_ray_registry", args=(step_key,))
-        for replica in manager.replicas
-    ]
-    results = await asyncio.gather(*futures)
+    metrics: dict[str, Any] = {}
+    results: list[Any] = []
+    loaded_any = False
+    drift_exceeded = False
+    max_rel_drift = 0.0
+
+    for attempt in range(2):
+        actor_refs = manager.actor_wg.update_weights(global_steps=global_steps, mode=manager.backend)
+        trainer_results = ray.get(actor_refs) if actor_refs is not None else None
+        if isinstance(trainer_results, list | tuple):
+            for entry in trainer_results:
+                if isinstance(entry, dict):
+                    metrics.update(entry)
+        elif isinstance(trainer_results, dict):
+            metrics.update(trainer_results)
+
+        published = ray.get(registry.get_weights.remote(step_key))
+        if published is None:
+            raise RuntimeError(
+                f"TPU weight sync failed: no weights published under step_key={step_key}. "
+                "The trainer-side send_weights never reached the registry."
+            )
+        del published
+
+        futures = [
+            replica.server_handle.collective_rpc.remote(method="load_weights_from_ray_registry", args=(step_key,))
+            for replica in replicas
+        ]
+        results = await asyncio.gather(*futures)
+        loaded_any, needs_resync, drift_exceeded, max_rel_drift = _classify_worker_results(results)
+        if needs_resync and attempt == 0:
+            logger.warning(
+                "TPU weight sync step %s: sampler requested full resync (base mismatch or mixed layout); retrying full",
+                step_key,
+            )
+            _request_trainer_full_resync(manager)
+            metrics["delta_sync/resync_retried"] = 1.0
+            continue
+        break
+
+    if drift_exceeded:
+        logger.warning(
+            "TPU weight sync step %s: sampler norm drift %.3e exceeded tolerance; scheduling full resync next step",
+            step_key,
+            max_rel_drift,
+        )
+        _request_trainer_full_resync(manager)
+        metrics["delta_sync/drift_resync_triggered"] = 1.0
+    if max_rel_drift > 0.0:
+        metrics["delta_sync/max_rel_drift"] = max_rel_drift
 
     # Drop prefix/KV cache computed with the old weights and tell the servers which weight
     # version they serve now. The trainer stamps every trajectory with that version
@@ -613,7 +902,7 @@ async def update_ray_weights(manager: Any, global_steps: int | None = None) -> d
             flat_counts.extend(replica_result)
         elif replica_result is not None:
             flat_counts.append(replica_result)
-    if flat_counts and not any(isinstance(n, int) and n > 0 for n in flat_counts):
+    if flat_counts and not loaded_any:
         raise RuntimeError(
             f"TPU weight sync failed: no rollout worker loaded any tensor for "
             f"step_key={step_key} (per-worker key counts: {results})."
@@ -623,7 +912,7 @@ async def update_ray_weights(manager: Any, global_steps: int | None = None) -> d
         "TPU weight sync for step %s completed in %.3fs", global_steps, time.perf_counter() - t_total_start + t_abort
     )
     await manager.resume_generation_replicas()
-    return {}
+    return metrics
 
 
 def apply_tpu_checkpoint_engine_hooks() -> None:
