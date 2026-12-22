@@ -575,7 +575,9 @@ def load_weights_from_ray_registry(self: Any, step_key: int) -> int:
             if time.time() - t_wait_start > 30:
                 break
 
-    time.sleep((rank_val % 4) * 0.4)
+    # Skip the memory-spike stagger sleep for compact payloads (e.g. compressed deltas < 128 MiB).
+    if not os.path.exists(shm_file_path) or os.path.getsize(shm_file_path) >= 128 * 1024 * 1024:
+        time.sleep((rank_val % 4) * 0.4)
     gc.collect()
     try:
         state_dict_data = torch.load(shm_file_path, map_location="cpu", weights_only=False, mmap=True)

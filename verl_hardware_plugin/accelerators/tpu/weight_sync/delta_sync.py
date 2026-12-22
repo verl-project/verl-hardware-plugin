@@ -154,6 +154,8 @@ def encode_tensor_delta(
     current: torch.Tensor,
     shadow: torch.Tensor,
     options: DeltaSyncOptions,
+    *,
+    inplace_shadow: bool = False,
 ) -> tuple[dict[str, Any], torch.Tensor, int, int]:
     """Encode ``current - shadow`` into a wire entry and return ``(entry, new_shadow, wire_bytes, sent_elements)``."""
     cur_cpu = current.detach().cpu().contiguous()
@@ -167,6 +169,56 @@ def encode_tensor_delta(
         wire = _tensor_to_wire_numpy(cur_cpu)
         entry = {"encoding": "full", "shape": shape, "dtype": dtype, "values": wire}
         return entry, cur_cpu.clone(), int(wire.nbytes), numel
+
+    # Fast path for exact sparse diff (threshold=0, topk=0): compare in native dtype (int16 view for bf16)
+    # without allocating a full-size float32 tensor, then only cast changed elements to float32.
+    if options.delta_mode != "int8" and options.delta_threshold == 0.0 and options.delta_topk_ratio == 0.0:
+        if cur_cpu.dtype == torch.bfloat16 and shadow.dtype == torch.bfloat16:
+            changed = cur_cpu.view(torch.int16).reshape(-1) != shadow.view(torch.int16).reshape(-1)
+        else:
+            changed = cur_cpu.reshape(-1) != shadow.reshape(-1)
+        indices = torch.nonzero(changed, as_tuple=False).reshape(-1)
+        nnz = int(indices.numel())
+        if nnz == 0:
+            return {"encoding": "zero", "shape": shape, "dtype": dtype}, shadow, 0, 0
+        use_int8 = options.delta_mode == "sparse_int8"
+        value_bytes = 1 if use_int8 else cur_cpu.element_size()
+        sparse_wire_bytes = nnz * (4 + value_bytes) + (4 if use_int8 else 0)
+        dense_limit = int(raw_bytes * options.delta_max_density)
+        if numel <= (1 << 32) - 1 and sparse_wire_bytes <= dense_limit and sparse_wire_bytes < raw_bytes:
+            idx_u32 = indices.to(torch.int64)
+            idx_np = idx_u32.numpy().astype(np.uint32)
+            flat_cur = cur_cpu.reshape(-1)
+            flat_sh = shadow.reshape(-1)
+            flat_delta_f32 = flat_cur[idx_u32].float() - flat_sh[idx_u32].float()
+            if use_int8:
+                q_vals, scale = _quantize_int8(flat_delta_f32)
+                deq_vals = (torch.from_numpy(q_vals).float() * scale).to(dtype)
+                entry = {
+                    "encoding": "sparse_int8",
+                    "shape": shape,
+                    "dtype": dtype,
+                    "indices": idx_np,
+                    "values": q_vals,
+                    "scale": scale,
+                }
+                wire_bytes = int(idx_np.nbytes + q_vals.nbytes + 4)
+            else:
+                vals_t = flat_delta_f32.to(dtype)
+                vals_np = _tensor_to_wire_numpy(vals_t)
+                deq_vals = vals_t
+                entry = {
+                    "encoding": "sparse_bf16",
+                    "shape": shape,
+                    "dtype": dtype,
+                    "indices": idx_np,
+                    "values": vals_np,
+                }
+                wire_bytes = int(idx_np.nbytes + vals_np.nbytes)
+            new_shadow = shadow if inplace_shadow else shadow.clone()
+            flat_new = new_shadow.reshape(-1)
+            flat_new[idx_u32] = (flat_new[idx_u32].float() + deq_vals.float()).to(dtype)
+            return entry, new_shadow, wire_bytes, nnz
 
     delta_f32 = cur_cpu.float() - shadow.float()
     abs_delta = delta_f32.abs()
@@ -411,7 +463,9 @@ class DeltaWeightEncoder:
         wire_bytes = 0
         sent_elements = 0
         for _, clean_k, cpu_t in materialized:
-            entry, new_shadow, nbytes, nnz = encode_tensor_delta(cpu_t, self._shadow[clean_k], self.options)
+            entry, new_shadow, nbytes, nnz = encode_tensor_delta(
+                cpu_t, self._shadow[clean_k], self.options, inplace_shadow=True
+            )
             deltas[clean_k] = entry
             self._shadow[clean_k] = new_shadow
             wire_bytes += nbytes
