@@ -33,3 +33,10 @@ try:
     from verl_hardware_plugin.accelerators.xpu.engines import torchtitan_xpu  # noqa: F401
 except Exception as exc:
     logger.debug("XPU TorchTitan engine registration failed: %s", exc)
+
+# TorchTitan >= 0.4 (TrainingEngine). Importing it fails on 0.3.x and importing torchtitan_xpu fails on 0.4+, so
+# exactly one of the two registers for a given install.
+try:
+    from verl_hardware_plugin.accelerators.xpu.engines import torchtitan_xpu_v04  # noqa: F401
+except Exception as exc:
+    logger.debug("XPU TorchTitan 0.4 engine registration failed: %s", exc)

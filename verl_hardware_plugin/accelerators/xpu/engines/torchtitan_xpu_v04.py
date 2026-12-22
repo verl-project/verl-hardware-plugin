@@ -1,0 +1,739 @@
+# Copyright (c) 2026 BAAI. All rights reserved.
+# Licensed under the Apache License, Version 2.0.
+
+"""TorchTitan >= 0.4 engine for Intel XPU devices (plugin-owned, no verl core change).
+
+TorchTitan 0.4.0 replaced the ``Trainer``-owned training state with a ``TrainingEngine`` and moved or removed
+the modules verl's stock ``TorchTitanEngine`` imports (``components.checkpoint``, ``components.optimizer``,
+``ParallelDims``, ``CompileConfig`` and others), so the stock engine cannot even be imported against it. This
+module therefore carries its own engine instead of subclassing the stock one.
+
+Design: verl keeps its own micro-batch loop and loss callback, so this engine uses TorchTitan only to build,
+parallelize, initialize and checkpoint the model (``TrainingEngine.initialize``) and to own the optimizer and
+LR scheduler. It does not call ``TrainingEngine.forward_backward``. Input preparation goes through the model's
+own ``preprocess_inputs`` so attention metadata and context-parallel sharding stay TorchTitan's.
+
+XPU specifics, same as the 0.3.0 engine:
+
+- ``ReduceOp.AVG`` aborts under oneCCL, so ``set_force_sum_reduction_for_comms`` is applied to every FSDP2 module.
+- Qwen3 q/k-norm leaves q and k in fp32 while v is bf16 and FlexAttention backward rejects mixed dtypes, so a
+  forward pre-hook casts q/k to v's dtype.
+- Only flex attention is supported: varlen needs a torch build with the XPU varlen kernel.
+- FlexInnerAttention compiles its kernel with ``max_autotune`` and ``coordinate_descent_tuning`` enabled, which
+  makes the first step take many minutes on XPU. Set ``VERL_XPU_TORCHTITAN_FLEX_AUTOTUNE=0`` to compile it
+  without them.
+
+Import fails on TorchTitan 0.3.x on purpose; that is the signal for ``torchtitan_xpu.py`` (the 0.3 engine) to be
+the one that registers.
+"""
+
+import importlib
+import logging
+import math
+import os
+import re
+import tempfile
+from contextlib import nullcontext
+from typing import Any, Callable, Optional
+
+import torch
+import torch.distributed
+from tensordict import TensorDict
+from torch.distributed.tensor import DTensor
+from torchtitan.components.checkpointer import CheckpointManager
+from torchtitan.components.loss import CrossEntropyLoss
+from torchtitan.components.optim import AdamW, LRSchedulersContainer, Optim, OptimizersContainer
+from torchtitan.config import TrainingConfig
+from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.activation_remat import DefaultActivationRematConfig, FullActivationRematConfig
+from torchtitan.models.common.config_utils import decoder_vocab_size
+from torchtitan.training_engine import TrainingEngine
+
+import verl.utils.tensor.torch_functional as verl_F
+from verl.utils.dataset.dataset_utils import DatasetPadMode
+from verl.utils.distributed.determinism import enable_full_determinism
+from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.seqlen_balancing import ceildiv
+from verl.utils.tensor.torch_functional import logprobs_from_logits
+from verl.workers.config import CheckpointConfig, HFModelConfig, TorchtitanEngineConfig, TorchtitanOptimizerConfig
+from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
+from verl.workers.engine.fsdp.utils.fsdp_utils import (
+    load_fsdp_model_to_gpu,
+    load_fsdp_optimizer,
+    offload_fsdp_model_to_cpu,
+    offload_fsdp_optimizer,
+)
+from verl.workers.engine.utils import detach_tree, pad_packed_inputs, postprocess_batch_func, prepare_micro_batches
+
+logger = logging.getLogger(__name__)
+logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+# HF model_type -> torchtitan model package name.
+_HF_MODEL_TYPE_TO_TORCHTITAN_NAME = {
+    "qwen3": "qwen3",
+    "qwen3_moe": "qwen3",
+    "llama": "llama3",
+    "deepseek_v3": "deepseek_v3",
+}
+
+_CUDA_ONLY_ATTN_TYPES = {
+    "varlen": "needs the XPU varlen kernel, which only newer torch builds carry; use attn_type=flex",
+    "flex_flash": "needs Hopper/Blackwell (CUDA capability >= 9.0); use attn_type=flex",
+}
+
+
+def derive_torchtitan_name_and_flavor(hf_config) -> tuple[str, str]:
+    """Match an HF config to a TorchTitan model package and flavor by (hidden size, layers, vocab size)."""
+    model_type = getattr(hf_config, "model_type", None)
+    name = _HF_MODEL_TYPE_TO_TORCHTITAN_NAME.get(model_type)
+    if name is None:
+        raise ValueError(
+            f"Cannot derive a torchtitan model from HF model_type={model_type!r}. "
+            f"Supported: {sorted(_HF_MODEL_TYPE_TO_TORCHTITAN_NAME)}."
+        )
+    module = importlib.import_module(f"torchtitan.models.{name}")
+    flavors = module.MODEL_FLAVORS
+    probe = ParallelismConfig()
+    for flavor in flavors:
+        cfg = module.build_model_config(flavor, parallelism=probe)
+        n_layers = len(getattr(cfg, "layers", []))
+        if (
+            getattr(cfg, "dim", None) == hf_config.hidden_size
+            and n_layers == hf_config.num_hidden_layers
+            and getattr(cfg, "vocab_size", None) == hf_config.vocab_size
+        ):
+            logger.info("Derived torchtitan model %s flavor %s from HF model_type %s", name, flavor, model_type)
+            return name, flavor
+    raise ValueError(
+        f"No torchtitan flavor of '{name}' matches hidden_size={hf_config.hidden_size}, "
+        f"num_hidden_layers={hf_config.num_hidden_layers}, vocab_size={hf_config.vocab_size}. "
+        f"Available: {list(flavors)}."
+    )
+
+
+def _force_sum_reduction_on_all_fsdp_modules(model_parts) -> int:
+    """oneCCL aborts on ReduceOp.AVG: force sum-based gradient reduction on every FSDP2 module."""
+    count = 0
+    for part in model_parts:
+        for module in part.modules():
+            if hasattr(module, "set_force_sum_reduction_for_comms"):
+                module.set_force_sum_reduction_for_comms(True)
+                count += 1
+    return count
+
+
+def _align_qkv_dtype_pre_hook(module, args, kwargs):
+    """Cast q and k to v's dtype before a flex-attention forward (positional q, k, v)."""
+    if len(args) >= 3:
+        q, k, v = args[:3]
+        if q.dtype != v.dtype or k.dtype != v.dtype:
+            args = (q.to(v.dtype), k.to(v.dtype), v) + tuple(args[3:])
+    return args, kwargs
+
+
+def _register_qkv_dtype_hooks(model_parts) -> int:
+    count = 0
+    for part in model_parts:
+        for module in part.modules():
+            if type(module).__name__ == "FlexInnerAttention":
+                module.register_forward_pre_hook(_align_qkv_dtype_pre_hook, with_kwargs=True)
+                count += 1
+    return count
+
+
+def _maybe_disable_flex_autotune() -> None:
+    """Recompile the flex kernel without max_autotune / coordinate descent when asked to."""
+    if os.getenv("VERL_XPU_TORCHTITAN_FLEX_AUTOTUNE", "1") != "0":
+        return
+    from torch.nn.attention.flex_attention import flex_attention
+    from torchtitan.models.common.attention import attention as attn_mod
+
+    opts = dict(attn_mod.FlexInnerAttention.inductor_configs)
+    opts["max_autotune"] = False
+    opts["coordinate_descent_tuning"] = False
+    attn_mod.FlexInnerAttention._compiled_flex_attn = torch.compile(flex_attention, fullgraph=True, options=opts)
+    logger.info("TorchTitan flex attention compiled without max_autotune/coordinate_descent_tuning")
+
+
+def enable_fsdp_gradient_division(model: torch.nn.Module, dp_size: int) -> None:
+    """TorchTitan sets gradient_divide_factor=1.0; verl's loss scaling needs gradients averaged over dp ranks."""
+    from torch.distributed._composable.fsdp import FSDPModule
+
+    for module in model.modules():
+        if isinstance(module, FSDPModule):
+            module.set_gradient_divide_factor(float(dp_size))
+
+
+class ContextParallelGather(torch.autograd.Function):
+    """All-gather along dim 0 whose backward keeps only the local slice (see the stock engine)."""
+
+    @staticmethod
+    def forward(ctx, tensor: torch.Tensor, group: torch.distributed.ProcessGroup) -> torch.Tensor:
+        ctx.rank = torch.distributed.get_rank(group)
+        ctx.world_size = torch.distributed.get_world_size(group)
+        tensor = tensor.contiguous()
+        gathered = tensor.new_empty((tensor.size(0) * ctx.world_size, *tensor.shape[1:]))
+        torch.distributed.all_gather_into_tensor(gathered, tensor, group=group)
+        return gathered
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        return grad_output.chunk(ctx.world_size, dim=0)[ctx.rank], None
+
+
+class _GatherVocab(torch.autograd.Function):
+    """All-gather vocab-sharded logits over the TP group.
+
+    The loss is replicated on every TP rank, so the backward must hand each rank only its own slice of the
+    gradient. A plain differentiable all_gather would sum the replicated gradients and scale them by tp.
+    """
+
+    @staticmethod
+    def forward(ctx, local_logits, group):
+        world = torch.distributed.get_world_size(group)
+        ctx.rank = torch.distributed.get_rank(group)
+        ctx.local = local_logits.shape[-1]
+        parts = [torch.empty_like(local_logits) for _ in range(world)]
+        torch.distributed.all_gather(parts, local_logits.contiguous(), group=group)
+        return torch.cat(parts, dim=-1)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad.narrow(-1, ctx.rank * ctx.local, ctx.local).contiguous(), None
+
+
+_FLEX_Q_BLOCK_SIZE = 128
+_SHARED_PARALLELISM_CONTEXTS: dict = {}
+
+
+def _graphs_flag() -> str:
+    # renamed between the 0.4.0 tag (cuda) and main (accelerator)
+    import dataclasses
+
+    names = {f.name for f in dataclasses.fields(TrainingConfig)}
+    return "disable_accelerator_graphs" if "disable_accelerator_graphs" in names else "disable_cuda_graphs"
+
+
+class TorchTitanXPUV04Engine(BaseEngine):
+    """verl engine on TorchTitan >= 0.4 ``TrainingEngine`` (FSDP2, HSDP, TP, CP; flex attention)."""
+
+    def __init__(
+        self,
+        model_config: HFModelConfig,
+        engine_config: TorchtitanEngineConfig,
+        optimizer_config: TorchtitanOptimizerConfig,
+        checkpoint_config: CheckpointConfig,
+    ):
+        super().__init__()
+        self.model_config = model_config
+        self.engine_config = engine_config
+        self.optimizer_config = optimizer_config
+        self.checkpoint_config = checkpoint_config
+
+        if not self.model_config.use_remove_padding or not self.engine_config.use_remove_padding:
+            raise ValueError("The TorchTitan engine only supports `use_remove_padding=True`.")
+        attn_type = self.engine_config.attn_type
+        if attn_type in _CUDA_ONLY_ATTN_TYPES:
+            logger.warning("torchtitan attn_type=%s on XPU: %s", attn_type, _CUDA_ONLY_ATTN_TYPES[attn_type])
+        if self.engine_config.pipeline_parallel_size > 1:
+            raise NotImplementedError("Pipeline parallelism is not supported by verl's TorchTitan engine.")
+
+        _maybe_disable_flex_autotune()
+
+        name, flavor = derive_torchtitan_name_and_flavor(self.model_config.hf_config)
+        model_module = importlib.import_module(f"torchtitan.models.{name}")
+        _, flavor_max_context = model_module.MODEL_FLAVORS[flavor]
+
+        ec = self.engine_config
+        reshard = ec.reshard_after_forward
+        if isinstance(reshard, bool):
+            reshard = "always" if reshard else "never"
+        parallelism = ParallelismConfig(
+            data_parallel_replicate_degree=ec.data_parallel_replicate_size,
+            data_parallel_shard_degree=ec.data_parallel_shard_size,
+            fsdp_reshard_after_forward=reshard,
+            tensor_parallel_degree=ec.tensor_parallel_size,
+            enable_sequence_parallel=ec.tensor_parallel_size > 1,
+            context_parallel_degree=1,  # set below, after the model config exists (CP needs a transform)
+            expert_parallel_degree=ec.expert_parallel_size,
+        )
+        seq_len = min(ec.max_seq_len or flavor_max_context, flavor_max_context)
+        model_cfg = model_module.build_model_config(
+            flavor, parallelism=parallelism, seq_len=seq_len, attn_backend=attn_type
+        )
+        if ec.context_parallel_size > 1:
+            model_cfg = self._apply_context_parallel(model_cfg)
+            parallelism.context_parallel_degree = ec.context_parallel_size
+        self._seq_len = seq_len
+
+        if ec.pad_to_length and ec.pad_to_length_bucket > seq_len:
+            raise ValueError(
+                f"pad_to_length_bucket ({ec.pad_to_length_bucket}) must not exceed the RoPE cache length ({seq_len}); "
+                "raise engine.max_seq_len or lower the bucket"
+            )
+
+        oc = self.optimizer_config
+        total_steps = oc.total_training_steps
+        warmup = oc.lr_warmup_steps
+        if warmup is None or warmup <= 0:
+            warmup = int(oc.lr_warmup_steps_ratio * total_steps)
+        optim_cfg = Optim.Config(
+            optimizer=OptimizersContainer.Config(
+                optimizers=[
+                    AdamW.Config(
+                        pattern=r".*",
+                        lr=oc.lr,
+                        eps=oc.eps,
+                        betas=(oc.betas[0], oc.betas[1]),
+                        weight_decay=oc.weight_decay,
+                    )
+                ]
+            ),
+            lr_scheduler=LRSchedulersContainer.Config(
+                warmup_steps=warmup, decay_type=oc.decay_type, min_lr_factor=oc.min_lr_factor
+            ),
+            max_norm=getattr(oc, "clip_grad", 1.0) or 1.0,
+        )
+        remat = {
+            "selective": DefaultActivationRematConfig,
+            "full": FullActivationRematConfig,
+            "none": lambda: None,
+        }[ec.activation_checkpoint]()
+
+        cfg = TrainingEngine.Config(
+            optim=optim_cfg,
+            training=TrainingConfig(
+                num_tokens_per_microbatch_per_dp_rank=seq_len,
+                max_context_length=seq_len,
+                steps=max(int(total_steps), 1),
+                **{_graphs_flag(): True},
+            ),
+            parallelism=parallelism,
+            checkpointer=CheckpointManager.Config(
+                initial_load_in_hf=True,
+                initial_load_model_only=True,
+                initial_load_path=model_config.path,
+            ),
+            activation_remat=remat,
+            loss=CrossEntropyLoss.Config(global_vocab_size=decoder_vocab_size(model_cfg)),
+        )
+        self.config = cfg
+        self.engine = TrainingEngine(
+            cfg,
+            model_config=model_cfg,
+            max_num_documents=None,
+            output_dir=os.path.join(tempfile.gettempdir(), "verl_torchtitan_v04"),
+        )
+        # The actor and ref engines live in one process. Each TrainingEngine builds its own device meshes,
+        # and the second one then fails fully_shard's "same mesh object" check when world size > 1, so
+        # engines with identical parallel degrees share the first engine's ParallelismContext.
+        key = (
+            ec.data_parallel_shard_size,
+            ec.data_parallel_replicate_size,
+            ec.tensor_parallel_size,
+            ec.context_parallel_size,
+            ec.pipeline_parallel_size,
+        )
+        shared = _SHARED_PARALLELISM_CONTEXTS.get(key)
+        if shared is None:
+            _SHARED_PARALLELISM_CONTEXTS[key] = self.engine.parallelism_context
+        else:
+            self.engine.parallelism_context = shared
+        self.parallelism_context = self.engine.parallelism_context
+        self.device = self.engine.device
+
+        # verl only runs its per-dp-rank metric gather when get_data_parallel_group() is not None. With dp == 1
+        # but world > 1 (pure CP or TP) there is no dp mesh, so hand verl a group holding just this rank.
+        # new_group is collective: every rank creates every singleton group, in the same order.
+        self._dp_singleton_group = None
+        if (
+            torch.distributed.get_world_size() > 1
+            and self.get_data_parallel_size() == 1
+            and self._get_data_parallel_mesh() is None
+        ):
+            singles = [torch.distributed.new_group([r]) for r in range(torch.distributed.get_world_size())]
+            self._dp_singleton_group = singles[torch.distributed.get_rank()]
+
+        if ec.data_parallel_shard_size > 1:
+            # applied again after initialize(): parallelize() runs there in 0.4
+            self._dp_division_pending = True
+        else:
+            self._dp_division_pending = False
+
+        if ec.full_determinism:
+            enable_full_determinism(seed=ec.seed)
+
+        self._is_offload_param = ec.param_offload
+        self._is_offload_optimizer = ec.optimizer_offload
+
+        entropy_fn = (
+            verl_F.entropy_from_logits_with_chunking if ec.entropy_from_logits_with_chunking else verl_F.entropy_from_logits
+        )
+        self.compute_entropy_from_logits = torch.compile(entropy_fn, dynamic=True) if ec.use_torch_compile else entropy_fn
+
+    @staticmethod
+    def _apply_context_parallel(model_cfg):
+        """Swap the flex inner attention for its all-gather-KV context-parallel version."""
+        from torchtitan.config.transform.apply import transform_model_config_
+        from torchtitan.config.transform import ContextParallelTransform
+        from torchtitan.models.common.attention import FlexInnerAttention
+        from torchtitan.models.common.attention.cp_attention import AllGatherKVFlexInnerAttention
+
+        return transform_model_config_(
+            model_cfg,
+            [ContextParallelTransform(inner_attention_map={FlexInnerAttention: AllGatherKVFlexInnerAttention})],
+        )
+
+    # ---- properties / meshes -------------------------------------------------------------------------------
+    @property
+    def is_param_offload_enabled(self) -> bool:
+        return self._is_offload_param
+
+    @property
+    def is_optimizer_offload_enabled(self) -> bool:
+        return self._is_offload_optimizer
+
+    @property
+    def module(self):
+        return self.engine.model_parts
+
+    def is_mp_src_rank_with_outputs(self):
+        pc = self.parallelism_context
+        is_collect = True
+        for axis in ("tp", "cp"):
+            mesh = pc.get_optional_mesh(axis)
+            if mesh is not None:
+                is_collect = is_collect and (mesh.get_local_rank() == 0)
+        return is_collect
+
+    def initialize(self):
+        """Build, parallelize and load the model (TrainingEngine.initialize), then apply the XPU workarounds."""
+        self.engine.initialize(hf_assets_path=self.model_config.path)
+        self.checkpointer = self.engine.checkpointer
+        self.checkpointer.load()  # initial HF weights
+
+        parts = self.module
+        logger.info("Enabled force_sum_reduction_for_comms on %d FSDP module(s) for XPU",
+                    _force_sum_reduction_on_all_fsdp_modules(parts))
+        logger.info("Registered the q/k/v dtype alignment hook on %d FlexAttention module(s)",
+                    _register_qkv_dtype_hooks(parts))
+        if self._dp_division_pending:
+            dp_size = self.get_data_parallel_size()
+            for part in parts:
+                enable_fsdp_gradient_division(part, dp_size)
+
+        # verl bypasses torchtitan's trainer, so mirror what init_distributed does for autograd threading.
+        torch.autograd.set_multithreading_enabled(False)
+
+        if not self.engine_config.forward_only:
+            self.optimizer = self.engine.optim.optimizers
+            self.lr_scheduler = self.engine.optim.lr_schedulers
+        else:
+            self.optimizer = None
+            self.lr_scheduler = None
+        self.to(device="cpu", model=self._is_offload_param, optimizer=self._is_offload_optimizer,
+                grad=self._is_offload_param)
+
+    def train_mode(self, **kwargs):
+        return _EngineCtx(self, "train", **kwargs)
+
+    def eval_mode(self, **kwargs):
+        return _EngineCtx(self, "eval", **kwargs)
+
+    def get_data_parallel_size(self):
+        return self.engine_config.data_parallel_shard_size * self.engine_config.data_parallel_replicate_size
+
+    def _get_data_parallel_mesh(self):
+        # the combined data-parallel axis is "dp" on the 0.4.0 tag and "batch" on main
+        for axis in ("batch", "dp"):
+            try:
+                return self.parallelism_context.get_optional_mesh(axis)
+            except ValueError:
+                continue
+        return None
+
+    def get_data_parallel_rank(self):
+        mesh = self._get_data_parallel_mesh()
+        return 0 if mesh is None else mesh.get_local_rank()
+
+    def get_data_parallel_group(self):
+        mesh = self._get_data_parallel_mesh()
+        if mesh is not None:
+            return mesh.get_group()
+        if self._dp_singleton_group is not None:
+            return self._dp_singleton_group
+        if torch.distributed.get_world_size() == self.get_data_parallel_size():
+            return torch.distributed.group.WORLD
+        return None
+
+    def get_model_parallel_group(self):
+        raise NotImplementedError
+
+    def get_context_parallel_group(self):
+        mesh = self.parallelism_context.get_optional_mesh("cp")
+        return None if mesh is None else mesh.get_group()
+
+    def _get_packed_pad_size(self, packed_length: int) -> int:
+        alignment = self.engine_config.pad_to_length_bucket if self.engine_config.pad_to_length else 1
+        pc = self.parallelism_context
+        if pc.cp_enabled:
+            # the all-gather-KV flex CP path needs the packed length divisible by cp * the flex Q block size (128)
+            alignment = math.lcm(alignment, pc.cp * _FLEX_Q_BLOCK_SIZE)
+        if pc.sp_enabled:
+            alignment = math.lcm(alignment, pc.tp)
+        return ceildiv(packed_length, alignment) * alignment - packed_length
+
+    def _gather_context_parallel(self, tensor: torch.Tensor, seq_len: int) -> torch.Tensor:
+        if self.config.parallelism.context_parallel_load_balancer is not None:
+            raise NotImplementedError("context_parallel_load_balancer is not supported by this engine yet")
+        return ContextParallelGather.apply(tensor, self.get_context_parallel_group())
+
+    # ---- forward / backward --------------------------------------------------------------------------------
+    def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False):
+        tu.assign_non_tensor(data, sp_size=self.engine_config.tensor_parallel_size)
+
+        batch_num_tokens = data["loss_mask"].sum().to(get_device_id())
+        dp_group = self.get_data_parallel_group()
+        if dp_group is not None:
+            torch.distributed.all_reduce(batch_num_tokens, op=torch.distributed.ReduceOp.SUM, group=dp_group)
+        tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens.item())
+        tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
+
+        micro_batches, indices = prepare_micro_batches(
+            data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
+        )
+        output_lst = []
+        ctx = torch.no_grad() if forward_only else nullcontext()
+        for idx, micro_batch in enumerate(micro_batches):
+            with self.parallelism_context.activate_spmd(), ctx, torch.profiler.record_function(f"micro_batch{idx}"):
+                loss, output = self.forward_step(micro_batch, loss_function=loss_function, forward_only=forward_only)
+                if not forward_only:
+                    loss.backward()
+            output_lst.append(output)
+        return postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
+
+    def prepare_model_inputs(self, micro_batch: TensorDict):
+        pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
+        assert pad_mode == DatasetPadMode.NO_PADDING, f"pad_mode {pad_mode} not supported"
+
+        input_ids = micro_batch["input_ids"].values()  # [T]
+        position_ids = micro_batch["position_ids"].values()
+        if position_ids.dim() != 1:
+            raise NotImplementedError("multi-dimensional position ids (mrope) are not supported by this engine")
+        labels = torch.roll(input_ids, shifts=-1, dims=0)
+        pad_size = self._get_packed_pad_size(input_ids.size(-1))
+        if pad_size:
+            input_ids = torch.nn.functional.pad(input_ids, (0, pad_size), value=0)
+            labels = torch.nn.functional.pad(labels, (0, pad_size), value=0)
+            # padding positions restart from 0 so they form their own throw-away document
+            position_ids = torch.cat(
+                [position_ids, torch.arange(pad_size, device=position_ids.device, dtype=position_ids.dtype)]
+            )
+        padding_mask = torch.zeros_like(input_ids, dtype=torch.bool)
+        if pad_size:
+            padding_mask[-pad_size:] = True
+
+        input_dict = {"input": input_ids, "labels": labels, "positions": position_ids, "padding_mask": padding_mask}
+        inputs, labels, model_kwargs, _ = self.module[0].preprocess_inputs(
+            input_dict,
+            parallelism_context=self.parallelism_context,
+            parallelism=self.config.parallelism,
+            max_num_documents=None,
+        )
+        output_args = {"pad_size": pad_size, "padded_seq_len": input_ids.size(-1), "labels": labels}
+        return inputs, model_kwargs, output_args
+
+    def model_forward_step(self, *, inputs, model_kwargs):
+        assert len(self.module) == 1
+        pred = self.module[0](inputs, **model_kwargs)
+        if isinstance(pred, DTensor):
+            pred = pred.full_tensor()
+        else:
+            # torchtitan 0.4 returns plain local [T, V/tp] logits under TP (vocab-parallel loss); rebuild the full vocab
+            tp_mesh = self.parallelism_context.get_optional_mesh("tp")
+            if tp_mesh is not None:
+                pred = _GatherVocab.apply(pred, tp_mesh.get_group())
+        return pred
+
+    def prepare_model_outputs(self, logits, output_args, micro_batch: TensorDict):
+        temperature = micro_batch["temperature"]
+        calculate_entropy = tu.get_non_tensor_data(data=micro_batch, key="calculate_entropy", default=False)
+        labels = output_args["labels"]
+        cu_seqlens = micro_batch["input_ids"].offsets()
+        logits_rmpad = logits.reshape(-1, logits.size(-1)) / temperature
+        labels = labels.reshape(-1)
+        log_probs = logprobs_from_logits(
+            logits=logits_rmpad, labels=labels, inplace_backward=not calculate_entropy
+        )
+        if calculate_entropy:
+            ec = self.engine_config
+            if not ec.entropy_checkpointing:
+                if ec.entropy_from_logits_with_chunking:
+                    entropy = self.compute_entropy_from_logits(logits_rmpad, chunk_size=ec.entropy_from_logits_chunk_size)
+                else:
+                    entropy = self.compute_entropy_from_logits(logits_rmpad)
+            else:
+                entropy = torch.utils.checkpoint.checkpoint(self.compute_entropy_from_logits, logits_rmpad)
+        if self.parallelism_context.cp_enabled:
+            log_probs = self._gather_context_parallel(log_probs, output_args["padded_seq_len"])
+            if calculate_entropy:
+                entropy = self._gather_context_parallel(entropy, output_args["padded_seq_len"])
+        pad_size = output_args["pad_size"]
+        if pad_size:
+            log_probs = log_probs[:-pad_size]
+            if calculate_entropy:
+                entropy = entropy[:-pad_size]
+        out = {"log_probs": torch.nested.nested_tensor_from_jagged(log_probs, cu_seqlens)}
+        if calculate_entropy:
+            out["entropy"] = torch.nested.nested_tensor_from_jagged(entropy, cu_seqlens)
+        return out
+
+    def forward_step(self, micro_batch: TensorDict, loss_function, forward_only):
+        device_name = get_device_name()
+        micro_batch = micro_batch.to(get_device_id())
+        inputs, model_kwargs, output_args = self.prepare_model_inputs(micro_batch)
+        # no torch.autocast: torchtitan 0.4 linears reject it (inplace_wgrad_accum); FSDP mixed precision applies instead
+        with nullcontext():
+            logits = self.model_forward_step(inputs=inputs, model_kwargs=model_kwargs)
+            model_output = self.prepare_model_outputs(logits, output_args, micro_batch)
+            if loss_function is not None:
+                loss, metrics = loss_function(
+                    model_output=model_output, data=micro_batch, dp_group=self.get_data_parallel_group()
+                )
+            else:
+                assert forward_only, "forward_only must be True when loss_function is None"
+                loss = torch.tensor(1.0, device=device_name)
+                metrics = {}
+            output = {"model_output": detach_tree(model_output), "loss": loss.detach().item(), "metrics": metrics}
+            return loss, output
+
+    # ---- optimizer -----------------------------------------------------------------------------------------
+    def optimizer_zero_grad(self):
+        self.engine.optim.zero_grad()
+
+    def optimizer_step(self):
+        optim = self.engine.optim
+        grad_norm = optim.gradient_clipper.clip_grad_norm_(
+            optim.parameters, optim.config.max_norm, parallelism_context=self.parallelism_context
+        )
+        if not torch.isfinite(grad_norm):
+            logger.warning("grad_norm is not finite: %s", grad_norm)
+            optim.zero_grad()
+        else:
+            optim.optimizers.step()
+        return grad_norm.item()
+
+    def lr_scheduler_step(self):
+        self.lr_scheduler.step()
+        sched = self.lr_scheduler.schedulers[0]
+        lrs = sched.get_last_host_lrs() if hasattr(sched, "get_last_host_lrs") else sched.get_last_lr()
+        return float(lrs[0])
+
+    # ---- offload / checkpoint ------------------------------------------------------------------------------
+    def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True):
+        super().to(device=device, model=model, optimizer=optimizer, grad=grad)
+        if self.engine_config.forward_only:
+            return
+        device_name = get_device_name()
+        assert device in (device_name, "cpu")
+        if device == device_name:
+            if model:
+                for m in self.module:
+                    load_fsdp_model_to_gpu(m)
+            if optimizer and self.optimizer is not None:
+                load_fsdp_optimizer(self.optimizer, device)
+        else:
+            if model:
+                for m in self.module:
+                    offload_fsdp_model_to_cpu(m)
+            if optimizer and self.optimizer is not None:
+                offload_fsdp_optimizer(self.optimizer)
+
+    def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None, **kwargs):
+        if self._is_offload_param:
+            for m in self.module:
+                load_fsdp_model_to_gpu(m)
+        self.checkpointer.folder = os.path.dirname(local_path)
+        if max_ckpt_to_keep is not None:
+            self.checkpointer.keep_latest_k = max_ckpt_to_keep
+        self.checkpointer.save(curr_step=global_step)
+        torch.distributed.barrier()
+        if self._is_offload_param:
+            for m in self.module:
+                offload_fsdp_model_to_cpu(m)
+
+    def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=True, **kwargs):
+        if self._is_offload_param:
+            for m in self.module:
+                load_fsdp_model_to_gpu(m)
+        self.checkpointer.folder = os.path.dirname(local_path)
+        match = re.search(r"global_step_(\d+)", local_path)
+        self.checkpointer.load(step=int(match.group(1)) if match else -1)
+        torch.distributed.barrier()
+        if self._is_offload_param:
+            for m in self.module:
+                offload_fsdp_model_to_cpu(m)
+        if self._is_offload_optimizer:
+            offload_fsdp_optimizer(self.optimizer)
+
+    # ---- weight export for rollout -------------------------------------------------------------------------
+    def _to_hf_named_params(self, params: dict[str, Any]) -> dict[str, Any]:
+        adapter = self.engine.state_dict_adapter
+        if adapter is not None:
+            params = adapter.to_hf(params)
+        if "model.embed_tokens.weight" in params and "lm_head.weight" not in params:
+            params["lm_head.weight"] = params["model.embed_tokens.weight"]
+        return params
+
+    def get_per_tensor_param(self, **kwargs):
+        for m in self.module:
+            load_fsdp_model_to_gpu(m)
+        params = {}
+        for m in self.module:
+            params.update(m.state_dict())
+        if self._is_offload_param:
+            for m in self.module:
+                offload_fsdp_model_to_cpu(m)
+        dense = self._to_hf_named_params(params)
+        params.clear()
+        device = get_device_id()
+
+        def _gen():
+            for name, param in dense.items():
+                if isinstance(param, DTensor):
+                    yield name, param.to(device, non_blocking=True).full_tensor().to(torch.bfloat16, non_blocking=True)
+                else:
+                    yield name, param
+
+        return _gen(), None
+
+    def get_per_tensor_param_shard(self, **kwargs):
+        raise NotImplementedError("sharded weight export is not implemented for the TorchTitan 0.4 engine yet")
+
+    def get_per_tensor_param_delta_shard(self, **kwargs):
+        raise NotImplementedError("delta weight export is not implemented for the TorchTitan 0.4 engine yet")
+
+
+class _EngineCtx(BaseEngineCtx):
+    def __init__(self, engine: TorchTitanXPUV04Engine, mode: str, **kwargs):
+        super().__init__(engine=engine, mode=mode, **kwargs)
+
+    def __enter__(self):
+        super().__enter__()
+        for m in self.engine.module:
+            m.train() if self.mode == "train" else m.eval()
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if self.mode == "eval":
+            if self.engine.engine_config.data_parallel_shard_size > 1:
+                for m in self.engine.module:
+                    m.reshard()
+        elif self.zero_grad_on_exit or exc_type is not None:
+            self.engine.optimizer_zero_grad()
+        super().__exit__(exc_type, exc_value, traceback)
+
+
+@EngineRegistry.register(model_type="language_model", backend="torchtitan", device="xpu", vendor="intel")
+class TorchTitanXPUV04EngineWithLMHead(TorchTitanXPUV04Engine):
+    """TorchTitan >= 0.4 engine with an LM head, for Intel XPU."""
