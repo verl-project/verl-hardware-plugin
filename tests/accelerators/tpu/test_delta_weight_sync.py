@@ -296,3 +296,87 @@ def test_check_norm_drift_flags_excessive_drift():
 
     ok2, drift2, worst2 = check_norm_drift({"a": 10.0, "b": 20.0}, {"a": 10.0, "b": 21.0}, max_rel_tol=1e-3)
     assert not ok2 and drift2 == pytest.approx(0.05) and worst2 == "b"
+
+
+def test_sparse_replace_multipage_bit_exact_and_idempotent():
+    torch.manual_seed(11)
+    # 512 x 512 = 262,144 elements (4 pages of 65,536), exercising multi-page packed uint32 directory.
+    base = torch.randn(512, 512, dtype=torch.bfloat16)
+    updated = base.clone()
+    flat = updated.reshape(-1)
+    # Mutate entries across all 4 pages including page boundaries (0, 65535, 65536, 131071, 262143).
+    changed_idx = torch.tensor([0, 17, 65535, 65536, 70000, 131071, 131072, 200000, 262143], dtype=torch.int64)
+    flat[changed_idx] = (flat[changed_idx].float() + 0.5).to(torch.bfloat16)
+
+    opts = DeltaSyncOptions(delta_sync=True, delta_mode="sparse_replace")
+    entry, new_shadow, wire_bytes, sent_nnz = encode_tensor_delta(updated, base, opts, inplace_shadow=False)
+
+    assert entry["encoding"] == "sparse_replace"
+    assert "packed" in entry and "page_ends" in entry
+    assert len(entry["page_ends"]) == 4
+    assert sent_nnz == len(changed_idx)
+    assert wire_bytes == len(changed_idx) * 4 + 4 * 4  # 4 bytes/changed element + 4-word page directory
+    assert torch.equal(new_shadow, updated)
+
+    # Apply directly in-place onto a copy of base, twice (idempotent like tpu-sync ApplySegment).
+    live = base.clone()
+    ray_checkpoint_engine._scatter_sparse_replace_into_buf(live, tuple(base.shape), entry, rank=0, is_flipped=False)
+    assert torch.equal(live, updated)
+    ray_checkpoint_engine._scatter_sparse_replace_into_buf(live, tuple(base.shape), entry, rank=0, is_flipped=False)
+    assert torch.equal(live, updated)
+
+
+def test_sparse_replace_fused_tp_sharded_direct_apply():
+    torch.manual_seed(19)
+    q = torch.randn(64, 64, dtype=torch.bfloat16)
+    k = torch.randn(32, 64, dtype=torch.bfloat16)
+    v = torch.randn(32, 64, dtype=torch.bfloat16)
+    norm_w = torch.ones(64, dtype=torch.bfloat16)
+
+    opts = DeltaSyncOptions(delta_sync=True, delta_mode="sparse_replace", delta_full_sync_interval=10, delta_verify_interval=1)
+    encoder = DeltaWeightEncoder(opts)
+
+    models = [_FusedRolloutModel(tp_size=2), _FusedRolloutModel(tp_size=2)]
+    states = [SimpleNamespace(), SimpleNamespace()]
+
+    w0 = {
+        "layers.0.self_attn.q_proj.weight": q,
+        "layers.0.self_attn.k_proj.weight": k,
+        "layers.0.self_attn.v_proj.weight": v,
+        "norm.weight": norm_w,
+    }
+    p0, _ = encoder.encode(
+        w0.items(), 0, clean_name_fn=get_clean_name, pack_full_fn=RayPlasmaCheckpointEngine.pack_weights_to_grouped_dict
+    )
+    for rank in (0, 1):
+        load_weights_on_worker(models[rank], p0, rank=rank, target_device="cpu", worker_state=states[rank])
+
+    q1 = q.clone()
+    q1[0, 5] = (q1[0, 5].float() + 1.25).to(torch.bfloat16)
+    q1[45, 11] = (q1[45, 11].float() - 1.75).to(torch.bfloat16)
+    v1 = v.clone()
+    v1[20, 7] = (v1[20, 7].float() + 0.75).to(torch.bfloat16)
+    norm_w1 = (norm_w.float() + 0.5).to(torch.bfloat16)
+    w1 = {
+        "layers.0.self_attn.q_proj.weight": q1,
+        "layers.0.self_attn.k_proj.weight": k,
+        "layers.0.self_attn.v_proj.weight": v1,
+        "norm.weight": norm_w1,
+    }
+    p1, m1 = encoder.encode(
+        w1.items(), 1, clean_name_fn=get_clean_name, pack_full_fn=RayPlasmaCheckpointEngine.pack_weights_to_grouped_dict
+    )
+    assert is_delta_payload(p1)
+    assert p1[DELTA_META_KEY]["mode"] == "sparse_replace"
+    assert p1["deltas"]["layers.0.self_attn.q_proj.weight"]["encoding"] == "sparse_replace"
+    assert p1["deltas"]["layers.0.self_attn.k_proj.weight"]["encoding"] == "zero"
+    assert m1["delta_sync/compression_ratio"] > 10.0
+
+    for rank in (0, 1):
+        res = load_weights_on_worker(models[rank], p1, rank=rank, target_device="cpu", worker_state=states[rank])
+        assert isinstance(res, dict) and res["status"] == "ok" and res["max_rel_drift"] == 0.0
+
+    assert torch.equal(models[0].layers[0]["self_attn"].qkv_proj.weight.data, torch.cat([q1[:32], k[:16], v1[:16]], dim=0))
+    assert torch.equal(models[1].layers[0]["self_attn"].qkv_proj.weight.data, torch.cat([q1[32:], k[16:], v1[16:]], dim=0))
+    assert torch.equal(models[0].norm.weight.data, norm_w1)
+

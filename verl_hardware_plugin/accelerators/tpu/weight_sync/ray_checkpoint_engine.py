@@ -29,6 +29,7 @@ from verl_hardware_plugin.accelerators.tpu.weight_sync.delta_sync import (
     decode_delta_entry,
     get_delta_sync_options,
     is_delta_payload,
+    unpack_sparse_replace_entry,
 )
 from verl_hardware_plugin.accelerators.tpu.weight_sync.weight_sync_backends import (
     RAY_PLASMA_STORE_BACKEND,
@@ -193,6 +194,7 @@ def _load_single_group_on_worker(
     executor: ThreadPoolExecutor,
     temp_tpu_tensors: list[torch.Tensor],
     target_device: str = "tpu",
+    host_staging: dict[str, torch.Tensor] | None = None,
 ) -> int:
     """Slices and copies a single layer group's tensors into ``vllm_model`` on ``target_device``."""
     flat_tensors = group_sd["flat_tensors"]
@@ -250,6 +252,8 @@ def _load_single_group_on_worker(
             if res is None:
                 continue
             target_key, target_shape, target_numel, param_cpu_local_flat = res
+            if host_staging is not None:
+                host_staging[target_key] = param_cpu_local_flat.view(target_shape).clone()
             local_tensors_to_cat.append(param_cpu_local_flat)
             local_items.append((target_key, target_shape, target_numel, local_offset))
             local_offset += target_numel
@@ -296,6 +300,280 @@ def _verify_worker_norms(
     return check_norm_drift(expected_norms, actual_norms, max_drift_tol)
 
 
+def _scatter_sparse_replace_into_buf(
+    target_buf: torch.Tensor,
+    global_shape: tuple[int, ...],
+    entry: dict[str, Any],
+    rank: int,
+    is_flipped: bool,
+    *,
+    dst_row_offset: int = 0,
+    src_row_range: tuple[int, int] | None = None,
+) -> None:
+    """Apply a ``sparse_replace`` entry in-place onto ``target_buf`` (on CUDA or CPU) without dense allocation."""
+    dev = target_buf.device
+    indices, vals = unpack_sparse_replace_entry(entry, device=dev)
+    if indices.numel() == 0:
+        return
+    if vals.dtype != target_buf.dtype:
+        vals = vals.to(target_buf.dtype)
+
+    # Fast path: unfused, unflipped, unsharded (e.g. TP=1 GPU sampler or replicated 1D/2D parameter).
+    if src_row_range is None and not is_flipped and tuple(target_buf.shape) == global_shape and target_buf.is_contiguous():
+        target_buf.reshape(-1)[indices] = vals
+        return
+
+    if len(global_shape) == 1:
+        local_n = target_buf.shape[0]
+        if src_row_range is not None:
+            r0, r1 = src_row_range
+            mask = (indices >= r0) & (indices < r1)
+            target_buf[dst_row_offset + (indices[mask] - r0)] = vals[mask]
+        elif local_n == global_shape[0]:
+            target_buf[indices] = vals
+        else:
+            r0 = rank * local_n
+            r1 = r0 + local_n
+            mask = (indices >= r0) & (indices < r1)
+            target_buf[indices[mask] - r0] = vals[mask]
+        return
+
+    if len(global_shape) == 2:
+        g_rows, g_cols = global_shape
+        rows = indices // g_cols
+        cols = indices % g_cols
+        if src_row_range is not None:
+            r0, r1 = src_row_range
+            mask = (rows >= r0) & (rows < r1)
+            r_loc = dst_row_offset + (rows[mask] - r0)
+            c_loc = cols[mask]
+            v_loc = vals[mask]
+            if is_flipped:
+                target_buf[c_loc, r_loc] = v_loc
+            else:
+                target_buf[r_loc, c_loc] = v_loc
+            return
+
+        if is_flipped:
+            # Global transposed shape is (g_cols, g_rows).
+            rows, cols = cols, rows
+            eff_rows, eff_cols = g_cols, g_rows
+        else:
+            eff_rows, eff_cols = g_rows, g_cols
+
+        local_r, local_c = target_buf.shape
+        if local_r != eff_rows:
+            r0 = rank * local_r
+            r1 = r0 + local_r
+            mask = (rows >= r0) & (rows < r1)
+            target_buf[rows[mask] - r0, cols[mask]] = vals[mask]
+        elif local_c != eff_cols:
+            c0 = rank * local_c
+            c1 = c0 + local_c
+            mask = (cols >= c0) & (cols < c1)
+            target_buf[rows[mask], cols[mask] - c0] = vals[mask]
+        else:
+            target_buf[rows, cols] = vals
+        return
+
+    # Higher-rank tensors: general linear index fallback.
+    if tuple(target_buf.shape) == global_shape and target_buf.is_contiguous():
+        target_buf.reshape(-1)[indices] = vals
+
+
+def _apply_sparse_replace_weights_on_worker(
+    vllm_model: Any,
+    deltas_map: dict[str, dict[str, Any]],
+    rank: int,
+    effective_device: str,
+    worker_state: Any,
+) -> tuple[int, dict[str, Any] | None]:
+    """Apply a ``sparse_replace`` payload directly on CUDA/CPU or via persistent host staging on TPU."""
+    model_sd = vllm_model.state_dict() if hasattr(vllm_model, "state_dict") else vllm_model.model.state_dict()
+    module_dict = dict(vllm_model.named_modules()) if hasattr(vllm_model, "named_modules") else {}
+
+    use_host_staging = effective_device == "tpu"
+    host_staging: dict[str, torch.Tensor] | None = None
+    if use_host_staging:
+        host_staging = getattr(worker_state, "_delta_host_staging", None) if worker_state is not None else None
+        if not host_staging:
+            return 0, {"status": "needs_full_resync", "reason": "missing_tpu_host_staging"}
+
+    clean_entries: dict[str, dict[str, Any]] = {}
+    for key, entry in deltas_map.items():
+        clean_k = get_clean_name(key)
+        clean_entries[clean_k] = entry
+        if "tok_embeddings.weight" in clean_k:
+            clean_entries[clean_k.replace("tok_embeddings", "lm_head")] = entry
+
+    dirty_tpu_keys: set[str] = set()
+    applied = 0
+    handled_fused: set[str] = set()
+
+    # 1. Handle direct (non-fused) parameters.
+    direct_keys: list[str] = []
+    fused_groups: list[tuple[str, list[tuple[str, dict[str, Any]]]]] = []
+    for clean_k, entry in clean_entries.items():
+        target_k = resolve_model_key(clean_k, model_sd)
+        if target_k in model_sd:
+            direct_keys.append(clean_k)
+            continue
+        for suffix in (".weight", ".bias"):
+            if not clean_k.endswith(suffix):
+                continue
+            base = clean_k[: -len(suffix)]
+            for fused_name, sources in _FUSED_PROJECTIONS.items():
+                if not base.endswith(sources[0]):
+                    continue
+                prefix = base[: -len(sources[0])]
+                fused_key = resolve_model_key(f"{prefix}{fused_name}{suffix}", model_sd)
+                if fused_key in model_sd and fused_key not in handled_fused:
+                    src_entries = [(f"{prefix}{s}{suffix}", clean_entries.get(f"{prefix}{s}{suffix}")) for s in sources]
+                    if all(e is not None for _, e in src_entries):
+                        handled_fused.add(fused_key)
+                        fused_groups.append((fused_key, src_entries))  # type: ignore[arg-type]
+
+    for clean_k in direct_keys:
+        entry = clean_entries[clean_k]
+        enc = entry["encoding"]
+        if enc == "zero":
+            continue
+        target_k = resolve_model_key(clean_k, model_sd)
+        target_v = model_sd[target_k]
+        target_local = target_v.to_local() if isinstance(target_v, DTensor) else target_v
+        parent_mod = get_parent_module(target_k, module_dict)
+        is_flipped = bool(getattr(parent_mod, "_tpu_weight_flipped", False))
+
+        if use_host_staging:
+            assert host_staging is not None
+            buf = host_staging.get(target_k)
+            if buf is None:
+                return 0, {"status": "needs_full_resync", "reason": f"missing_staging_{target_k}"}
+        else:
+            buf = target_local
+
+        if enc == "sparse_replace":
+            _scatter_sparse_replace_into_buf(buf, tuple(entry["shape"]), entry, rank, is_flipped)
+        elif enc == "full":
+            full_t, _ = decode_delta_entry(entry)
+            assert full_t is not None
+            if full_t.ndim == 2 and is_flipped:
+                full_t = full_t.transpose(0, 1)
+            eff_shape = full_t.shape
+            if buf.shape != eff_shape:
+                for dim, (g_dim, l_dim) in enumerate(zip(eff_shape, buf.shape, strict=False)):
+                    if g_dim != l_dim:
+                        idx_sl = [slice(None)] * len(eff_shape)
+                        idx_sl[dim] = slice(l_dim * rank, l_dim * (rank + 1))
+                        full_t = full_t[tuple(idx_sl)]
+                        break
+            buf.copy_(full_t.to(device=buf.device, dtype=buf.dtype))
+        else:
+            return 0, {"status": "needs_full_resync", "reason": f"unexpected_encoding_{enc}"}
+
+        if use_host_staging:
+            dirty_tpu_keys.add(target_k)
+        applied += 1
+
+    # 2. Handle fused projections (qkv_proj, gate_up_proj).
+    for fused_key, src_entries in fused_groups:
+        if all(e["encoding"] == "zero" for _, e in src_entries):
+            continue
+        target_v = model_sd[fused_key]
+        target_local = target_v.to_local() if isinstance(target_v, DTensor) else target_v
+        module = get_parent_module(fused_key, module_dict)
+        flipped = bool(getattr(module, "_tpu_weight_flipped", False))
+        src_shapes = [tuple(e["shape"]) for _, e in src_entries]
+
+        out_dim = target_local.shape[1] if (flipped and target_local.ndim == 2) else target_local.shape[0]
+        tp_size = getattr(module, "tp_size", max(1, sum(s[0] for s in src_shapes) // out_dim))
+        kv_replicas = getattr(module, "num_kv_head_replicas", 1)
+        kv_tp, kv_rank = max(1, tp_size // kv_replicas), rank // kv_replicas
+
+        if use_host_staging:
+            assert host_staging is not None
+            buf = host_staging.get(fused_key)
+            if buf is None:
+                return 0, {"status": "needs_full_resync", "reason": f"missing_staging_{fused_key}"}
+        else:
+            buf = target_local
+
+        dst_row_offset = 0
+        for src_idx, (_, entry) in enumerate(src_entries):
+            src_shape = tuple(entry["shape"])
+            n_shards, shard_rank = (tp_size, rank) if src_idx == 0 else (kv_tp, kv_rank)
+            local_rows = src_shape[0] // n_shards
+            r0 = shard_rank * local_rows
+            r1 = r0 + local_rows
+            enc = entry["encoding"]
+            if enc == "sparse_replace":
+                _scatter_sparse_replace_into_buf(
+                    buf,
+                    src_shape,
+                    entry,
+                    rank,
+                    flipped,
+                    dst_row_offset=dst_row_offset,
+                    src_row_range=(r0, r1),
+                )
+            elif enc == "full":
+                full_t, _ = decode_delta_entry(entry)
+                assert full_t is not None
+                shard_t = full_t[r0:r1]
+                if flipped and shard_t.ndim == 2:
+                    buf[:, dst_row_offset : dst_row_offset + local_rows].copy_(
+                        shard_t.transpose(0, 1).to(device=buf.device, dtype=buf.dtype)
+                    )
+                else:
+                    buf[dst_row_offset : dst_row_offset + local_rows].copy_(
+                        shard_t.to(device=buf.device, dtype=buf.dtype)
+                    )
+            elif enc != "zero":
+                return 0, {"status": "needs_full_resync", "reason": f"unexpected_fused_encoding_{enc}"}
+            dst_row_offset += local_rows
+
+        if use_host_staging:
+            dirty_tpu_keys.add(fused_key)
+        applied += 1
+
+    # 3. For TPU workers, copy only the dirty persistent host staging shards to TPU in chunks.
+    if use_host_staging and dirty_tpu_keys:
+        assert host_staging is not None
+        by_dtype: dict[torch.dtype, list[tuple[str, torch.Size, int, torch.Tensor]]] = {}
+        for target_k in sorted(dirty_tpu_keys):
+            buf = host_staging[target_k]
+            by_dtype.setdefault(buf.dtype, []).append((target_k, buf.shape, buf.numel(), buf.reshape(-1)))
+
+        temp_dev_tensors: list[torch.Tensor] = []
+        for items in by_dtype.values():
+            local_items: list[tuple[str, torch.Size, int, int]] = []
+            tensors_to_cat: list[torch.Tensor] = []
+            local_offset = 0
+            for target_key, target_shape, target_numel, flat_t in items:
+                tensors_to_cat.append(flat_t)
+                local_items.append((target_key, target_shape, target_numel, local_offset))
+                local_offset += target_numel
+            flat_local_cpu = torch.cat(tensors_to_cat)
+            for i in range(0, len(local_items), TPU_COPY_CHUNK_SIZE_PARAMETERS):
+                chunk = local_items[i : i + TPU_COPY_CHUNK_SIZE_PARAMETERS]
+                c_start = chunk[0][3]
+                c_end = chunk[-1][3] + chunk[-1][2]
+                flat_dev = flat_local_cpu[c_start:c_end].to(effective_device)
+                temp_dev_tensors.append(flat_dev)
+                for target_key, local_shape, local_numel, offset in chunk:
+                    rel = offset - c_start
+                    slice_dev = flat_dev[rel : rel + local_numel].view(local_shape)
+                    target_v = model_sd[target_key]
+                    target_local = target_v.to_local() if isinstance(target_v, DTensor) else target_v
+                    target_local.copy_(slice_dev)
+        tpu_synchronize()
+        del temp_dev_tensors
+    elif effective_device == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+    return applied, None
+
+
 def _apply_delta_weights_on_worker(
     vllm_model: Any,
     state_dict: dict[str, Any],
@@ -303,7 +581,7 @@ def _apply_delta_weights_on_worker(
     target_device: str = "tpu",
     worker_state: Any = None,
 ) -> int | dict[str, Any]:
-    """Decode a delta payload and accumulate it in-place onto ``vllm_model`` on ``target_device``."""
+    """Decode a delta payload and apply it in-place onto ``vllm_model`` on ``target_device``."""
     meta = state_dict[DELTA_META_KEY]
     step = meta["step"]
     base_step = meta["base_step"]
@@ -319,6 +597,33 @@ def _apply_delta_weights_on_worker(
             return {"status": "base_mismatch", "have": last_step, "need": base_step}
 
     deltas_map: dict[str, dict[str, Any]] = state_dict.get("deltas", {})
+    effective_device = target_device if (target_device != "tpu" or hasattr(torch, "tpu")) else "cpu"
+    model_sd = vllm_model.state_dict() if hasattr(vllm_model, "state_dict") else vllm_model.model.state_dict()
+
+    # Fast path for bit-exact sparse_replace (mirrors Tunix / tpu-sync): direct GPU scatter or TPU host-staging patch.
+    if meta.get("mode") == "sparse_replace":
+        applied, err = _apply_sparse_replace_weights_on_worker(
+            vllm_model, deltas_map, rank, effective_device, worker_state
+        )
+        if err is not None:
+            return err
+        if worker_state is not None:
+            worker_state._delta_last_step = step
+        count = max(applied, len(deltas_map))
+        expected_norms = meta.get("expected_norms") or {}
+        if expected_norms:
+            max_tol = float(meta.get("max_drift_tol", 1e-3))
+            ok, max_drift, worst_key = _verify_worker_norms(model_sd, expected_norms, max_tol)
+            if not ok:
+                return {
+                    "status": "drift_exceeded",
+                    "count": count,
+                    "max_rel_drift": max_drift,
+                    "worst_key": worst_key,
+                }
+            return {"status": "ok", "count": count, "max_rel_drift": max_drift}
+        return count
+
     raw_delta: dict[str, torch.Tensor] = {}
     raw_full: dict[str, torch.Tensor] = {}
     zero_shapes: dict[str, tuple[tuple[int, ...], torch.dtype]] = {}
@@ -358,9 +663,7 @@ def _apply_delta_weights_on_worker(
                             z_shape, z_dtype = zero_shapes[sib]
                             raw_delta[sib] = torch.zeros(z_shape, dtype=z_dtype)
 
-    model_sd = vllm_model.state_dict() if hasattr(vllm_model, "state_dict") else vllm_model.model.state_dict()
     module_dict = dict(vllm_model.named_modules()) if hasattr(vllm_model, "named_modules") else {}
-    effective_device = target_device if (target_device != "tpu" or hasattr(torch, "tpu")) else "cpu"
 
     applied = 0
     temp_dev_tensors: list[torch.Tensor] = []
@@ -459,6 +762,11 @@ def load_weights_on_worker(
 
     t_start = time.perf_counter()
     grouped_dict = state_dict["grouped"] if "grouped" in state_dict else {"all": state_dict}
+    effective_device = target_device if (target_device != "tpu" or hasattr(torch, "tpu")) else "cpu"
+    host_staging: dict[str, torch.Tensor] | None = None
+    if worker_state is not None and DELTA_META_KEY in state_dict and effective_device == "tpu":
+        host_staging = {}
+        worker_state._delta_host_staging = host_staging
 
     total_keys = 0
     temp_tpu_tensors: list[torch.Tensor] = []
@@ -471,6 +779,7 @@ def load_weights_on_worker(
                 executor=executor,
                 temp_tpu_tensors=temp_tpu_tensors,
                 target_device=target_device,
+                host_staging=host_staging,
             )
 
     tpu_synchronize()
