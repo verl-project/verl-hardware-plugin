@@ -5,7 +5,9 @@
 ---
 
 ## 目录
-- [1. 支持模型](#1-模型支持)
+- [1. 模型 & 算法支持](#1-模型--算法支持)
+  - [1.1 模型支持](#11-模型支持)
+  - [1.2 算法支持](#12-算法支持)
 - [2. 推理后端](#2-推理后端)
 - [3. 训练后端](#3-训练后端)
   - [3.1 FSDP](#31-fsdp)
@@ -13,8 +15,12 @@
 - [4. 融合算子](#4-融合算子)
 - [5. 其他特性](#5-其他特性)
 
-## 1. 模型支持
-MLU 上已支持并测试完成 Qwen 系列模型，包括dense模型、MoE模型、VL模型等。
+## 1. 模型 & 算法支持
+
+### 1.1 模型支持
+
+MLU 上已支持并测试完成 Qwen 系列模型，包括 dense 模型、MoE 模型、VL 多模态模型等。
+
 | 模型| 支持 |
 | --- | --- |
 | Qwen2.5 系列 | ✅ |
@@ -22,6 +28,18 @@ MLU 上已支持并测试完成 Qwen 系列模型，包括dense模型、MoE模�
 | Qwen3 系列 | ✅ |
 | Qwen3-VL 系列 | ✅ |
 | Qwen3.5 系列 | ✅ |
+
+### 1.2 算法支持
+
+verl 的强化学习训练统一由 `verl.trainer.main_ppo` 驱动，算法之间通过 `algorithm.adv_estimator`（优势估计器）等参数切换。下表列出已在 MLU 上通过集成测试验证的算法及对应的关键配置：
+
+| 算法 | 关键配置 | 验证情况 |
+| --- | --- | --- |
+| GRPO | `algorithm.adv_estimator=grpo` | ✅ |
+| PPO (GAE) | `algorithm.adv_estimator=gae` | ✅ |
+| DAPO | `algorithm.adv_estimator=grpo` + `actor.clip_ratio_high` / `actor.loss_agg_mode=token-mean` / `reward.reward_manager.name=dapo` | ✅ |
+| DRO | `actor_rollout_ref.actor.policy_loss.loss_mode=dro` + `algorithm.adv_estimator=grpo` | ✅ |
+| SPPO | `algorithm.adv_estimator=sppo` + `+algorithm.sppo_eta=1.0` + `actor_rollout_ref.actor.policy_loss.loss_mode=sppo`，完整命令参考 [verl-recipe PR #170](https://github.com/verl-project/verl-recipe/pull/170) | ✅ |
 
 ## 2. 推理后端
 
@@ -144,10 +162,11 @@ MLU 支持在训练后端为 Megatron 的场景下启用 Muon 优化器：对 2D
 这里列出部分MLU支持的高级特性，供开发者参考
 | 特性 | 说明 |
 | -------- | --- |
-| Checkpoint Engine | Checkpoint Engine 用于异步训练时训练后端和推理后端间的权重同步，具体见[Checkpoint Engine](https://github.com/verl-project/verl/tree/main/verl/checkpoint_engine)。MLU 目前支持`cncl_checkpoint_engine`和`cnixl_checkpoint_engine`。通过在脚本中配置参数使能: <br>`actor_rollout_ref.rollout.checkpoint_engine.backend=cncl/cnixl` |
+| Checkpoint Engine | Checkpoint Engine 用于异步训练时训练后端和推理后端间的权重同步，具体见[Checkpoint Engine](https://github.com/verl-project/verl/tree/main/verl/checkpoint_engine)。<br> MLU 支持的ckpt engine 后端：`cncl_checkpoint_engine`、`cnixl_checkpoint_engine`、`mooncake_checkpoint_engine`。<br>通过在脚本中配置参数使能: <br>`actor_rollout_ref.rollout.checkpoint_engine.backend=cncl/cnixl/mooncake`<br>对于mooncake，还需要额外添加参数`+actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.mooncake.device=mlu` |
 | SFT 训练 | 使用verl框架进行sft训练，运行脚本参考[SFT example](https://github.com/verl-project/verl/tree/main/examples/sft/gsm8k) |
 | on policy distillation 训练 | OPD 在学生策略采样得到的状态上，将教师模型的知识蒸馏到学生模型。对比监督微调 (SFT) 或者标准知识蒸馏 (KD)，OPD 对齐训练阶段与推理阶段的状态，从而缓解暴露偏差。<br>运行及其详细说明见 [OPD example](https://github.com/verl-project/verl/tree/main/examples/on_policy_distillation_trainer)。|
 | Router Replay | Router Replay 是 verl 框架中面向混合专家（MoE）模型的高级路由回放功能。它通过记录并重放路由决策来实现确定性训练，保证训练计算多次之间模型行为保持一致。 |
+| 确定性计算 | 跨进程/跨实例确定性（同配置重跑，结果 bitwise 一致）在 MLU 上的支持情况：<br>**vLLM 推理：✅ 支持**。设置 `actor_rollout_ref.rollout.full_determinism=true`（配合 `rollout.seed`、`rollout.scheduling_policy=priority`、`rollout.enforce_eager=true`）；<br>**FSDP SFT 训练：✅ 支持**。设置 `PYTHONHASHSEED` + `FLASH_ATTENTION_DETERMINISTIC=1` + `fsdp_config.seed`；<br>**Megatron SFT 训练：✅ 支持**。设置 `PYTHONHASHSEED` + `FLASH_ATTENTION_DETERMINISTIC=1` + `megatron.seed`；<br>**RL 端到端训练：❌ 无保证**。v1 trainer 按 TransferQueue 完成顺序构建训练 batch，行序跨 run 漂移，即使开启上述全部确定性开关，也不保证 reward 曲线端到端 bitwise 复现。 |
 
 
 
