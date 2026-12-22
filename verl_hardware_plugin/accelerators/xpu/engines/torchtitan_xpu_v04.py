@@ -77,6 +77,9 @@ _HF_MODEL_TYPE_TO_TORCHTITAN_NAME = {
     "deepseek_v3": "deepseek_v3",
 }
 
+# RoPE cache length used when engine.max_seq_len is unset; must cover the longest single sequence (prompt + response).
+_DEFAULT_ROPE_CACHE_LEN = 8192
+
 _CUDA_ONLY_ATTN_TYPES = {
     "varlen": "needs the XPU varlen kernel, which only newer torch builds carry; use attn_type=flex",
     "flex_flash": "needs Hopper/Blackwell (CUDA capability >= 9.0); use attn_type=flex",
@@ -110,6 +113,20 @@ def derive_torchtitan_name_and_flavor(hf_config) -> tuple[str, str]:
         f"num_hidden_layers={hf_config.num_hidden_layers}, vocab_size={hf_config.vocab_size}. "
         f"Available: {list(flavors)}."
     )
+
+
+def _memlog(engine, tag: str) -> None:
+    """Debug aid: VERL_XPU_TORCHTITAN_MEMLOG=1 prints per-phase device memory (GB) and resets the peak counter."""
+    if os.environ.get("VERL_XPU_TORCHTITAN_MEMLOG") != "1" or not hasattr(torch, "xpu"):
+        return
+    gb = 1 << 30
+    role = "ref" if engine.engine_config.forward_only else "actor"
+    print(
+        f"[tt-mem] rank={torch.distributed.get_rank()} {role} {tag}: alloc={torch.xpu.memory_allocated() / gb:.2f} "
+        f"peak={torch.xpu.max_memory_allocated() / gb:.2f} reserved={torch.xpu.memory_reserved() / gb:.2f}",
+        flush=True,
+    )
+    torch.xpu.reset_peak_memory_stats()
 
 
 def _force_sum_reduction_on_all_fsdp_modules(model_parts) -> int:
@@ -258,7 +275,10 @@ class TorchTitanXPUV04Engine(BaseEngine):
             context_parallel_degree=1,  # set below, after the model config exists (CP needs a transform)
             expert_parallel_degree=ec.expert_parallel_size,
         )
-        seq_len = min(ec.max_seq_len or flavor_max_context, flavor_max_context)
+        # TorchTitan 0.4 keeps one RoPE cache of [seq_len, 2 * head_dim] fp32 PER LAYER. At the model's full context
+        # (40960 for Qwen3) that is 1.1 GiB per model on every rank (28 layers), twice with the ref model, and it
+        # is not sharded. Cap it unless the user sets engine.max_seq_len; prepare_model_inputs checks the bound.
+        seq_len = min(ec.max_seq_len or _DEFAULT_ROPE_CACHE_LEN, flavor_max_context)
         model_cfg = model_module.build_model_config(
             flavor, parallelism=parallelism, seq_len=seq_len, attn_backend=attn_type
         )
@@ -434,6 +454,7 @@ class TorchTitanXPUV04Engine(BaseEngine):
             self.lr_scheduler = None
         self.to(device="cpu", model=self._is_offload_param, optimizer=self._is_offload_optimizer,
                 grad=self._is_offload_param)
+        _memlog(self, "after initialize")
 
     def train_mode(self, **kwargs):
         return _EngineCtx(self, "train", **kwargs)
@@ -511,6 +532,7 @@ class TorchTitanXPUV04Engine(BaseEngine):
                 if not forward_only:
                     loss.backward()
             output_lst.append(output)
+        _memlog(self, f"after forward_backward_batch(forward_only={forward_only}, n_micro={len(micro_batches)})")
         return postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
 
     def prepare_model_inputs(self, micro_batch: TensorDict):
@@ -522,6 +544,11 @@ class TorchTitanXPUV04Engine(BaseEngine):
         if position_ids.dim() != 1:
             raise NotImplementedError("multi-dimensional position ids (mrope) are not supported by this engine")
         labels = torch.roll(input_ids, shifts=-1, dims=0)
+        if int(position_ids.max()) >= self._seq_len:
+            raise ValueError(
+                f"a sequence position ({int(position_ids.max())}) exceeds the RoPE cache length {self._seq_len}; "
+                "set actor_rollout_ref.actor.torchtitan.max_seq_len (and the ref's) to at least prompt + response length"
+            )
         pad_size = self._get_packed_pad_size(input_ids.size(-1))
         if pad_size:
             input_ids = torch.nn.functional.pad(input_ids, (0, pad_size), value=0)
@@ -622,6 +649,7 @@ class TorchTitanXPUV04Engine(BaseEngine):
             optim.zero_grad()
         else:
             optim.optimizers.step()
+        _memlog(self, "after optimizer_step")
         return grad_norm.item()
 
     def lr_scheduler_step(self):
@@ -687,6 +715,7 @@ class TorchTitanXPUV04Engine(BaseEngine):
         return params
 
     def get_per_tensor_param(self, **kwargs):
+        _memlog(self, "get_per_tensor_param start")
         for m in self.module:
             load_fsdp_model_to_gpu(m)
         params = {}
