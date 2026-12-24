@@ -13,6 +13,9 @@ parallelize, initialize and checkpoint the model (``TrainingEngine.initialize``)
 LR scheduler. It does not call ``TrainingEngine.forward_backward``. Input preparation goes through the model's
 own ``preprocess_inputs`` so attention metadata and context-parallel sharding stay TorchTitan's.
 
+A Qwen3 or Qwen3-MoE HF config that matches no TorchTitan flavor (depth-truncated, other widths or expert counts)
+is built from its own sizes with TorchTitan's Qwen3 layer builders.
+
 XPU specifics, same as the 0.3.0 engine:
 
 - ``ReduceOp.AVG`` aborts under oneCCL, so ``set_force_sum_reduction_for_comms`` is applied to every FSDP2 module.
@@ -22,11 +25,14 @@ XPU specifics, same as the 0.3.0 engine:
 - FlexInnerAttention compiles its kernel with ``max_autotune`` and ``coordinate_descent_tuning`` enabled, which
   makes the first step take many minutes on XPU. Set ``VERL_XPU_TORCHTITAN_FLEX_AUTOTUNE=0`` to compile it
   without them.
+- Context parallelism splits the packed sequence contiguously. ``VERL_XPU_TORCHTITAN_CP_LOAD_BALANCER=headtail``
+  or ``ptrr`` selects TorchTitan's load balancers instead (verl has no config field for this).
 
 Import fails on TorchTitan 0.3.x on purpose; that is the signal for ``torchtitan_xpu.py`` (the 0.3 engine) to be
 the one that registers.
 """
 
+import dataclasses
 import importlib
 import logging
 import math
@@ -106,8 +112,36 @@ def _disable_moe_aux_loss(model_cfg) -> int:
     return count
 
 
-def derive_torchtitan_name_and_flavor(hf_config) -> tuple[str, str]:
-    """Match an HF config to a TorchTitan model package and flavor by (hidden size, layers, vocab size)."""
+def _hf_num_experts(hf_config) -> Optional[int]:
+    return getattr(hf_config, "num_experts", None) or getattr(hf_config, "n_routed_experts", None)
+
+
+def _match_flavor(name: str, hf_config) -> Optional[str]:
+    """The flavor of ``torchtitan.models.<name>`` with the HF config's sizes, or None."""
+    module = importlib.import_module(f"torchtitan.models.{name}")
+    num_experts = _hf_num_experts(hf_config)
+    top_k = getattr(hf_config, "num_experts_per_tok", None)
+    probe = ParallelismConfig()
+    for flavor in module.MODEL_FLAVORS:
+        cfg = module.build_model_config(flavor, parallelism=probe)
+        n_layers = len(getattr(cfg, "layers", []))
+        # debugmodel and debugmodel_moe share every size below, so the MoE-ness has to match too
+        routers = _moe_router_configs(cfg)
+        if (
+            bool(routers) != bool(num_experts)
+            or getattr(cfg, "dim", None) != hf_config.hidden_size
+            or n_layers != hf_config.num_hidden_layers
+            or getattr(cfg, "vocab_size", None) != hf_config.vocab_size
+        ):
+            continue
+        # a different expert count or top-k is another model; a wrong top-k would even load and run
+        if routers and (routers[0].num_experts != num_experts or top_k not in (None, routers[0].top_k)):
+            continue
+        return flavor
+    return None
+
+
+def _torchtitan_name(hf_config) -> str:
     model_type = getattr(hf_config, "model_type", None)
     name = _HF_MODEL_TYPE_TO_TORCHTITAN_NAME.get(model_type)
     if name is None:
@@ -115,27 +149,105 @@ def derive_torchtitan_name_and_flavor(hf_config) -> tuple[str, str]:
             f"Cannot derive a torchtitan model from HF model_type={model_type!r}. "
             f"Supported: {sorted(_HF_MODEL_TYPE_TO_TORCHTITAN_NAME)}."
         )
-    module = importlib.import_module(f"torchtitan.models.{name}")
-    flavors = module.MODEL_FLAVORS
-    probe = ParallelismConfig()
-    for flavor in flavors:
-        cfg = module.build_model_config(flavor, parallelism=probe)
-        n_layers = len(getattr(cfg, "layers", []))
-        # debugmodel and debugmodel_moe share every size below, so the MoE-ness has to match too
-        is_moe = bool(_moe_router_configs(cfg))
-        if (
-            is_moe == bool(getattr(hf_config, "num_experts", None) or getattr(hf_config, "n_routed_experts", None))
-            and getattr(cfg, "dim", None) == hf_config.hidden_size
-            and n_layers == hf_config.num_hidden_layers
-            and getattr(cfg, "vocab_size", None) == hf_config.vocab_size
-        ):
-            logger.info("Derived torchtitan model %s flavor %s from HF model_type %s", name, flavor, model_type)
-            return name, flavor
+    return name
+
+
+def derive_torchtitan_name_and_flavor(hf_config) -> tuple[str, str]:
+    """Match an HF config to a TorchTitan model package and flavor by its sizes."""
+    name = _torchtitan_name(hf_config)
+    flavor = _match_flavor(name, hf_config)
+    if flavor is not None:
+        logger.info("Derived torchtitan model %s flavor %s", name, flavor)
+        return name, flavor
     raise ValueError(
         f"No torchtitan flavor of '{name}' matches hidden_size={hf_config.hidden_size}, "
         f"num_hidden_layers={hf_config.num_hidden_layers}, vocab_size={hf_config.vocab_size}. "
-        f"Available: {list(flavors)}."
+        f"Available: {list(importlib.import_module(f'torchtitan.models.{name}').MODEL_FLAVORS)}."
     )
+
+
+def _qwen3_config_from_sizes(hf_config, *, parallelism, seq_len: int, attn_type: str):
+    """A Qwen3 / Qwen3-MoE model config with the HF config's sizes, made by torchtitan's own layer builders."""
+    flavors = importlib.import_module("torchtitan.models.qwen3.flavors")
+    is_moe = hf_config.model_type == "qwen3_moe"
+    rope = getattr(hf_config, "rope_parameters", None) or getattr(hf_config, "rope_scaling", None) or {}
+    theta = rope.get("rope_theta") or getattr(hf_config, "rope_theta", None)
+
+    # what the builders hardcode; anything else would load and silently compute something different
+    unsupported = {
+        "rope_type": rope.get("rope_type", rope.get("type", "default")) != "default",  # "type" is the old key
+        "rope_theta": theta is None,
+        "attention_bias": getattr(hf_config, "attention_bias", False),
+        "use_sliding_window": getattr(hf_config, "use_sliding_window", False),
+        "hidden_act": getattr(hf_config, "hidden_act", "silu") != "silu",
+        "rms_norm_eps": getattr(hf_config, "rms_norm_eps", flavors._EPS) != flavors._EPS,
+    }
+    if is_moe:
+        unsupported["norm_topk_prob"] = not getattr(hf_config, "norm_topk_prob", False)
+        unsupported["mlp_only_layers"] = bool(getattr(hf_config, "mlp_only_layers", None))
+        unsupported["decoder_sparse_step"] = getattr(hf_config, "decoder_sparse_step", 1) != 1
+    if bad := [key for key, is_bad in unsupported.items() if is_bad]:
+        raise ValueError(f"Cannot build a torchtitan qwen3 model from this HF config, unsupported: {bad}")
+
+    dim, vocab, n_layers = hf_config.hidden_size, hf_config.vocab_size, hf_config.num_hidden_layers
+    head_dim = getattr(hf_config, "head_dim", None) or dim // hf_config.num_attention_heads
+    tied = bool(hf_config.tie_word_embeddings)
+    enable_sp = parallelism.enable_sequence_parallel
+    layer_args = dict(
+        n_layers=n_layers,
+        dim=dim,
+        n_heads=hf_config.num_attention_heads,
+        n_kv_heads=hf_config.num_key_value_heads,
+        head_dim=head_dim,
+        attn_backend=attn_type,
+        rope=flavors.CosSinRoPE.Config(dim=head_dim, max_context_length=seq_len, theta=float(theta)),
+        enable_sp=enable_sp,
+    )
+    if is_moe:
+        layers = flavors._build_qwen3_moe_layers(
+            **layer_args,
+            moe_hidden_dim=hf_config.moe_intermediate_size,
+            num_experts=_hf_num_experts(hf_config),
+            top_k=hf_config.num_experts_per_tok,
+            enable_ep=parallelism.expert_parallel_degree > 1,
+        )
+    else:
+        layers = flavors._build_qwen3_layers(**layer_args, hidden_dim=hf_config.intermediate_size)
+
+    # the top-level modules and their sharding come from a stock flavor, resized
+    base = flavors.build_model_config("debugmodel", parallelism=parallelism, seq_len=None, attn_backend=attn_type)
+    return dataclasses.replace(
+        base,
+        max_context_length=seq_len,
+        vocab_size=vocab,
+        dim=dim,
+        norm=dataclasses.replace(base.norm, normalized_shape=dim),
+        enable_weight_tying=tied,
+        tok_embeddings=dataclasses.replace(
+            base.tok_embeddings,
+            num_embeddings=vocab,
+            embedding_dim=dim,
+            param_init=flavors._EMBEDDING_SKIP_INIT if tied else flavors._EMBEDDING_INIT,
+        ),
+        lm_head=dataclasses.replace(base.lm_head, in_features=dim, out_features=vocab),
+        layers=layers,
+    )
+
+
+def build_torchtitan_model_config(hf_config, *, parallelism, max_seq_len: Optional[int], attn_type: str):
+    """(model config, RoPE cache length): a stock flavor when one matches, else Qwen3 built from the HF sizes."""
+    name = _torchtitan_name(hf_config)
+    requested = max_seq_len or _DEFAULT_ROPE_CACHE_LEN
+    if name == "qwen3" and _match_flavor(name, hf_config) is None:
+        seq_len = min(requested, hf_config.max_position_embeddings)
+        logger.info("No torchtitan flavor matches; building qwen3 from the HF config's sizes")
+        cfg = _qwen3_config_from_sizes(hf_config, parallelism=parallelism, seq_len=seq_len, attn_type=attn_type)
+        return cfg, seq_len
+    name, flavor = derive_torchtitan_name_and_flavor(hf_config)
+    model_module = importlib.import_module(f"torchtitan.models.{name}")
+    seq_len = min(requested, model_module.MODEL_FLAVORS[flavor][1])
+    cfg = model_module.build_model_config(flavor, parallelism=parallelism, seq_len=seq_len, attn_backend=attn_type)
+    return cfg, seq_len
 
 
 def _memlog(engine, tag: str) -> None:
@@ -203,6 +315,39 @@ def enable_fsdp_gradient_division(model: torch.nn.Module, dp_size: int) -> None:
     for module in model.modules():
         if isinstance(module, FSDPModule):
             module.set_gradient_divide_factor(float(dp_size))
+
+
+def _cp_load_balancer_config():
+    """TorchTitan load balancer config named by VERL_XPU_TORCHTITAN_CP_LOAD_BALANCER, or None (contiguous)."""
+    name = os.getenv("VERL_XPU_TORCHTITAN_CP_LOAD_BALANCER", "").strip().lower()
+    if name in ("", "none"):
+        return None
+    from torchtitan.distributed import context_parallel
+
+    balancers = {
+        "headtail": context_parallel.HeadTailCPLoadBalancer,
+        "ptrr": context_parallel.PTRRFlexAttentionCPLoadBalancer,
+    }
+    if name not in balancers:
+        raise ValueError(f"VERL_XPU_TORCHTITAN_CP_LOAD_BALANCER={name!r}; expected one of {sorted(balancers)}")
+    return balancers[name].Config()
+
+
+def _restore_token_order(values: torch.Tensor, token_index: torch.Tensor) -> torch.Tensor:
+    """``values[i]`` belongs to original position ``token_index[i]``; return them in original order."""
+    return values[torch.argsort(token_index)]
+
+
+def _needs_gather(param: DTensor) -> bool:
+    """True when the local shard cannot be described to the consumer and must be gathered first.
+
+    That is a cut on a dim other than 0 (not one flat range), or a strided shard (FSDP and TP both cutting
+    dim 0): vLLM reads it as a plain ``Shard`` and puts it at the wrong offset, and verl rejects uneven ones.
+    """
+    return any(
+        getattr(placement, "dim", 0) != 0 or type(placement).__name__ == "_StridedShard"
+        for placement in param.placements
+    )
 
 
 class ContextParallelGather(torch.autograd.Function):
@@ -339,8 +484,6 @@ _SHARED_PARALLELISM_CONTEXTS: dict = {}
 
 def _graphs_flag() -> str:
     # renamed between the 0.4.0 tag (cuda) and main (accelerator)
-    import dataclasses
-
     names = {f.name for f in dataclasses.fields(TrainingConfig)}
     return "disable_accelerator_graphs" if "disable_accelerator_graphs" in names else "disable_cuda_graphs"
 
@@ -363,6 +506,8 @@ class TorchTitanXPUV04Engine(BaseEngine):
 
         if not self.model_config.use_remove_padding or not self.engine_config.use_remove_padding:
             raise ValueError("The TorchTitan engine only supports `use_remove_padding=True`.")
+        if getattr(self.model_config, "lora_rank", 0) or getattr(self.model_config, "lora_adapter_path", None):
+            raise NotImplementedError("LoRA is not supported by the TorchTitan engine; set model.lora_rank=0")
         attn_type = self.engine_config.attn_type
         if attn_type in _CUDA_ONLY_ATTN_TYPES:
             logger.warning("torchtitan attn_type=%s on XPU: %s", attn_type, _CUDA_ONLY_ATTN_TYPES[attn_type])
@@ -370,10 +515,6 @@ class TorchTitanXPUV04Engine(BaseEngine):
             raise NotImplementedError("Pipeline parallelism is not supported by verl's TorchTitan engine.")
 
         _maybe_disable_flex_autotune()
-
-        name, flavor = derive_torchtitan_name_and_flavor(self.model_config.hf_config)
-        model_module = importlib.import_module(f"torchtitan.models.{name}")
-        _, flavor_max_context = model_module.MODEL_FLAVORS[flavor]
 
         ec = self.engine_config
         reshard = ec.reshard_after_forward
@@ -391,14 +532,14 @@ class TorchTitanXPUV04Engine(BaseEngine):
         # TorchTitan 0.4 keeps one RoPE cache of [seq_len, 2 * head_dim] fp32 PER LAYER. At the model's full context
         # (40960 for Qwen3) that is 1.1 GiB per model on every rank (28 layers), twice with the ref model, and it
         # is not sharded. Cap it unless the user sets engine.max_seq_len; prepare_model_inputs checks the bound.
-        seq_len = min(ec.max_seq_len or _DEFAULT_ROPE_CACHE_LEN, flavor_max_context)
-        model_cfg = model_module.build_model_config(
-            flavor, parallelism=parallelism, seq_len=seq_len, attn_backend=attn_type
+        model_cfg, seq_len = build_torchtitan_model_config(
+            self.model_config.hf_config, parallelism=parallelism, max_seq_len=ec.max_seq_len, attn_type=attn_type
         )
         _disable_moe_aux_loss(model_cfg)
         if ec.context_parallel_size > 1:
             model_cfg = self._apply_context_parallel(model_cfg)
             parallelism.context_parallel_degree = ec.context_parallel_size
+            parallelism.context_parallel_load_balancer = _cp_load_balancer_config()
         self._seq_len = seq_len
 
         if ec.pad_to_length and ec.pad_to_length_bucket > seq_len:
@@ -546,10 +687,13 @@ class TorchTitanXPUV04Engine(BaseEngine):
         self.checkpointer.load()  # initial HF weights
 
         parts = self.module
-        logger.info("Enabled force_sum_reduction_for_comms on %d FSDP module(s) for XPU",
-                    _force_sum_reduction_on_all_fsdp_modules(parts))
-        logger.info("Registered the q/k/v dtype alignment hook on %d FlexAttention module(s)",
-                    _register_qkv_dtype_hooks(parts))
+        logger.info(
+            "Enabled force_sum_reduction_for_comms on %d FSDP module(s) for XPU",
+            _force_sum_reduction_on_all_fsdp_modules(parts),
+        )
+        logger.info(
+            "Registered the q/k/v dtype alignment hook on %d FlexAttention module(s)", _register_qkv_dtype_hooks(parts)
+        )
         assert len(parts) == 1
         tp_mesh = self.parallelism_context.get_optional_mesh("tp")
         self._log_prob_head = _ChunkedLogProbHead(
@@ -570,8 +714,12 @@ class TorchTitanXPUV04Engine(BaseEngine):
         else:
             self.optimizer = None
             self.lr_scheduler = None
-        self.to(device="cpu", model=self._is_offload_param, optimizer=self._is_offload_optimizer,
-                grad=self._is_offload_param)
+        self.to(
+            device="cpu",
+            model=self._is_offload_param,
+            optimizer=self._is_offload_optimizer,
+            grad=self._is_offload_param,
+        )
         _memlog(self, "after initialize")
 
     def train_mode(self, **kwargs):
@@ -621,11 +769,12 @@ class TorchTitanXPUV04Engine(BaseEngine):
             alignment = math.lcm(alignment, pc.cp * _FLEX_Q_BLOCK_SIZE)
         if pc.sp_enabled:
             alignment = math.lcm(alignment, pc.tp)
-        return ceildiv(packed_length, alignment) * alignment - packed_length
+        # below 128 query tokens PyTorch switches flex attention to its decode kernel, whose default tile does not
+        # fit the 128-token mask blocks and fails to compile
+        target = max(packed_length, _FLEX_Q_BLOCK_SIZE)
+        return ceildiv(target, alignment) * alignment - packed_length
 
-    def _gather_context_parallel(self, tensor: torch.Tensor, seq_len: int) -> torch.Tensor:
-        if self.config.parallelism.context_parallel_load_balancer is not None:
-            raise NotImplementedError("context_parallel_load_balancer is not supported by this engine yet")
+    def _gather_context_parallel(self, tensor: torch.Tensor) -> torch.Tensor:
         return ContextParallelGather.apply(tensor, self.get_context_parallel_group())
 
     # ---- forward / backward --------------------------------------------------------------------------------
@@ -680,13 +829,17 @@ class TorchTitanXPUV04Engine(BaseEngine):
             padding_mask[-pad_size:] = True
 
         input_dict = {"input": input_ids, "labels": labels, "positions": position_ids, "padding_mask": padding_mask}
-        inputs, labels, model_kwargs, _ = self.module[0].preprocess_inputs(
+        parallelism = self.config.parallelism
+        if self.parallelism_context.cp_enabled and parallelism.context_parallel_load_balancer is not None:
+            # permuted and CP-sharded together with the labels, so it records where each local token came from
+            input_dict["loss_kwargs"] = {"token_index": torch.arange(input_ids.size(-1), device=input_ids.device)}
+        inputs, labels, model_kwargs, loss_kwargs = self.module[0].preprocess_inputs(
             input_dict,
             parallelism_context=self.parallelism_context,
             parallelism=self.config.parallelism,
             max_num_documents=None,
         )
-        output_args = {"pad_size": pad_size, "padded_seq_len": input_ids.size(-1), "labels": labels}
+        output_args = {"pad_size": pad_size, "labels": labels, "token_index": loss_kwargs.get("token_index")}
         return inputs, model_kwargs, output_args
 
     def model_forward_step(self, *, inputs, model_kwargs, labels, temperature, calculate_entropy):
@@ -703,9 +856,14 @@ class TorchTitanXPUV04Engine(BaseEngine):
         calculate_entropy = entropy is not None
         cu_seqlens = micro_batch["input_ids"].offsets()
         if self.parallelism_context.cp_enabled:
-            log_probs = self._gather_context_parallel(log_probs, output_args["padded_seq_len"])
+            log_probs = self._gather_context_parallel(log_probs)
             if calculate_entropy:
-                entropy = self._gather_context_parallel(entropy, output_args["padded_seq_len"])
+                entropy = self._gather_context_parallel(entropy)
+            if output_args.get("token_index") is not None:  # a load balancer reordered the tokens
+                token_index = self._gather_context_parallel(output_args["token_index"])
+                log_probs = _restore_token_order(log_probs, token_index)
+                if calculate_entropy:
+                    entropy = _restore_token_order(entropy, token_index)
         pad_size = output_args["pad_size"]
         if pad_size:
             log_probs = log_probs[:-pad_size]
@@ -799,16 +957,24 @@ class TorchTitanXPUV04Engine(BaseEngine):
             model_state.cached_state_dict = {}
 
     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None, **kwargs):
-        self.to(device=get_device_name(), model=self._is_offload_param, optimizer=self._is_offload_optimizer,
-                grad=self._is_offload_param)
+        self.to(
+            device=get_device_name(),
+            model=self._is_offload_param,
+            optimizer=self._is_offload_optimizer,
+            grad=self._is_offload_param,
+        )
         folder = os.path.dirname(local_path)
         self.checkpointer.folder = folder
         if not self.checkpointer.save(curr_step=global_step):
             raise RuntimeError(f"TorchTitan did not write the checkpoint for step {global_step} under {folder}")
         torch.distributed.barrier()
         self._prune_checkpoints(os.path.join(folder, f"step-{global_step}"), max_ckpt_to_keep)
-        self.to(device="cpu", model=self._is_offload_param, optimizer=self._is_offload_optimizer,
-                grad=self._is_offload_param)
+        self.to(
+            device="cpu",
+            model=self._is_offload_param,
+            optimizer=self._is_offload_optimizer,
+            grad=self._is_offload_param,
+        )
 
     def _prune_checkpoints(self, new_path: str, max_ckpt_to_keep: Optional[int]) -> None:
         """Delete this run's oldest checkpoints; TorchTitan prunes inside one folder and verl uses one per step."""
@@ -823,14 +989,22 @@ class TorchTitanXPUV04Engine(BaseEngine):
                 shutil.rmtree(path, ignore_errors=True)
 
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=True, **kwargs):
-        self.to(device=get_device_name(), model=self._is_offload_param, optimizer=self._is_offload_optimizer,
-                grad=self._is_offload_param)
+        self.to(
+            device=get_device_name(),
+            model=self._is_offload_param,
+            optimizer=self._is_offload_optimizer,
+            grad=self._is_offload_param,
+        )
         self.checkpointer.folder = os.path.dirname(local_path)
         match = re.search(r"global_step_(\d+)", local_path)
         self.checkpointer.load(step=int(match.group(1)) if match else -1)
         torch.distributed.barrier()
-        self.to(device="cpu", model=self._is_offload_param, optimizer=self._is_offload_optimizer,
-                grad=self._is_offload_param)
+        self.to(
+            device="cpu",
+            model=self._is_offload_param,
+            optimizer=self._is_offload_optimizer,
+            grad=self._is_offload_param,
+        )
 
     # ---- weight export for rollout -------------------------------------------------------------------------
     def _to_hf_named_params(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -841,8 +1015,8 @@ class TorchTitanXPUV04Engine(BaseEngine):
             params["lm_head.weight"] = params["model.embed_tokens.weight"]
         return params
 
-    def get_per_tensor_param(self, **kwargs):
-        _memlog(self, "get_per_tensor_param start")
+    def _hf_named_state(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """(HF-named dense params, expert stacks under their torchtitan names), usually as DTensors."""
         for m in self.module:
             load_fsdp_model_to_gpu(m)
         params = {}
@@ -855,6 +1029,21 @@ class TorchTitanXPUV04Engine(BaseEngine):
         experts = {name: params.pop(name) for name in list(params) if ".routed_experts." in name}
         dense = self._to_hf_named_params(params)
         params.clear()
+        return dense, experts
+
+    def _iter_hf_experts(self, experts: dict[str, Any], device):
+        """(HF name, full bf16 weight) per expert, gathering one stack at a time (the peak allocation here)."""
+        for name, stack in experts.items():
+            full = stack.to(device, non_blocking=True)
+            if isinstance(full, DTensor):
+                full = full.full_tensor()
+            for hf_name, weight in self.engine.state_dict_adapter.to_hf({name: full.to(torch.bfloat16)}).items():
+                yield hf_name, weight.clone()
+            del full
+
+    def get_per_tensor_param(self, **kwargs):
+        _memlog(self, "get_per_tensor_param start")
+        dense, experts = self._hf_named_state()
         device = get_device_id()
 
         def _gen():
@@ -863,21 +1052,44 @@ class TorchTitanXPUV04Engine(BaseEngine):
                     yield name, param.to(device, non_blocking=True).full_tensor().to(torch.bfloat16, non_blocking=True)
                 else:
                     yield name, param
-            for name, stack in experts.items():  # one stack at a time: the gathered stack is the peak here
-                full = stack.to(device, non_blocking=True)
-                if isinstance(full, DTensor):
-                    full = full.full_tensor()
-                for hf_name, weight in self.engine.state_dict_adapter.to_hf({name: full.to(torch.bfloat16)}).items():
-                    yield hf_name, weight.clone()
-                del full
+            yield from self._iter_hf_experts(experts, device)
 
         return _gen(), None
 
     def get_per_tensor_param_shard(self, **kwargs):
-        raise NotImplementedError("sharded weight export is not implemented for the TorchTitan 0.4 engine yet")
+        """Yield ``(hf_name, local_flat_shard, ShardSpec)``, in the same order on every rank.
+
+        Dense params stay sharded when the shard is a plain dim-0 block. The others (see ``_needs_gather``; they
+        occur under TP) are gathered, since consumers take flat-contiguous blocks only. MoE experts are gathered and
+        exported per HF tensor. TorchTitan's adapter itself replicates its fused QKV weight before splitting it.
+        """
+        from verl.workers.engine.spec import ShardSpec
+
+        dense, experts = self._hf_named_state()
+        device = get_device_id()
+
+        def _wire(tensor):
+            return tensor.to(torch.bfloat16, non_blocking=True) if tensor.is_floating_point() else tensor
+
+        def _gen():
+            for name, param in dense.items():
+                param = param.to(device, non_blocking=True)
+                if isinstance(param, DTensor) and _needs_gather(param):
+                    param = param.full_tensor()
+                local = param.to_local() if isinstance(param, DTensor) else param
+                yield name, _wire(local).reshape(-1), ShardSpec.from_param(param)
+            for name, weight in self._iter_hf_experts(experts, device):
+                yield name, weight.reshape(-1), ShardSpec(full_shape=tuple(weight.shape))
+
+        return _gen(), None
 
     def get_per_tensor_param_delta_shard(self, **kwargs):
-        raise NotImplementedError("delta weight export is not implemented for the TorchTitan 0.4 engine yet")
+        """Changed elements since the previous export, in HF coordinates; needs ``prime_delta_snapshots`` first."""
+        from verl.workers.engine.utils import _hf_entry_identity, hf_delta_export
+
+        self._delta_shard_snap = getattr(self, "_delta_shard_snap", {})
+        gen, _ = self.get_per_tensor_param_shard()
+        return hf_delta_export(gen, self._delta_shard_snap, _hf_entry_identity), None
 
 
 class _EngineCtx(BaseEngineCtx):
