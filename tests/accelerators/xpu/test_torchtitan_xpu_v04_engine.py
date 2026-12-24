@@ -117,3 +117,125 @@ def test_gather_vocab_concats_forward_and_slices_backward():
         assert torch.equal(full[:, 4:], torch.full((3, 4), 2.0))
         # backward: each rank gets exactly its own slice of the gradient, not a tp-times-scaled sum
         assert torch.equal(grad, weights[:, rank * 4 : (rank + 1) * 4])
+
+
+def _head_and_reference(calculate_entropy, temperature):
+    torch.manual_seed(0)
+    head = torch.nn.Linear(8, 32, bias=False)
+    hidden = torch.randn(11, 8)
+    labels = torch.randint(0, 32, (11,))
+    weights = torch.randn(11)
+
+    def run(fn):
+        head.zero_grad()
+        h = hidden.clone().requires_grad_()
+        log_probs, entropy = fn(h)
+        loss = (log_probs * weights).sum() + (entropy.sum() if entropy is not None else 0.0)
+        loss.backward()
+        return log_probs.detach(), None if entropy is None else entropy.detach(), h.grad, head.weight.grad.clone()
+
+    chunked = engine_mod._ChunkedLogProbHead(head.forward, chunk_tokens=4)
+    chunked.request = (labels, temperature, calculate_entropy)
+
+    def reference(h):
+        dist = torch.distributions.Categorical(logits=head(h) / temperature)
+        return dist.log_prob(labels), dist.entropy() if calculate_entropy else None
+
+    return run(chunked), run(reference)
+
+
+@pytest.mark.parametrize("calculate_entropy", [False, True])
+@pytest.mark.parametrize("temperature", [1.0, 0.7])
+def test_chunked_head_matches_full_logits(calculate_entropy, temperature):
+    got, want = _head_and_reference(calculate_entropy, temperature)
+    for g, w in zip(got, want, strict=True):
+        assert (g is None and w is None) or torch.allclose(g, w, atol=1e-5)
+
+
+def test_chunked_head_never_builds_more_than_one_slice():
+    seen = []
+    head = engine_mod._ChunkedLogProbHead(lambda h: seen.append(h.shape[0]) or h, chunk_tokens=4)
+    head.request = (torch.zeros(10, dtype=torch.long), 1.0, False)
+    with torch.no_grad():
+        log_probs, entropy = head(torch.randn(10, 6))
+    assert seen == [4, 4, 2]
+    assert log_probs.shape == (10,) and entropy is None
+
+
+def test_chunked_head_rejects_misuse():
+    head = engine_mod._ChunkedLogProbHead(lambda h: h)
+    with pytest.raises(RuntimeError, match="without labels"):
+        head(torch.randn(2, 3))
+    head.request = (torch.zeros(3, dtype=torch.long), 1.0, False)
+    with pytest.raises(ValueError, match="labels cover 3"):
+        head(torch.randn(2, 3))
+
+
+def test_eval_reshard_covers_nested_fsdp_modules(monkeypatch):
+    import torch.distributed._composable.fsdp as fsdp_pkg
+
+    calls = []
+
+    class FakeFSDP(torch.nn.Module):
+        def reshard(self):
+            calls.append(self)
+
+    monkeypatch.setattr(fsdp_pkg, "FSDPModule", FakeFSDP)
+    root = FakeFSDP()
+    root.plain = torch.nn.Linear(1, 1)
+    root.inner = FakeFSDP()
+    assert engine_mod._reshard_all_fsdp_modules(root) == 2
+    assert calls == [root, root.inner]
+
+
+def test_position_beyond_rope_cache_is_rejected():
+    from tensordict import TensorDict
+
+    engine = object.__new__(engine_mod.TorchTitanXPUV04Engine)
+    engine._seq_len = 4
+    ids = torch.nested.nested_tensor([torch.arange(6)], layout=torch.jagged)
+    batch = TensorDict({"input_ids": ids, "position_ids": ids}, batch_size=[1])
+    with pytest.raises(ValueError, match="exceeds the RoPE cache length 4"):
+        engine.prepare_model_inputs(batch)
+
+
+def _vocab_parallel_worker(rank, world, init_file, out_queue):
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world)
+    try:
+        torch.manual_seed(0)
+        logits, labels = torch.randn(9, 12) * 3, torch.randint(0, 12, (9,))
+        w1, w2 = torch.randn(9), torch.randn(9)
+        full = logits.clone().requires_grad_()
+        log_probs, entropy = engine_mod._token_logprobs_and_entropy(full, labels, 0.8, True)
+        ((log_probs * w1).sum() + (entropy * w2).sum()).backward()
+        local = logits.chunk(world, dim=-1)[rank].clone().requires_grad_()
+        got_lp, got_ent = engine_mod._vocab_parallel_logprobs_and_entropy(local, labels, 0.8, True, dist.group.WORLD)
+        ((got_lp * w1).sum() + (got_ent * w2).sum()).backward()
+        diffs = [
+            (got_lp - log_probs).abs().max().item(),
+            (got_ent - entropy).abs().max().item(),
+            (local.grad - full.grad.chunk(world, dim=-1)[rank]).abs().max().item(),
+        ]
+        out_queue.put(diffs)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_vocab_parallel_logprobs_match_full_vocab():
+    import torch.multiprocessing as mp
+
+    ctx = mp.get_context("spawn")
+    queue = ctx.Queue()
+    with tempfile.TemporaryDirectory() as tmp:
+        procs = [
+            ctx.Process(target=_vocab_parallel_worker, args=(r, 2, os.path.join(tmp, "pg"), queue)) for r in range(2)
+        ]
+        for p in procs:
+            p.start()
+        results = [queue.get(timeout=120) for _ in procs]
+        for p in procs:
+            p.join(timeout=60)
+            assert p.exitcode == 0
+    assert max(max(r) for r in results) < 1e-5

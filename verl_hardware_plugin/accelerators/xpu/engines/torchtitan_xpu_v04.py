@@ -38,6 +38,7 @@ from typing import Any, Callable, Optional
 
 import torch
 import torch.distributed
+import torch.utils.checkpoint
 from tensordict import TensorDict
 from torch.distributed.tensor import DTensor
 from torchtitan.components.checkpointer import CheckpointManager
@@ -49,13 +50,11 @@ from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
 from torchtitan.models.common.config_utils import decoder_vocab_size
 from torchtitan.training_engine import TrainingEngine
 
-import verl.utils.tensor.torch_functional as verl_F
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.distributed.determinism import enable_full_determinism
 from verl.utils.distributed.device import get_device_id, get_device_name
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.seqlen_balancing import ceildiv
-from verl.utils.tensor.torch_functional import logprobs_from_logits
 from verl.workers.config import CheckpointConfig, HFModelConfig, TorchtitanEngineConfig, TorchtitanOptimizerConfig
 from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
 from verl.workers.engine.fsdp.utils.fsdp_utils import (
@@ -64,7 +63,7 @@ from verl.workers.engine.fsdp.utils.fsdp_utils import (
     offload_fsdp_model_to_cpu,
     offload_fsdp_optimizer,
 )
-from verl.workers.engine.utils import detach_tree, pad_packed_inputs, postprocess_batch_func, prepare_micro_batches
+from verl.workers.engine.utils import detach_tree, postprocess_batch_func, prepare_micro_batches
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -79,6 +78,9 @@ _HF_MODEL_TYPE_TO_TORCHTITAN_NAME = {
 
 # RoPE cache length used when engine.max_seq_len is unset; must cover the longest single sequence (prompt + response).
 _DEFAULT_ROPE_CACHE_LEN = 8192
+
+# Tokens per slice when the LM head turns hidden states into log-probs; bounds the live logits to [slice, vocab].
+_LM_HEAD_CHUNK_TOKENS = 512
 
 _CUDA_ONLY_ATTN_TYPES = {
     "varlen": "needs the XPU varlen kernel, which only newer torch builds carry; use attn_type=flex",
@@ -200,7 +202,7 @@ class ContextParallelGather(torch.autograd.Function):
 
 
 class _GatherVocab(torch.autograd.Function):
-    """All-gather vocab-sharded logits over the TP group.
+    """All-gather over the TP group along the last dim.
 
     The loss is replicated on every TP rank, so the backward must hand each rank only its own slice of the
     gradient. A plain differentiable all_gather would sum the replicated gradients and scale them by tp.
@@ -218,6 +220,96 @@ class _GatherVocab(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         return grad.narrow(-1, ctx.rank * ctx.local, ctx.local).contiguous(), None
+
+
+def _token_logprobs_and_entropy(logits, labels, temperature, calculate_entropy: bool):
+    """Per-token log-prob of ``labels`` (and entropy) from [T, V] logits, computed in fp32."""
+    log_p = torch.log_softmax(logits.float() / temperature, dim=-1)
+    log_probs = log_p.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+    entropy = -(log_p.exp() * log_p).sum(-1) if calculate_entropy else None
+    return log_probs, entropy
+
+
+def _vocab_parallel_logprobs_and_entropy(local_logits, labels, temperature, calculate_entropy: bool, group):
+    """Same as ``_token_logprobs_and_entropy`` for [T, V/tp] logits, exchanging 3 numbers per token, not V.
+
+    Each TP rank reduces its own vocab slice to (logsumexp, logit of the label if it owns it, mean logit under its
+    slice's softmax). Everything after the gather is computed identically on every rank, which is what
+    ``_GatherVocab``'s slice-only backward requires.
+    """
+    logits = local_logits.float() / temperature
+    n_local = logits.shape[-1]
+    local_label = labels - torch.distributed.get_rank(group) * n_local
+    owned = (local_label >= 0) & (local_label < n_local)
+    picked = logits.gather(-1, local_label.clamp(0, n_local - 1).unsqueeze(-1)).squeeze(-1) * owned
+    lse = torch.logsumexp(logits, dim=-1)
+    mean_logit = (torch.softmax(logits, dim=-1) * logits).sum(-1) if calculate_entropy else torch.zeros_like(lse)
+    stats = _GatherVocab.apply(torch.stack([lse, picked, mean_logit], dim=-1), group)
+    lse, picked, mean_logit = stats.view(labels.shape[0], -1, 3).unbind(-1)
+    log_z = torch.logsumexp(lse, dim=-1)
+    log_probs = picked.sum(-1) - log_z
+    entropy = log_z - (torch.exp(lse - log_z.unsqueeze(-1)) * mean_logit).sum(-1) if calculate_entropy else None
+    return log_probs, entropy
+
+
+class _ChunkedLogProbHead:
+    """Replaces an LM head's ``forward`` so it returns per-token log-probs instead of the full [T, V] logits.
+
+    The full logits dominate memory on small models (T=2048, V=152k is 1.2 GB in fp32, held several times over in
+    training). TorchTitan's own trainer avoids them with ``ChunkedLossWrapper``, which owns the backward and so does
+    not fit verl's loss callback. Here each slice is checkpointed instead: its logits are dropped after the forward
+    and rebuilt during backward. The slicing is inside ``forward``, so FSDP's module hooks still fire exactly once.
+    """
+
+    def __init__(self, head_forward: Callable, tp_group=None, chunk_tokens: int = _LM_HEAD_CHUNK_TOKENS):
+        self.head_forward = head_forward
+        self.tp_group = tp_group
+        self.chunk_tokens = chunk_tokens
+        self.request: Optional[tuple] = None  # (labels, temperature, calculate_entropy), set for one forward
+
+    def _slice(self, hidden, labels, temperature, calculate_entropy):
+        logits = self.head_forward(hidden)
+        if isinstance(logits, DTensor):
+            logits = logits.full_tensor()
+        elif self.tp_group is not None:
+            # torchtitan 0.4 returns plain local [T, V/tp] logits under TP
+            return _vocab_parallel_logprobs_and_entropy(logits, labels, temperature, calculate_entropy, self.tp_group)
+        return _token_logprobs_and_entropy(logits, labels, temperature, calculate_entropy)
+
+    def __call__(self, hidden):
+        if self.request is None:
+            raise RuntimeError("the LM head was called without labels; go through model_forward_step")
+        labels, temperature, calculate_entropy = self.request
+        if hidden.shape[0] != labels.shape[0]:
+            raise ValueError(f"hidden states cover {hidden.shape[0]} tokens but labels cover {labels.shape[0]}")
+        log_probs, entropies = [], []
+        for start in range(0, hidden.shape[0], self.chunk_tokens):
+            args = (hidden[start : start + self.chunk_tokens], labels[start : start + self.chunk_tokens])
+            if torch.is_grad_enabled():
+                lp, ent = torch.utils.checkpoint.checkpoint(
+                    self._slice, *args, temperature, calculate_entropy, use_reentrant=False, preserve_rng_state=False
+                )
+            else:
+                lp, ent = self._slice(*args, temperature, calculate_entropy)
+            log_probs.append(lp)
+            entropies.append(ent)
+        return torch.cat(log_probs), (torch.cat(entropies) if calculate_entropy else None)
+
+
+def _reshard_all_fsdp_modules(model: torch.nn.Module) -> int:
+    """Free every unsharded parameter copy; ``FSDPModule.reshard`` only covers the module it is called on.
+
+    TorchTitan leaves the embedding / norm / LM-head group unsharded after a forward, so after an eval pass the root
+    call alone keeps those full weights on every rank.
+    """
+    from torch.distributed._composable.fsdp import FSDPModule
+
+    count = 0
+    for module in model.modules():
+        if isinstance(module, FSDPModule):
+            module.reshard()
+            count += 1
+    return count
 
 
 _FLEX_Q_BLOCK_SIZE = 128
@@ -387,11 +479,6 @@ class TorchTitanXPUV04Engine(BaseEngine):
         self._is_offload_param = ec.param_offload
         self._is_offload_optimizer = ec.optimizer_offload
 
-        entropy_fn = (
-            verl_F.entropy_from_logits_with_chunking if ec.entropy_from_logits_with_chunking else verl_F.entropy_from_logits
-        )
-        self.compute_entropy_from_logits = torch.compile(entropy_fn, dynamic=True) if ec.use_torch_compile else entropy_fn
-
     @staticmethod
     def _apply_context_parallel(model_cfg):
         """Swap the flex inner attention for its all-gather-KV context-parallel version."""
@@ -438,6 +525,12 @@ class TorchTitanXPUV04Engine(BaseEngine):
                     _force_sum_reduction_on_all_fsdp_modules(parts))
         logger.info("Registered the q/k/v dtype alignment hook on %d FlexAttention module(s)",
                     _register_qkv_dtype_hooks(parts))
+        assert len(parts) == 1
+        tp_mesh = self.parallelism_context.get_optional_mesh("tp")
+        self._log_prob_head = _ChunkedLogProbHead(
+            parts[0].lm_head.forward, tp_group=None if tp_mesh is None else tp_mesh.get_group()
+        )
+        parts[0].lm_head.forward = self._log_prob_head
         if self._dp_division_pending:
             dp_size = self.get_data_parallel_size()
             for part in parts:
@@ -571,37 +664,17 @@ class TorchTitanXPUV04Engine(BaseEngine):
         output_args = {"pad_size": pad_size, "padded_seq_len": input_ids.size(-1), "labels": labels}
         return inputs, model_kwargs, output_args
 
-    def model_forward_step(self, *, inputs, model_kwargs):
-        assert len(self.module) == 1
-        pred = self.module[0](inputs, **model_kwargs)
-        if isinstance(pred, DTensor):
-            pred = pred.full_tensor()
-        else:
-            # torchtitan 0.4 returns plain local [T, V/tp] logits under TP (vocab-parallel loss); rebuild the full vocab
-            tp_mesh = self.parallelism_context.get_optional_mesh("tp")
-            if tp_mesh is not None:
-                pred = _GatherVocab.apply(pred, tp_mesh.get_group())
-        return pred
+    def model_forward_step(self, *, inputs, model_kwargs, labels, temperature, calculate_entropy):
+        """Run the model; the LM head returns (log_probs [T], entropy [T] or None) for this rank's tokens."""
+        self._log_prob_head.request = (labels.reshape(-1), temperature, calculate_entropy)
+        try:
+            return self.module[0](inputs, **model_kwargs)
+        finally:
+            self._log_prob_head.request = None
 
-    def prepare_model_outputs(self, logits, output_args, micro_batch: TensorDict):
-        temperature = micro_batch["temperature"]
-        calculate_entropy = tu.get_non_tensor_data(data=micro_batch, key="calculate_entropy", default=False)
-        labels = output_args["labels"]
+    def prepare_model_outputs(self, log_probs, entropy, output_args, micro_batch: TensorDict):
+        calculate_entropy = entropy is not None
         cu_seqlens = micro_batch["input_ids"].offsets()
-        logits_rmpad = logits.reshape(-1, logits.size(-1)) / temperature
-        labels = labels.reshape(-1)
-        log_probs = logprobs_from_logits(
-            logits=logits_rmpad, labels=labels, inplace_backward=not calculate_entropy
-        )
-        if calculate_entropy:
-            ec = self.engine_config
-            if not ec.entropy_checkpointing:
-                if ec.entropy_from_logits_with_chunking:
-                    entropy = self.compute_entropy_from_logits(logits_rmpad, chunk_size=ec.entropy_from_logits_chunk_size)
-                else:
-                    entropy = self.compute_entropy_from_logits(logits_rmpad)
-            else:
-                entropy = torch.utils.checkpoint.checkpoint(self.compute_entropy_from_logits, logits_rmpad)
         if self.parallelism_context.cp_enabled:
             log_probs = self._gather_context_parallel(log_probs, output_args["padded_seq_len"])
             if calculate_entropy:
@@ -622,8 +695,14 @@ class TorchTitanXPUV04Engine(BaseEngine):
         inputs, model_kwargs, output_args = self.prepare_model_inputs(micro_batch)
         # no torch.autocast: torchtitan 0.4 linears reject it (inplace_wgrad_accum); FSDP mixed precision applies instead
         with nullcontext():
-            logits = self.model_forward_step(inputs=inputs, model_kwargs=model_kwargs)
-            model_output = self.prepare_model_outputs(logits, output_args, micro_batch)
+            log_probs, entropy = self.model_forward_step(
+                inputs=inputs,
+                model_kwargs=model_kwargs,
+                labels=output_args["labels"],
+                temperature=micro_batch["temperature"],
+                calculate_entropy=tu.get_non_tensor_data(data=micro_batch, key="calculate_entropy", default=False),
+            )
+            model_output = self.prepare_model_outputs(log_probs, entropy, output_args, micro_batch)
             if loss_function is not None:
                 loss, metrics = loss_function(
                     model_output=model_output, data=micro_batch, dp_group=self.get_data_parallel_group()
@@ -757,7 +836,7 @@ class _EngineCtx(BaseEngineCtx):
         if self.mode == "eval":
             if self.engine.engine_config.data_parallel_shard_size > 1:
                 for m in self.engine.module:
-                    m.reshard()
+                    _reshard_all_fsdp_modules(m)
         elif self.zero_grad_on_exit or exc_type is not None:
             self.engine.optimizer_zero_grad()
         super().__exit__(exc_type, exc_value, traceback)
