@@ -311,6 +311,27 @@ class PlatformXPU(PlatformBase):
         return xccl_collective_xpu
 
     # ------------------------------------------------------------------
+    # Point-to-point RDMA
+    # ------------------------------------------------------------------
+
+    def default_p2p_backend(self) -> Optional[str]:
+        # NIXL over UCX, the same transport CUDA uses. Without this, verl's
+        # sharded_p2p checkpoint engine finds no backend for "auto" and stops.
+        return "nixl"
+
+    def alloc_pinned_host(self, nbytes: int) -> torch.Tensor:
+        """Host memory UCX can register, which on XPU is plain (unpinned) memory.
+
+        ``pin_memory=True`` returns SYCL USM host memory here, and UCX aborts on an
+        RDMA WRITE from it (``proto_init.c`` "memtype_op"). ``VERL_P2P_HOST_ALLOC=pinned``
+        brings the pinned allocation back, the same switch PlatformNPU has.
+        """
+        choice = os.environ.get("VERL_P2P_HOST_ALLOC", "malloc")
+        if choice not in ("pinned", "malloc"):
+            raise ValueError(f"VERL_P2P_HOST_ALLOC must be 'pinned' or 'malloc', got {choice!r}")
+        return torch.empty(nbytes, dtype=torch.uint8, pin_memory=choice == "pinned" and self.is_available())
+
+    # ------------------------------------------------------------------
     # Low-level runtime API
     # ------------------------------------------------------------------
 
