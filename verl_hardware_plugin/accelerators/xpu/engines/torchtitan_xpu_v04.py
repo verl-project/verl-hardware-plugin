@@ -32,6 +32,7 @@ import logging
 import math
 import os
 import re
+import shutil
 import tempfile
 from contextlib import nullcontext
 from typing import Any, Callable, Optional
@@ -88,6 +89,23 @@ _CUDA_ONLY_ATTN_TYPES = {
 }
 
 
+def _moe_router_configs(model_cfg) -> list:
+    layers = getattr(model_cfg, "layers", [])
+    routers = (getattr(getattr(layer, "feed_forward", None), "router", None) for layer in layers)
+    return [router for router in routers if router is not None]
+
+
+def _disable_moe_aux_loss(model_cfg) -> int:
+    """Drop TorchTitan's load-balancing loss: verl's RL losses do not include one (its FSDP engine trains without
+    it too), and the router raises in training mode unless the caller supplies a token denominator for it."""
+    count = 0
+    for router in _moe_router_configs(model_cfg):
+        if getattr(router, "aux_loss", None) is not None:
+            router.aux_loss = None
+            count += 1
+    return count
+
+
 def derive_torchtitan_name_and_flavor(hf_config) -> tuple[str, str]:
     """Match an HF config to a TorchTitan model package and flavor by (hidden size, layers, vocab size)."""
     model_type = getattr(hf_config, "model_type", None)
@@ -103,8 +121,11 @@ def derive_torchtitan_name_and_flavor(hf_config) -> tuple[str, str]:
     for flavor in flavors:
         cfg = module.build_model_config(flavor, parallelism=probe)
         n_layers = len(getattr(cfg, "layers", []))
+        # debugmodel and debugmodel_moe share every size below, so the MoE-ness has to match too
+        is_moe = bool(_moe_router_configs(cfg))
         if (
-            getattr(cfg, "dim", None) == hf_config.hidden_size
+            is_moe == bool(getattr(hf_config, "num_experts", None) or getattr(hf_config, "n_routed_experts", None))
+            and getattr(cfg, "dim", None) == hf_config.hidden_size
             and n_layers == hf_config.num_hidden_layers
             and getattr(cfg, "vocab_size", None) == hf_config.vocab_size
         ):
@@ -374,6 +395,7 @@ class TorchTitanXPUV04Engine(BaseEngine):
         model_cfg = model_module.build_model_config(
             flavor, parallelism=parallelism, seq_len=seq_len, attn_backend=attn_type
         )
+        _disable_moe_aux_loss(model_cfg)
         if ec.context_parallel_size > 1:
             model_cfg = self._apply_context_parallel(model_cfg)
             parallelism.context_parallel_degree = ec.context_parallel_size
@@ -423,6 +445,7 @@ class TorchTitanXPUV04Engine(BaseEngine):
             ),
             parallelism=parallelism,
             checkpointer=CheckpointManager.Config(
+                interval=1,  # verl decides when to save; the default (500) silently skips every other step
                 initial_load_in_hf=True,
                 initial_load_model_only=True,
                 initial_load_path=model_config.path,
@@ -446,6 +469,7 @@ class TorchTitanXPUV04Engine(BaseEngine):
             ec.tensor_parallel_size,
             ec.context_parallel_size,
             ec.pipeline_parallel_size,
+            ec.expert_parallel_size,
         )
         shared = _SHARED_PARALLELISM_CONTEXTS.get(key)
         if shared is None:
@@ -467,23 +491,24 @@ class TorchTitanXPUV04Engine(BaseEngine):
             singles = [torch.distributed.new_group([r]) for r in range(torch.distributed.get_world_size())]
             self._dp_singleton_group = singles[torch.distributed.get_rank()]
 
-        if ec.data_parallel_shard_size > 1:
-            # applied again after initialize(): parallelize() runs there in 0.4
-            self._dp_division_pending = True
-        else:
-            self._dp_division_pending = False
+        # verl multiplies each rank's loss by the data-parallel size and expects averaged gradients; TorchTitan sums
+        # them. With a shard axis FSDP does the division (applied after initialize(), which runs parallelize()).
+        # Without one, FSDP2 under force_sum_reduction divides twice, so scale the loss instead.
+        self._dp_division_pending = ec.data_parallel_shard_size > 1
+        self._loss_scale = 1.0 if self._dp_division_pending else 1.0 / self.get_data_parallel_size()
 
         if ec.full_determinism:
             enable_full_determinism(seed=ec.seed)
 
+        self._saved_checkpoints: list[str] = []
         self._is_offload_param = ec.param_offload
         self._is_offload_optimizer = ec.optimizer_offload
 
     @staticmethod
     def _apply_context_parallel(model_cfg):
         """Swap the flex inner attention for its all-gather-KV context-parallel version."""
-        from torchtitan.config.transform.apply import transform_model_config_
         from torchtitan.config.transform import ContextParallelTransform
+        from torchtitan.config.transform.apply import transform_model_config_
         from torchtitan.models.common.attention import FlexInnerAttention
         from torchtitan.models.common.attention.cp_attention import AllGatherKVFlexInnerAttention
 
@@ -623,7 +648,7 @@ class TorchTitanXPUV04Engine(BaseEngine):
             with self.parallelism_context.activate_spmd(), ctx, torch.profiler.record_function(f"micro_batch{idx}"):
                 loss, output = self.forward_step(micro_batch, loss_function=loss_function, forward_only=forward_only)
                 if not forward_only:
-                    loss.backward()
+                    (loss * self._loss_scale).backward()
             output_lst.append(output)
         _memlog(self, f"after forward_backward_batch(forward_only={forward_only}, n_micro={len(micro_batches)})")
         return postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
@@ -640,7 +665,7 @@ class TorchTitanXPUV04Engine(BaseEngine):
         if int(position_ids.max()) >= self._seq_len:
             raise ValueError(
                 f"a sequence position ({int(position_ids.max())}) exceeds the RoPE cache length {self._seq_len}; "
-                "set actor_rollout_ref.actor.torchtitan.max_seq_len (and the ref's) to at least prompt + response length"
+                "set actor_rollout_ref.actor.torchtitan.max_seq_len (and the ref's) to at least prompt + response"
             )
         pad_size = self._get_packed_pad_size(input_ids.size(-1))
         if pad_size:
@@ -666,6 +691,8 @@ class TorchTitanXPUV04Engine(BaseEngine):
 
     def model_forward_step(self, *, inputs, model_kwargs, labels, temperature, calculate_entropy):
         """Run the model; the LM head returns (log_probs [T], entropy [T] or None) for this rank's tokens."""
+        if isinstance(temperature, torch.Tensor) and temperature.numel() > 1:
+            raise NotImplementedError("per-sample temperature is not supported by the TorchTitan engine")
         self._log_prob_head.request = (labels.reshape(-1), temperature, calculate_entropy)
         try:
             return self.module[0](inputs, **model_kwargs)
@@ -693,7 +720,7 @@ class TorchTitanXPUV04Engine(BaseEngine):
         device_name = get_device_name()
         micro_batch = micro_batch.to(get_device_id())
         inputs, model_kwargs, output_args = self.prepare_model_inputs(micro_batch)
-        # no torch.autocast: torchtitan 0.4 linears reject it (inplace_wgrad_accum); FSDP mixed precision applies instead
+        # no torch.autocast: torchtitan 0.4 linears reject it (inplace_wgrad_accum); FSDP mixed precision applies
         with nullcontext():
             log_probs, entropy = self.model_forward_step(
                 inputs=inputs,
@@ -740,49 +767,70 @@ class TorchTitanXPUV04Engine(BaseEngine):
     # ---- offload / checkpoint ------------------------------------------------------------------------------
     def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True):
         super().to(device=device, model=model, optimizer=optimizer, grad=grad)
-        if self.engine_config.forward_only:
-            return
         device_name = get_device_name()
         assert device in (device_name, "cpu")
+        # TorchTitan's container keeps no state of its own; verl's offload helper has to see each inner optimizer
+        optimizers = self.optimizer.optimizers if optimizer and self.optimizer is not None else []
         if device == device_name:
             if model:
                 for m in self.module:
                     load_fsdp_model_to_gpu(m)
-            if optimizer and self.optimizer is not None:
-                load_fsdp_optimizer(self.optimizer, device)
+            for opt in optimizers:
+                load_fsdp_optimizer(opt, get_device_id())
         else:
             if model:
+                self._drop_checkpointer_cache()
                 for m in self.module:
                     offload_fsdp_model_to_cpu(m)
-            if optimizer and self.optimizer is not None:
-                offload_fsdp_optimizer(self.optimizer)
+            for opt in optimizers:
+                offload_fsdp_optimizer(opt)
+            if optimizers:
+                # the helper copies without blocking; finish the copies before anything reads or frees them
+                torch.xpu.synchronize()
+                torch.xpu.empty_cache()
+
+    def _drop_checkpointer_cache(self) -> None:
+        """Release the checkpointer's cached state dict, which would keep the device copy of offloaded weights alive.
+
+        ``ModelWrapper.state_dict()`` refills missing entries, so the next save rebuilds it.
+        """
+        model_state = self.checkpointer.states.get("model")
+        if model_state is not None and hasattr(model_state, "cached_state_dict"):
+            model_state.cached_state_dict = {}
 
     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None, **kwargs):
-        if self._is_offload_param:
-            for m in self.module:
-                load_fsdp_model_to_gpu(m)
-        self.checkpointer.folder = os.path.dirname(local_path)
-        if max_ckpt_to_keep is not None:
-            self.checkpointer.keep_latest_k = max_ckpt_to_keep
-        self.checkpointer.save(curr_step=global_step)
+        self.to(device=get_device_name(), model=self._is_offload_param, optimizer=self._is_offload_optimizer,
+                grad=self._is_offload_param)
+        folder = os.path.dirname(local_path)
+        self.checkpointer.folder = folder
+        if not self.checkpointer.save(curr_step=global_step):
+            raise RuntimeError(f"TorchTitan did not write the checkpoint for step {global_step} under {folder}")
         torch.distributed.barrier()
-        if self._is_offload_param:
-            for m in self.module:
-                offload_fsdp_model_to_cpu(m)
+        self._prune_checkpoints(os.path.join(folder, f"step-{global_step}"), max_ckpt_to_keep)
+        self.to(device="cpu", model=self._is_offload_param, optimizer=self._is_offload_optimizer,
+                grad=self._is_offload_param)
+
+    def _prune_checkpoints(self, new_path: str, max_ckpt_to_keep: Optional[int]) -> None:
+        """Delete this run's oldest checkpoints; TorchTitan prunes inside one folder and verl uses one per step."""
+        if new_path not in self._saved_checkpoints:
+            self._saved_checkpoints.append(new_path)
+        if not max_ckpt_to_keep or max_ckpt_to_keep <= 0:
+            return
+        stale = self._saved_checkpoints[:-max_ckpt_to_keep]
+        self._saved_checkpoints = self._saved_checkpoints[-max_ckpt_to_keep:]
+        if torch.distributed.get_rank() == 0:
+            for path in stale:
+                shutil.rmtree(path, ignore_errors=True)
 
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=True, **kwargs):
-        if self._is_offload_param:
-            for m in self.module:
-                load_fsdp_model_to_gpu(m)
+        self.to(device=get_device_name(), model=self._is_offload_param, optimizer=self._is_offload_optimizer,
+                grad=self._is_offload_param)
         self.checkpointer.folder = os.path.dirname(local_path)
         match = re.search(r"global_step_(\d+)", local_path)
         self.checkpointer.load(step=int(match.group(1)) if match else -1)
         torch.distributed.barrier()
-        if self._is_offload_param:
-            for m in self.module:
-                offload_fsdp_model_to_cpu(m)
-        if self._is_offload_optimizer:
-            offload_fsdp_optimizer(self.optimizer)
+        self.to(device="cpu", model=self._is_offload_param, optimizer=self._is_offload_optimizer,
+                grad=self._is_offload_param)
 
     # ---- weight export for rollout -------------------------------------------------------------------------
     def _to_hf_named_params(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -803,6 +851,8 @@ class TorchTitanXPUV04Engine(BaseEngine):
         if self._is_offload_param:
             for m in self.module:
                 offload_fsdp_model_to_cpu(m)
+        # to_hf names only the experts in this rank's shard, so gather each expert stack before converting it
+        experts = {name: params.pop(name) for name in list(params) if ".routed_experts." in name}
         dense = self._to_hf_named_params(params)
         params.clear()
         device = get_device_id()
@@ -813,6 +863,13 @@ class TorchTitanXPUV04Engine(BaseEngine):
                     yield name, param.to(device, non_blocking=True).full_tensor().to(torch.bfloat16, non_blocking=True)
                 else:
                     yield name, param
+            for name, stack in experts.items():  # one stack at a time: the gathered stack is the peak here
+                full = stack.to(device, non_blocking=True)
+                if isinstance(full, DTensor):
+                    full = full.full_tensor()
+                for hf_name, weight in self.engine.state_dict_adapter.to_hf({name: full.to(torch.bfloat16)}).items():
+                    yield hf_name, weight.clone()
+                del full
 
         return _gen(), None
 
@@ -834,9 +891,9 @@ class _EngineCtx(BaseEngineCtx):
 
     def __exit__(self, exc_type, exc_value, traceback):
         if self.mode == "eval":
-            if self.engine.engine_config.data_parallel_shard_size > 1:
-                for m in self.engine.module:
-                    _reshard_all_fsdp_modules(m)
+            # not only for data_parallel_shard_size > 1: FSDP also shards over the CP axis
+            for m in self.engine.module:
+                _reshard_all_fsdp_modules(m)
         elif self.zero_grad_on_exit or exc_type is not None:
             self.engine.optimizer_zero_grad()
         super().__exit__(exc_type, exc_value, traceback)

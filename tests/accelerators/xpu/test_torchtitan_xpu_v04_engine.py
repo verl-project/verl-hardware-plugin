@@ -14,7 +14,6 @@ pytest.importorskip("torchtitan.training_engine")
 pytest.importorskip("verl")
 
 from verl.workers.engine.base import EngineRegistry  # noqa: E402
-
 from verl_hardware_plugin.accelerators.xpu.engines import torchtitan_xpu_v04 as engine_mod  # noqa: E402
 
 
@@ -85,7 +84,7 @@ def _gather_vocab_worker(rank, world, init_file, out_queue):
     try:
         local = torch.full((3, 4), float(rank + 1), requires_grad=True)
         full = engine_mod._GatherVocab.apply(local, dist.group.WORLD)
-        # every rank's loss is identical (the loss is replicated across TP), so each rank's weights see grad 1 per element
+        # every rank's loss is identical (replicated across TP), so each rank's weights see grad 1 per element
         weights = torch.arange(full.numel(), dtype=torch.float32).reshape(full.shape)
         (full * weights).sum().backward()
         out_queue.put((rank, full.detach().tolist(), local.grad.tolist(), weights.tolist()))
@@ -239,3 +238,42 @@ def test_vocab_parallel_logprobs_match_full_vocab():
             p.join(timeout=60)
             assert p.exitcode == 0
     assert max(max(r) for r in results) < 1e-5
+
+
+def test_derive_model_tells_moe_from_dense():
+    sizes = dict(hidden_size=256, num_hidden_layers=8, vocab_size=2048)
+    dense = SimpleNamespace(model_type="qwen3", **sizes)
+    moe = SimpleNamespace(model_type="qwen3_moe", num_experts=64, **sizes)
+    assert engine_mod.derive_torchtitan_name_and_flavor(dense)[1] == "debugmodel"
+    assert engine_mod.derive_torchtitan_name_and_flavor(moe)[1] == "debugmodel_moe"
+
+
+def test_moe_aux_loss_is_disabled():
+    import importlib
+
+    from torchtitan.config.parallelism import ParallelismConfig
+
+    module = importlib.import_module("torchtitan.models.qwen3")
+    cfg = module.build_model_config("debugmodel_moe", parallelism=ParallelismConfig(), attn_backend="flex")
+    assert engine_mod._disable_moe_aux_loss(cfg) == 8
+    assert all(router.aux_loss is None for router in engine_mod._moe_router_configs(cfg))
+
+
+def test_prune_keeps_only_the_newest_checkpoints(tmp_path, monkeypatch):
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda *a, **k: 0)
+    engine = object.__new__(engine_mod.TorchTitanXPUV04Engine)
+    engine._saved_checkpoints = []
+    paths = [tmp_path / f"global_step_{i}" / f"step-{i}" for i in (1, 2, 3)]
+    for path in paths:
+        path.mkdir(parents=True)
+        engine._prune_checkpoints(str(path), 2)
+    assert [path.exists() for path in paths] == [False, True, True]
+
+
+def test_save_raises_when_nothing_was_written():
+    engine = object.__new__(engine_mod.TorchTitanXPUV04Engine)
+    engine._is_offload_param = engine._is_offload_optimizer = False
+    engine.to = lambda **kwargs: None
+    engine.checkpointer = SimpleNamespace(folder=None, save=lambda curr_step: False)
+    with pytest.raises(RuntimeError, match="did not write the checkpoint for step 7"):
+        engine.save_checkpoint("/tmp/global_step_7/actor", global_step=7)
