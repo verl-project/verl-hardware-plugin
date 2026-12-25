@@ -490,6 +490,10 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
             assert self._host_staging is not None
             t_d2h = await asyncio.to_thread(self._host_staging.stage, [t for _, t in valid_weights])
             cuda_metrics = {HOST_STAGED_METRIC: 1.0, TRAINER_D2H_METRIC: t_d2h}
+            if self._stage_d2h and rebound:
+                # Host staging buffers already hold the weights and GPU buffers are not bound to tpu-sync, so
+                # the driver can finish the H2H transfer and rollout install in the background (return_after_d2h).
+                cuda_metrics[STAGED_D2H_METRIC] = 1.0
             if self._effective_receive_into_vllm:
                 cuda_metrics[RECEIVE_INTO_VLLM_METRIC] = 1.0
             if self.verify_parity:
@@ -1096,6 +1100,7 @@ async def update_tpu_sync_weights(manager: Any, global_steps: Optional[int] = No
         dst_units,
         staged=staged or host_staged,
         host_staged=host_staged,
+        in_background=staged,
         receive_into_vllm=receive_into_vllm,
         t_sync_wall=t_sync_wall,
         t_total_start=t_total_start,
@@ -1370,6 +1375,7 @@ async def _finish_tpu_sync(
     *,
     staged: bool,
     host_staged: bool = False,
+    in_background: bool = False,
     receive_into_vllm: bool,
     t_sync_wall: float,
     t_total_start: float,
@@ -1556,7 +1562,7 @@ async def _finish_tpu_sync(
 
     logger.info(
         f"[TPU-SYNC TELEMETRY | Orchestrator] Step {global_steps} Completed in {t_total:.4f}s"
-        f"{' (in the background after the trainer D2H)' if staged and not host_staged else ''}:\n"
+        f"{' (in the background after the trainer D2H)' if in_background else ''}:\n"
         f"  * Trainer Init           : {t_init_trainer:.4f}s\n"
         f"  * Sampler Init           : {t_init_sampler:.4f}s\n"
         f"  * Barrier Check          : {t_barrier:.4f}s\n"
