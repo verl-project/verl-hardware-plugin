@@ -4,7 +4,7 @@
 """verl hardware plugin - Multi-chip platform and engine support.
 
 This package registers hardware platforms (MetaX, XPU, MLU, Enflame GCU,
-Biren SUPA) and their corresponding training engines with verl's
+Biren SUPA, Zhenwu PPU) and their corresponding training engines with verl's
 plugin system, and components for platforms built into verl (AMD ROCm).
 
 Discovered automatically via setuptools entry_points (verl.plugins group).
@@ -28,6 +28,7 @@ BACKEND_MODULES = (
     "verl_hardware_plugin.accelerators.tpu",
     "verl_hardware_plugin.accelerators.neuron",
     "verl_hardware_plugin.accelerators.supa",
+    "verl_hardware_plugin.accelerators.ppu",
     "verl_hardware_plugin.accelerators.rocm",
 )
 
