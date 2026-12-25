@@ -106,6 +106,9 @@ MLU 支持 Megatron 和 Megatron-Bridge，且已经预安装在 cambricon_releas
 | `actor_rollout_ref.actor.megatron.override_transformer_config.use_flash_attn` |是否使用Flash Attention，默认值为true|
 | `actor_rollout_ref.actor.megatron.override_transformer_config.num_layers_in_first_pipeline_stage` |第一个pipeline stage 的层数，默认值为none|
 | `actor_rollout_ref.actor.megatron.override_transformer_config.num_layers_in_last_pipeline_stage` |最后一个pipeline stage 的层数，默认值为none|
+| `engine.override_transformer_config.enable_thd_padding_to_max_len` | 设为 `True` 时，SFT 按每卡预算 `engine.max_token_len_per_gpu` 补齐 THD 序列，减少形状变化。需开启 `engine.use_remove_padding`，关闭动态 CP 和桶补齐。 |
+| `engine.override_transformer_config.overlap_moe_expert_parallel_comm` | 设为 `True` 时开启 EP overlap，让专家间通信与计算重叠。适用于 TP=PP=CP=1、EP>1 的 MoE 纯文本 SFT。 |
+
 
 更多参数配置参考 [verl megatron config](https://github.com/verl-project/verl/blob/main/verl/trainer/config/engine/megatron.yaml)
 
