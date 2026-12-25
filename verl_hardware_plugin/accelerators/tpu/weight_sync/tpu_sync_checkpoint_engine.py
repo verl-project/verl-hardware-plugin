@@ -48,7 +48,10 @@ from verl_hardware_plugin.accelerators.tpu.device_api import tpu_synchronize
 from verl_hardware_plugin.accelerators.tpu.engines.weight_export import TrainerWeights
 from verl_hardware_plugin.accelerators.tpu.options import TPU_SYNC_DEFAULT_PARALLELISM, get_tpu_sync_options
 from verl_hardware_plugin.accelerators.tpu.profilers import timeline
-from verl_hardware_plugin.accelerators.tpu.rollout.keep_kv_errors import KeepKVUnsupportedError
+from verl_hardware_plugin.accelerators.tpu.rollout.keep_kv_errors import (
+    KeepKVUnsupportedError,
+    prefix_cache_salting_enabled,
+)
 from verl_hardware_plugin.accelerators.tpu.weight_sync import gpu_trainer, tpu_sync_api
 from verl_hardware_plugin.accelerators.tpu.weight_sync.rollout_replicas import (
     refresh_rollout_replicas,
@@ -1184,7 +1187,8 @@ def _effective_prefix_caching(config: Any) -> bool:
 
 
 def _salted(config: Any) -> bool:
-    return getattr(config, "external_kv_cache_invalidation", "reset") == "salt"
+    """Whether rollout requests carry a weight-version ``cache_salt``."""
+    return prefix_cache_salting_enabled(config)
 
 
 _ROLLOUT_CONFIGS_ATTR = "_tpu_sync_rollout_configs"
@@ -1251,22 +1255,22 @@ def _salt_mode(manager: Any) -> bool:
 async def _check_salt_and_keep_kv(manager: Any, options: Any, global_steps: Optional[int]) -> None:
     """Refuses configurations under which the rollout would serve KV computed by older weights.
 
-    * ``external_kv_cache_invalidation="salt"`` keys requests by ``global_steps``, so every weight update needs
-      one (as verl's ``CheckpointEngineManager.update_weights`` requires).
-    * ``keep_kv_across_sync`` does not clear the prefix cache. Under the default ``"reset"``, verl salts no request
-      and relies on clearing the cache at every weight update instead, so requests started after a sync would reuse
-      prefix KV that older weights computed (hot prefixes such as a shared system prompt are rarely evicted).
-      ``"salt"`` isolates the old blocks: the kept requests keep their own KV, and new requests miss the old
-      prefixes.
+    * Prefix-cache salting (``prefix_cache_salt.enable=True`` or ``external_kv_cache_invalidation="salt"``) keys
+      requests by ``global_steps``, so every weight update needs one (as verl's
+      ``CheckpointEngineManager.update_weights`` requires).
+    * ``keep_kv_across_sync`` does not clear the prefix cache. Without salting, verl relies on clearing the cache at
+      every weight update instead, so requests started after a sync would reuse prefix KV that older weights computed
+      (hot prefixes such as a shared system prompt are rarely evicted). Salting isolates the old blocks: the kept
+      requests keep their own KV, and new requests miss the old prefixes.
 
     Raises:
-        ValueError: ``global_steps`` is None under ``"salt"``, ``keep_kv_across_sync`` is on while a replica
-            serves with prefix caching and ``external_kv_cache_invalidation`` is not ``"salt"``, or the rollout
-            config cannot be read (``_rollout_configs``).
+        ValueError: ``global_steps`` is None while prefix-cache salting is enabled, ``keep_kv_across_sync`` is on
+            while a replica serves with prefix caching and salting is disabled, or the rollout config cannot be read
+            (``_rollout_configs``).
     """
     configs = await _rollout_configs(manager, require_every_config=bool(options.keep_kv_across_sync))
     if global_steps is None and any(_salted(config) for config in configs):
-        raise ValueError("external_kv_cache_invalidation='salt' requires global_steps on every weight update")
+        raise ValueError("prefix cache salting requires global_steps on every weight update")
     if not options.keep_kv_across_sync:
         return
     for config in configs:
@@ -1274,9 +1278,10 @@ async def _check_salt_and_keep_kv(manager: Any, options: Any, global_steps: Opti
             continue
         raise ValueError(
             "tpu-sync keep_kv_across_sync keeps the prefix cache across weight syncs, so it needs "
-            "actor_rollout_ref.rollout.external_kv_cache_invalidation=salt when prefix caching is on; otherwise "
-            "requests started after a sync reuse prefix KV computed by older weights. Set the salt, or turn "
-            "prefix caching off."
+            "actor_rollout_ref.rollout.prefix_cache_salt.enable=true (or "
+            "actor_rollout_ref.rollout.external_kv_cache_invalidation=salt on older verl) when prefix caching is on; "
+            "otherwise requests started after a sync reuse prefix KV computed by older weights. Enable prefix-cache "
+            "salting, or turn prefix caching off."
         )
 
 
@@ -1697,10 +1702,10 @@ async def _drop_replicas(manager: Any, failed: list[tuple[int, Any, BaseExceptio
                 unrouted.difference_update(pool_addresses)
         except Exception as e:
             if _salt_mode(manager):
-                # A dropped replica keeps its old weights; under "salt" it must not keep receiving requests.
+                # A dropped replica keeps its old weights; with salting active it must not keep receiving requests.
                 raise RuntimeError(
                     f"[TPU-SYNC] Step {global_steps}: could not remove dropped replicas {pool_addresses} from the "
-                    f"rollout pool's load balancer under external_kv_cache_invalidation='salt': {e}"
+                    f"rollout pool's load balancer while prefix-cache salting is enabled: {e}"
                 ) from e
             logger.warning(f"[TPU-SYNC] Failed to remove {pool_addresses} from the rollout load balancer: {e}")
     for addresses, balancer in _rollout_load_balancers():
@@ -1712,10 +1717,10 @@ async def _drop_replicas(manager: Any, failed: list[tuple[int, Any, BaseExceptio
             await asyncio.wait_for(balancer.remove_servers.remote(gone), timeout=60)
         except Exception as e:
             if _salt_mode(manager):
-                # A dropped replica keeps its old weights; under "salt" it must not keep receiving requests.
+                # A dropped replica keeps its old weights; with salting active it must not keep receiving requests.
                 raise RuntimeError(
                     f"[TPU-SYNC] Step {global_steps}: could not remove dropped replicas {gone} from the rollout "
-                    f"load balancer under external_kv_cache_invalidation='salt': {e}"
+                    f"load balancer while prefix-cache salting is enabled: {e}"
                 ) from e
             logger.warning(f"[TPU-SYNC] Failed to remove {gone} from the rollout load balancer: {e}")
     if len(dead) >= len(rollout_replicas(manager)):
@@ -1729,7 +1734,7 @@ async def _drop_replicas(manager: Any, failed: list[tuple[int, Any, BaseExceptio
         # confirms that the dropped replicas (still on their old weights) stopped receiving requests.
         raise RuntimeError(
             f"[TPU-SYNC] Step {global_steps}: dropped replicas {sorted(unrouted)} were not found in any rollout load "
-            "balancer; under external_kv_cache_invalidation='salt' they must leave request routing"
+            "balancer; while prefix-cache salting is enabled they must leave request routing"
         )
 
 

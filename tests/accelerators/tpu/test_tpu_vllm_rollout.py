@@ -194,11 +194,14 @@ class _FakeEngine:
         self.pauses.append({**kwargs, "clear_cache": clear_cache})
 
 
-def _keep_kv_server(tpu_vllm, engine=None, node_rank=0, admitting=0, invalidation="reset"):
+def _keep_kv_server(tpu_vllm, engine=None, node_rank=0, admitting=0, invalidation="reset", prefix_cache_salt=None):
     """A ``TPUvLLMHttpServer`` with verl's submission-gate state, as ``vLLMHttpServer.__init__`` sets it."""
     server = tpu_vllm.TPUvLLMHttpServer()
     server.node_rank, server.engine = node_rank, engine
-    server.config = SimpleNamespace(external_kv_cache_invalidation=invalidation)
+    server.config = SimpleNamespace(
+        external_kv_cache_invalidation=invalidation,
+        prefix_cache_salt=prefix_cache_salt,
+    )
     server._submission_paused, server._rejecting, server._admitting = False, False, admitting
     server._resume_event = asyncio.Event()
     server._resume_event.set()
@@ -309,15 +312,56 @@ def test_server_pause_generation_keep_kv_needs_the_submission_gate(tpu_vllm):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("invalidation", ["salt", "reset"])
-def test_server_pause_generation_keep_kv_gate_timeout(tpu_vllm, monkeypatch, invalidation):
-    """A straggler that never lands: under "salt" it would run on the new weights with the old salt, so the pause
-    refuses; under "reset" (no salt) it proceeds as abort_all_requests does."""
+def _ensure_verl_salt_predicate(monkeypatch):
+    """Use verl's real prefix_cache_salting_enabled when installed; otherwise stub it for pre-verl#9230 CI."""
+    try:
+        from verl.workers.rollout.replica import prefix_cache_salting_enabled as _real  # noqa: F401
+
+        return
+    except ImportError:
+        pass
+
+    def _stub(config):
+        if getattr(config, "external_kv_cache_invalidation", "reset") == "salt":
+            return True
+        salt_cfg = getattr(config, "prefix_cache_salt", None)
+        if salt_cfg is None:
+            return False
+        return bool(salt_cfg.get("enable", False) if hasattr(salt_cfg, "get") else getattr(salt_cfg, "enable", False))
+
+    fake_replica = ModuleType("verl.workers.rollout.replica")
+    fake_replica.prefix_cache_salting_enabled = _stub  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "verl.workers.rollout.replica", fake_replica)
+
+
+@pytest.mark.parametrize(
+    "invalidation,prefix_cache_salt,expect_timeout",
+    [
+        ("salt", None, True),
+        ("reset", None, False),
+        ("reset", SimpleNamespace(enable=True, carried_max_age=3), True),
+        ("reset", {"enable": True, "carried_max_age": 3}, True),
+        ("reset", SimpleNamespace(enable=False, carried_max_age=0), False),
+    ],
+)
+def test_server_pause_generation_keep_kv_gate_timeout(
+    tpu_vllm, monkeypatch, invalidation, prefix_cache_salt, expect_timeout
+):
+    """A straggler that never lands: with salting enabled (either legacy ``salt`` or ``prefix_cache_salt.enable``)
+    it would run on the new weights with the old salt, so the pause refuses; without salting it proceeds."""
+    if prefix_cache_salt is not None:
+        _ensure_verl_salt_predicate(monkeypatch)
     monkeypatch.setattr(tpu_vllm, "_GATE_BARRIER_TIMEOUT_S", 0.05, raising=False)
 
     async def run():
-        server = _keep_kv_server(tpu_vllm, _FakeEngine(), admitting=1, invalidation=invalidation)
-        if invalidation == "salt":
+        server = _keep_kv_server(
+            tpu_vllm,
+            _FakeEngine(),
+            admitting=1,
+            invalidation=invalidation,
+            prefix_cache_salt=prefix_cache_salt,
+        )
+        if expect_timeout:
             with pytest.raises(tpu_vllm.SubmissionGateTimeoutError, match="gate barrier timed out"):
                 await server.pause_generation_keep_kv()
             assert server.engine.pauses == []
@@ -326,6 +370,46 @@ def test_server_pause_generation_keep_kv_gate_timeout(tpu_vllm, monkeypatch, inv
         else:
             await server.pause_generation_keep_kv()
             assert server.engine.pauses == [{"mode": "keep", "clear_cache": False}]
+
+    asyncio.run(run())
+
+
+def test_server_pause_generation_keep_kv_uses_verl_prefix_cache_salting_enabled(tpu_vllm, monkeypatch):
+    """Delegates to verl.workers.rollout.replica.prefix_cache_salting_enabled when available, and fails closed to
+    legacy external_kv_cache_invalidation=='salt' only when an older verl lacks the predicate."""
+    called_with = []
+    fake_replica = ModuleType("verl.workers.rollout.replica")
+
+    def fake_enabled(config):
+        called_with.append(config)
+        return True
+
+    fake_replica.prefix_cache_salting_enabled = fake_enabled  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "verl.workers.rollout.replica", fake_replica)
+    monkeypatch.setattr(tpu_vllm, "_GATE_BARRIER_TIMEOUT_S", 0.05, raising=False)
+
+    async def run():
+        server = _keep_kv_server(tpu_vllm, _FakeEngine(), admitting=1, invalidation="reset")
+        with pytest.raises(tpu_vllm.SubmissionGateTimeoutError, match="gate barrier timed out"):
+            await server.pause_generation_keep_kv()
+        assert called_with == [server.config]
+
+        # Older verl without prefix_cache_salting_enabled: legacy "salt" still raises, while
+        # prefix_cache_salt.enable fails closed (treated as unsalted).
+        monkeypatch.setitem(sys.modules, "verl.workers.rollout.replica", ModuleType("verl.workers.rollout.replica"))
+        legacy_server = _keep_kv_server(tpu_vllm, _FakeEngine(), admitting=1, invalidation="salt")
+        with pytest.raises(tpu_vllm.SubmissionGateTimeoutError, match="gate barrier timed out"):
+            await legacy_server.pause_generation_keep_kv()
+
+        unsalted_on_old_verl = _keep_kv_server(
+            tpu_vllm,
+            _FakeEngine(),
+            admitting=1,
+            invalidation="reset",
+            prefix_cache_salt=SimpleNamespace(enable=True, carried_max_age=3),
+        )
+        await unsalted_on_old_verl.pause_generation_keep_kv()
+        assert unsalted_on_old_verl.engine.pauses == [{"mode": "keep", "clear_cache": False}]
 
     asyncio.run(run())
 

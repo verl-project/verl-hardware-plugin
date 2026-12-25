@@ -49,6 +49,7 @@ from verl_hardware_plugin.accelerators.tpu.profilers.tpu_vllm_timeline import vL
 from verl_hardware_plugin.accelerators.tpu.rollout.keep_kv_errors import (
     KeepKVUnsupportedError,
     SubmissionGateTimeoutError,
+    prefix_cache_salting_enabled,
 )
 from verl_hardware_plugin.accelerators.tpu.rollout.tpu_vllm_patches import (
     SUBHOST_ENGINE_ID_ENV,
@@ -327,8 +328,9 @@ class TPUvLLMHttpServer(vLLMServerTimelineMixin, vLLMHttpServer):
         Raises:
             KeepKVUnsupportedError: vLLM's ``pause_generation`` takes no ``mode`` (vLLM older than 0.32), or this
                 verl has no submission gate. The caller may abort instead.
-            SubmissionGateTimeoutError: with ``external_kv_cache_invalidation="salt"``, an admission did not land
-                before the gate timeout. The weight update must not proceed.
+            SubmissionGateTimeoutError: with prefix-cache salting enabled (``prefix_cache_salt.enable=True`` or
+                ``external_kv_cache_invalidation="salt"``), an admission did not land before the gate timeout. The
+                weight update must not proceed.
         """
         # Only node rank 0 owns AsyncLLM and serves generate (see vLLMHttpServer.abort_all_requests).
         if self.node_rank != 0:
@@ -375,8 +377,9 @@ class TPUvLLMHttpServer(vLLMServerTimelineMixin, vLLMHttpServer):
         """Closes verl's submission gate and waits for in-flight admissions, as ``abort_all_requests`` does.
 
         New requests park in ``_park_until_admitted`` until ``open_submission_gate`` (run by
-        ``resume_generation``). Under ``external_kv_cache_invalidation="salt"`` a straggler would run on the new
-        weights under the old salt, so a timeout raises; otherwise it logs and proceeds.
+        ``resume_generation``). When prefix-cache salting is enabled (``prefix_cache_salt.enable=True`` or
+        ``external_kv_cache_invalidation="salt"``), a straggler would run on the new weights under the old salt, so a
+        timeout raises; otherwise it logs and proceeds.
         """
         self._submission_paused = True
         self._rejecting = False
@@ -384,7 +387,7 @@ class TPUvLLMHttpServer(vLLMServerTimelineMixin, vLLMHttpServer):
         deadline = time.monotonic() + _GATE_BARRIER_TIMEOUT_S
         while self._admitting > 0:
             if time.monotonic() > deadline:
-                if getattr(self.config, "external_kv_cache_invalidation", "reset") == "salt":
+                if prefix_cache_salting_enabled(self.config):
                     raise SubmissionGateTimeoutError(
                         f"Submission gate barrier timed out with {self._admitting} admission(s) in flight"
                     )
