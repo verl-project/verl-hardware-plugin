@@ -23,6 +23,9 @@ def register():
     install_ray_resource_compatibility()
     install_separate_async_logging_compatibility()
     install_worker_setup()
+    from .profilers import install_training_profiler
+
+    install_training_profiler()
     if process_role() == "trainer":
         ensure_neuron()
         importlib.import_module(__package__ + ".engines.torchtitan_neuron")
