@@ -9,14 +9,16 @@ import os
 import time
 from contextlib import contextmanager
 from datetime import timedelta
+from functools import lru_cache
 
 import torch
 
 from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegistry
 
 from ..runtime import physical_core
-from .nixl_transport import NixlEndpoint, NixlTopology, control_store, synchronize
-from .streaming import iter_weight_buckets, validate_box_coverage
+from .device_buckets import ALL_REDUCE_TILE_BYTES, DeviceBucketLayout, local_parameters, mesh_axis_groups
+from .nixl_transport import NixlEndpoint, NixlTopology, control_store
+from .streaming import validate_box_coverage
 from .weight_layout import pack_box, plan_box, plan_buckets, slot_numel_for
 
 logger = logging.getLogger(__name__)
@@ -35,9 +37,32 @@ def receiver_failures(peers, key):
         ) from error
 
 
+@lru_cache(maxsize=1)
+def _compiled_word_cast():
+    def cast(words, dtype):
+        return words.to(dtype)
+
+    return torch.compile(cast, backend="neuron", fullgraph=True)
+
+
+def _reduce_bucket(buffer, groups):
+    if not groups:
+        return
+    # INT16 collectives in the pinned runtime stage through host memory.
+    # Signed BF16 words fit exactly in the native INT32 sum. Bitcast outside
+    # the compiled conversions so Neuron preserves negative zero and NaN payloads.
+    cast = _compiled_word_cast()
+    for tile in buffer.split(ALL_REDUCE_TILE_BYTES // 4):
+        source = tile.clone() if tile.storage_offset() else tile
+        words = cast(source.view(torch.int16), torch.int32)
+        for group in groups:
+            torch.distributed.all_reduce(words, group=group)
+        tile.copy_(cast(words, torch.int16).view(torch.bfloat16))
+
+
 @CheckpointEngineRegistry.register("neuron_nixl")
 class NeuronNixlCheckpointEngine(CheckpointEngine):
-    def __init__(self, bucket_size, is_master=False, timeout_s=300, verify_weights=True, **kwargs):
+    def __init__(self, bucket_size, is_master=False, timeout_s=300, **kwargs):
         from ..engines.torchtitan_neuron import actor_engine
 
         self.engine = actor_engine()
@@ -45,36 +70,29 @@ class NeuronNixlCheckpointEngine(CheckpointEngine):
             raise ValueError("neuron_nixl requires real Trainium trainer tensors, not a CPU/Gloo fallback")
         self.bucket_size = int(bucket_size)
         self.timeout_s = float(timeout_s)
-        self.verify_weights = bool(verify_weights)
         self.connected = False
-        self.schedule = self.engine.weight_sync_metadata()
         self.rank = torch.distributed.get_rank()
         self.world_size = torch.distributed.get_world_size()
         self.device = self.engine.trainer.device
         self.core = physical_core(os.environ["NEURON_RT_VISIBLE_CORES"], int(os.environ.get("LOCAL_RANK", "0")))
-        self.endpoints, self.inventories = {}, {}
+        self.endpoints, self.plans = {}, {}
         self.export_group = torch.distributed.new_group(backend="gloo", timeout=timedelta(seconds=self.timeout_s))
+        self.device_groups = mesh_axis_groups(self.engine.parallel_dims)
+        if self.engine.lora is not None:
+            # LoRA exports full host adapters by HF name; the live-shard layout covers base weights only.
+            self.layout = None
+            adapters, _ = self.engine.get_per_tensor_param()
+            self.schedule = [(name, tuple(value.shape), "bfloat16") for name, value in adapters]
+            self.buckets = plan_buckets(self.schedule, bucket_bytes=self.bucket_size)
+        else:
+            self.layout = DeviceBucketLayout.from_engine(self.engine, self.bucket_size, self.export_group)
+            self.schedule = self.layout.schedule
+            self.buckets = self.layout.buckets
 
     def prepare(self):
         import ray
 
         metadata = {"role": "actor", "schedule": self.schedule, "bucket_size": self.bucket_size}
-        checksums = {}
-        if self.verify_weights:
-            from torch.distributed.tensor import DTensor
-
-            parameters = self.engine.hf_parameters()
-            for name in (
-                "model.norm.weight",
-                "model.layers.0.input_layernorm.weight",
-                "model.layers.0.post_attention_layernorm.weight",
-            ):
-                parameter = parameters[name]
-                if isinstance(parameter, DTensor):
-                    parameter = parameter.full_tensor()
-                host = parameter.detach().to(torch.bfloat16).to("cpu").to(torch.float64)
-                checksums[name] = [host.sum().item(), host.abs().sum().item()]
-        metadata["checksums"] = checksums
         if self.rank == 0:
             host = ray.util.get_node_ip_address()
             if getattr(self, "master_store", None) is None:
@@ -122,7 +140,6 @@ class NeuronNixlCheckpointEngine(CheckpointEngine):
             "schedule": [master["schedule"]] * rollout_world_size,
             "bucket_bytes": [master["bucket_size"]] * rollout_world_size,
             "replica_index": list(range(rollout_world_size)),
-            "checksums": [master["checksums"]] * rollout_world_size,
         }
         return actor_args, rollout_args
 
@@ -135,49 +152,44 @@ class NeuronNixlCheckpointEngine(CheckpointEngine):
         self.spec, self.receivers, self.peers = spec, receivers, peers
         store = getattr(self, "master_store", None) if self.rank == 0 else None
         self.store = store if store is not None else control_store(spec, master=self.rank == 0)
+        shapes = {name: shape for name, shape, dtype in self.schedule}
         for replica, rank in receivers:
             prefix = f"replica-{replica}-tp-{rank}"
             endpoint = NixlEndpoint(self.store, prefix, self.device, self.core, sender=True, timeout_s=spec.timeout_s)
             self.endpoints[replica, rank] = endpoint
             with receiver_failures(peers, (replica, rank)):
                 inventory = json.loads(endpoint.store.get("inventory"))
-            self.inventories[replica, rank] = {name: tuple(shape) for name, shape in inventory.items()}
+            inventory = {name: tuple(shape) for name, shape in inventory.items()}
+            plans = [plan_box(bucket, shapes, inventory, rank, spec.rollout_tp) for bucket in self.buckets]
+            validate_box_coverage(plans, inventory)
+            self.plans[replica, rank] = plans
         self.connected = True
 
     async def send_weights(self, weights, global_steps=None):
         if not self.connected:
             raise RuntimeError("Connect both NIXL pools before sending weights")
         started = time.monotonic()
-        buckets = plan_buckets(self.schedule, bucket_bytes=self.bucket_size)
-        shapes = {name: shape for name, shape, dtype in self.schedule}
-        plans = {}
+        if self.layout is None:
+            self._send_adapters(weights)
+            return {"timing_s/neuron_nixl/send": time.monotonic() - started} if self.rank == 0 else {}
+        buckets = self.layout.buckets
+        local = local_parameters(weights, self.device)
         for key, endpoint in self.endpoints.items():
-            plans[key] = [
-                plan_box(bucket, shapes, self.inventories[key], key[1], self.spec.rollout_tp) for bucket in buckets
-            ]
-            validate_box_coverage(plans[key], self.inventories[key])
             with receiver_failures(self.peers, key):
-                endpoint.register(slot_numel_for(plans[key]))
-        torch.distributed.barrier(group=self.export_group)
-        for index, buffer in enumerate(iter_weight_buckets(weights, buckets, self.device)):
-            if self.rank == 0:
-                logger.info("neuron_nixl completing export bucket %d/%d", index + 1, len(buckets))
-            synchronize()
-            torch.distributed.barrier(group=self.export_group)
+                endpoint.register(slot_numel_for(self.plans[key]))
+        buffer = torch.empty(buckets[0].buf_numel, dtype=torch.bfloat16, device=self.device)
+        for index, bucket in enumerate(buckets):
+            buffer.zero_()
+            for copy in self.layout.copies[index]:
+                copy.copy(buffer, local[copy.source])
+            _reduce_bucket(buffer, self.device_groups)
             for key, endpoint in self.endpoints.items():
-                plan = plans[key][index]
+                plan = self.plans[key][index]
                 if plan.numel:
-                    pack_box(endpoint.buffer, buffer, buckets[index], plan)
+                    pack_box(endpoint.buffer, buffer, bucket, plan)
                     with receiver_failures(self.peers, key):
-                        endpoint.push(plan.numel)
-            torch.distributed.barrier(group=self.export_group)
-            if self.rank == 0:
-                logger.info(
-                    "neuron_nixl delivered bucket %d/%d to all %d receivers",
-                    index + 1,
-                    len(buckets),
-                    self.spec.replicas * self.spec.rollout_tp,
-                )
+                        endpoint.push(plan.numel)  # waits for this receiver to apply the slot
+        torch.distributed.barrier(group=self.export_group)
         logger.info(
             "neuron_nixl rank %d exported %d HF buckets at policy step %s for %d TP receivers",
             self.rank,
@@ -186,6 +198,28 @@ class NeuronNixlCheckpointEngine(CheckpointEngine):
             len(self.endpoints),
         )
         return {"timing_s/neuron_nixl/send": time.monotonic() - started} if self.rank == 0 else {}
+
+    def _send_adapters(self, weights):
+        """Pack host adapters per receiver and copy whole slots to the device: no offset copies on Neuron."""
+        adapters = dict(weights)
+        for key, endpoint in self.endpoints.items():
+            with receiver_failures(self.peers, key):
+                endpoint.register(slot_numel_for(self.plans[key]))
+        for index, bucket in enumerate(self.buckets):
+            buffer = torch.zeros(bucket.buf_numel, dtype=torch.bfloat16)
+            for entry in bucket.entries:
+                source = adapters[entry.name].reshape(-1)[entry.param_offset : entry.param_offset + entry.numel]
+                buffer[entry.offset : entry.offset + entry.numel].copy_(source)
+            for key, endpoint in self.endpoints.items():
+                plan = self.plans[key][index]
+                if plan.numel:
+                    slot = torch.zeros(endpoint.buffer.numel(), dtype=torch.bfloat16)
+                    pack_box(slot, buffer, bucket, plan)
+                    endpoint.buffer.copy_(slot)
+                    with receiver_failures(self.peers, key):
+                        endpoint.push(plan.numel)
+        torch.distributed.barrier(group=self.export_group)
+        logger.info("neuron_nixl rank %d exported %d adapter buckets", self.rank, len(self.buckets))
 
     async def receive_weights(self, global_steps=None):
         raise RuntimeError("NIXL receivers run inside native vLLM workers")

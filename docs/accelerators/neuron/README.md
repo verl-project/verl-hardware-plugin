@@ -318,6 +318,10 @@ replica that spans hosts are outside the supported configuration. Running the
 trainer and the rollout replicas on separate hosts is experimental; see
 [Run the trainer and rollout on separate hosts](#run-the-trainer-and-rollout-on-separate-hosts-experimental).
 
+The `neuron_nixl` sender assembles BF16 buckets from live TorchTitan shards on
+Trainium. `update_weights_bucket_megabytes` controls the bucket size. Remove
+`weight_sync_cpu_gather_threshold_bytes` from existing job overrides.
+
 We use CPU sampling because vLLM-Neuron's current on-device sampler limits
 sampling to at most 256 candidates, even with `top_k: -1`.
 

@@ -182,7 +182,6 @@ def actor_metadata():
         "host": "localhost",
         "port": 12345,
         "timeout_s": 30,
-        "checksums": {},
     }
 
 
@@ -209,34 +208,10 @@ def test_nixl_topology_is_local_and_assigns_every_replica(checkpoint_engine):
         checkpoint_engine.NeuronNixlCheckpointEngine.build_topology(2, 2, metadata)
 
 
-def test_export_ranks_cannot_advance_past_sender(checkpoint_engine, monkeypatch):
-    events = []
-    group = object()
-    monkeypatch.setattr(checkpoint_engine, "plan_buckets", lambda *args, **kwargs: [object(), object()])
-
-    def buffers(*args):
-        for index in range(2):
-            events.append(f"export-{index}")
-            yield torch.ones(4)
-
-    monkeypatch.setattr(checkpoint_engine, "iter_weight_buckets", buffers)
-    monkeypatch.setattr(checkpoint_engine, "synchronize", lambda: events.append("sync"))
-
-    def barrier(*, group):
-        assert group is instance.export_group
-        events.append("barrier")
-
-    monkeypatch.setattr(torch.distributed, "barrier", barrier)
-    instance = SimpleNamespace(
-        connected=True, schedule=[], bucket_size=8, endpoints={}, export_group=group, device="cpu", rank=1
-    )
-    asyncio.run(checkpoint_engine.NeuronNixlCheckpointEngine.send_weights(instance, []))
-    assert events == ["barrier", "export-0", "sync", "barrier", "barrier", "export-1", "sync", "barrier", "barrier"]
-
-
 @pytest.mark.parametrize("tp_rank", range(4))
 def test_sync_transfers_only_resident_weights_and_skips_empty_buckets(checkpoint_engine, monkeypatch, tp_rank):
-    monkeypatch.setattr(checkpoint_engine, "synchronize", lambda: None)
+    from verl_hardware_plugin.accelerators.neuron.weight_sync.device_buckets import DeviceBucketLayout, describe
+
     monkeypatch.setattr(torch.distributed, "barrier", lambda **kwargs: None)
     weights = {
         "linear.weight": torch.arange(48, dtype=torch.bfloat16).reshape(12, 4),
@@ -274,16 +249,25 @@ def test_sync_transfers_only_resident_weights_and_skips_empty_buckets(checkpoint
     sender.push = push
     receiver.register = lambda numel: register(receiver, numel)
     receiver.receive = receive
+    hf = SimpleNamespace(tie_word_embeddings=False)
+    layout = DeviceBucketLayout(
+        [{name: describe(value) for name, value in weights.items()}],
+        0,
+        hf,
+        {name: name for name in weights},
+        bucket_bytes=32,
+    )
+    shapes = dict((name, shape) for name, shape, dtype in schedule)
+    plans = [checkpoint_engine.plan_box(bucket, shapes, inventory, tp_rank, 4) for bucket in layout.buckets]
     engine = SimpleNamespace(
         connected=True,
-        schedule=schedule,
-        bucket_size=32,
+        layout=layout,
         endpoints={(0, tp_rank): sender},
-        inventories={(0, tp_rank): inventory},
+        plans={(0, tp_rank): plans},
+        device_groups=[],
         peers={0: "10.0.0.2"},
-        spec=SimpleNamespace(rollout_tp=4),
         export_group=object(),
-        device="cpu",
+        device=torch.device("cpu"),
         rank=1,
     )
     worker = SimpleNamespace(
@@ -291,12 +275,12 @@ def test_sync_transfers_only_resident_weights_and_skips_empty_buckets(checkpoint
             endpoint=receiver, inventory=inventory, tensors=tensors, rank=tp_rank, size=4, merge=None
         )
     )
-    bucket_count = len(checkpoint_engine.plan_buckets(schedule, bucket_bytes=32))
+    bucket_count = len(layout.buckets)
     for step in range(2):
         updated = {name: tensor + 100 * step for name, tensor in weights.items()}
         sizes.clear()
         asyncio.run(checkpoint_engine.NeuronNixlCheckpointEngine.send_weights(engine, updated.items()))
-        NeuronWorkerExtension.weight_sync_recv(worker, schedule, 32)
+        NeuronWorkerExtension.weight_sync_recv(worker, layout.schedule, 32)
         assert not payloads
         assert 0 < len(sizes) < bucket_count
         assert len(set(sizes)) > 1
@@ -329,16 +313,22 @@ def test_only_trainer_rank_zero_reports_the_store_host(checkpoint_engine, monkey
     import ray
 
     monkeypatch.setattr(ray.util, "get_node_ip_address", lambda: "10.0.0.1")
-    instance = SimpleNamespace(
-        schedule=[], bucket_size=8, verify_weights=False, rank=rank, port=1234, master_store=object(), timeout_s=30
-    )
+    instance = SimpleNamespace(schedule=[], bucket_size=8, rank=rank, port=1234, master_store=object(), timeout_s=30)
     metadata = checkpoint_engine.NeuronNixlCheckpointEngine.prepare(instance)
     assert ("host" in metadata) == (rank == 0)
 
 
 def connect_instance(rank, world_size):
     return SimpleNamespace(
-        rank=rank, world_size=world_size, connected=False, endpoints={}, inventories={}, device="neuron", core=rank
+        rank=rank,
+        world_size=world_size,
+        connected=False,
+        endpoints={},
+        plans={},
+        schedule=[],
+        buckets=[],
+        device="neuron",
+        core=rank,
     )
 
 
@@ -406,24 +396,19 @@ def test_missing_receiver_is_named_with_its_host(checkpoint_engine, monkeypatch)
 
 @pytest.mark.parametrize("stage", ["register", "push"])
 def test_unreachable_receiver_fails_the_export_with_its_host(checkpoint_engine, monkeypatch, stage):
-    monkeypatch.setattr(checkpoint_engine, "plan_buckets", lambda *args, **kwargs: [object()])
-    monkeypatch.setattr(checkpoint_engine, "plan_box", lambda *args: SimpleNamespace(numel=4))
-    monkeypatch.setattr(checkpoint_engine, "validate_box_coverage", lambda *args: None)
+    monkeypatch.setattr(checkpoint_engine, "local_parameters", lambda weights, device: {})
     monkeypatch.setattr(checkpoint_engine, "slot_numel_for", lambda plans: 4)
     monkeypatch.setattr(checkpoint_engine, "pack_box", lambda *args: None)
-    monkeypatch.setattr(checkpoint_engine, "iter_weight_buckets", lambda *args: iter([torch.ones(4)]))
-    monkeypatch.setattr(checkpoint_engine, "synchronize", lambda: None)
     monkeypatch.setattr(torch.distributed, "barrier", lambda **kwargs: None)
     endpoint = SimpleNamespace(buffer=torch.zeros(4), register=Mock(), push=Mock())
     getattr(endpoint, stage).side_effect = TimeoutError("NIXL HBM write timed out")
     instance = SimpleNamespace(
         connected=True,
-        schedule=[],
-        bucket_size=8,
+        layout=SimpleNamespace(buckets=[SimpleNamespace(buf_numel=4)], copies=[[]]),
         endpoints={(0, 1): endpoint},
-        inventories={(0, 1): {}},
+        plans={(0, 1): [SimpleNamespace(numel=4)]},
         peers={0: "10.0.0.9"},
-        spec=SimpleNamespace(rollout_tp=2),
+        device_groups=[],
         export_group=object(),
         device="cpu",
         rank=0,
@@ -453,12 +438,12 @@ def test_master_store_keeps_the_port_it_binds(checkpoint_engine, monkeypatch):
         rank=0,
         world_size=1,
         schedule=[],
+        buckets=[],
         bucket_size=8,
-        verify_weights=False,
         timeout_s=30,
         connected=False,
         endpoints={},
-        inventories={},
+        plans={},
         device="neuron",
         core=0,
     )
