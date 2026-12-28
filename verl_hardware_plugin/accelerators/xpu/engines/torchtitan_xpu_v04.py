@@ -34,8 +34,10 @@ Import fails on TorchTitan 0.3.x on purpose; that is the signal for ``torchtitan
 the one that registers.
 """
 
+import copy
 import dataclasses
 import importlib
+import inspect
 import logging
 import math
 import os
@@ -311,7 +313,13 @@ def _maybe_disable_flex_autotune() -> None:
     opts = dict(attn_mod.FlexInnerAttention.inductor_configs)
     opts["max_autotune"] = False
     opts["coordinate_descent_tuning"] = False
-    attn_mod.FlexInnerAttention._compiled_flex_attn = torch.compile(flex_attention, fullgraph=True, options=opts)
+    try:  # main: TorchTitan's always-compiled helper (awaits async collective inputs, raised recompile limit)
+        from torchtitan.distributed.local_compile import compile as tt_compile
+    except ImportError:  # the 0.4.0 tag
+        compiled = torch.compile(flex_attention, fullgraph=True, options=opts)
+    else:
+        compiled = tt_compile(flex_attention, fullgraph=True, options=opts, recompile_limit=16)
+    attn_mod.FlexInnerAttention._compiled_flex_attn = compiled
     logger.info("TorchTitan flex attention compiled without max_autotune/coordinate_descent_tuning")
 
 
@@ -522,6 +530,36 @@ def _graphs_flag() -> str:
     return "disable_accelerator_graphs" if "disable_accelerator_graphs" in names else "disable_cuda_graphs"
 
 
+# TorchTitan after the 0.4.0 tag moved the FSDP options into a storage-sharding config, the dtypes into
+# PrecisionConfig (a new TrainingEngine argument) and the context length out of TrainingConfig. These helpers build
+# the configs for whichever layout is installed.
+
+
+def _parallelism_config(*, reshard_after_forward: str, **kwargs) -> ParallelismConfig:
+    if "storage_sharding" in {f.name for f in dataclasses.fields(ParallelismConfig)}:
+        from torchtitan.distributed.storage_sharding import FullyShardConfig
+
+        storage = FullyShardConfig(reshard_after_forward=reshard_after_forward)
+        return ParallelismConfig(storage_sharding=storage, **kwargs)
+    return ParallelismConfig(fsdp_reshard_after_forward=reshard_after_forward, **kwargs)
+
+
+def _training_config(*, seq_len: int, steps: int) -> TrainingConfig:
+    kwargs = {"num_tokens_per_microbatch_per_dp_rank": seq_len, "steps": steps, _graphs_flag(): True}
+    if "max_context_length" in {f.name for f in dataclasses.fields(TrainingConfig)}:
+        kwargs["max_context_length"] = seq_len  # main reads it from the model config, which already has it
+    return TrainingConfig(**kwargs)
+
+
+def _training_engine_kwargs() -> dict:
+    """``precision`` for TrainingEngine on main; the 0.4.0 tag keeps the same defaults in TrainingConfig."""
+    if "precision" not in inspect.signature(TrainingEngine.__init__).parameters:
+        return {}
+    from torchtitan.config import PrecisionConfig
+
+    return {"precision": PrecisionConfig()}
+
+
 class TorchTitanXPUV04Engine(BaseEngine):
     """verl engine on TorchTitan >= 0.4 ``TrainingEngine`` (FSDP2, HSDP, TP, CP, PP, LoRA; flex attention)."""
 
@@ -562,10 +600,10 @@ class TorchTitanXPUV04Engine(BaseEngine):
         reshard = ec.reshard_after_forward
         if isinstance(reshard, bool):
             reshard = "always" if reshard else "never"
-        parallelism = ParallelismConfig(
+        parallelism = _parallelism_config(
+            reshard_after_forward=reshard,
             data_parallel_replicate_degree=ec.data_parallel_replicate_size,
             data_parallel_shard_degree=ec.data_parallel_shard_size,
-            fsdp_reshard_after_forward=reshard,
             tensor_parallel_degree=ec.tensor_parallel_size,
             enable_sequence_parallel=ec.tensor_parallel_size > 1,
             context_parallel_degree=1,  # set below, after the model config exists (CP needs a transform)
@@ -629,12 +667,7 @@ class TorchTitanXPUV04Engine(BaseEngine):
 
         cfg = TrainingEngine.Config(
             optim=optim_cfg,
-            training=TrainingConfig(
-                num_tokens_per_microbatch_per_dp_rank=seq_len,
-                max_context_length=seq_len,
-                steps=max(int(total_steps), 1),
-                **{_graphs_flag(): True},
-            ),
+            training=_training_config(seq_len=seq_len, steps=max(int(total_steps), 1)),
             parallelism=parallelism,
             checkpointer=CheckpointManager.Config(
                 interval=1,  # verl decides when to save; the default (500) silently skips every other step
@@ -650,6 +683,7 @@ class TorchTitanXPUV04Engine(BaseEngine):
             cfg,
             model_config=model_cfg,
             max_num_documents=None,
+            **_training_engine_kwargs(),
             output_dir=os.path.join(tempfile.gettempdir(), "verl_torchtitan_v04"),
         )
         # The actor and ref engines live in one process. Each TrainingEngine builds its own device meshes,
@@ -667,6 +701,11 @@ class TorchTitanXPUV04Engine(BaseEngine):
         if shared is None:
             _SHARED_PARALLELISM_CONTEXTS[key] = self.engine.parallelism_context
         else:
+            # on main FSDP reads its options from the context; keep this engine's (same meshes, shallow copy)
+            own = getattr(self.engine.parallelism_context, "storage_sharding", None)
+            if own is not None and own != shared.storage_sharding:
+                shared = copy.copy(shared)
+                shared.storage_sharding = own
             self.engine.parallelism_context = shared
         self.parallelism_context = self.engine.parallelism_context
         self.device = self.engine.device

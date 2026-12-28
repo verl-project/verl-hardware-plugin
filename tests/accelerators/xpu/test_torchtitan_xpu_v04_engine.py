@@ -88,6 +88,22 @@ def test_graphs_flag_matches_installed_training_config():
     assert engine_mod._graphs_flag() in fields
 
 
+@pytest.mark.parametrize("reshard", ["default", "always", "never"])
+def test_configs_match_installed_torchtitan(reshard):
+    """The reshard policy lands where the installed TorchTitan reads it (0.4.0 tag or main)."""
+    parallelism = engine_mod._parallelism_config(reshard_after_forward=reshard, tensor_parallel_degree=2)
+    storage = getattr(parallelism, "storage_sharding", None)
+    assert (storage.reshard_after_forward if storage is not None else parallelism.fsdp_reshard_after_forward) == reshard
+    assert parallelism.tensor_parallel_degree == 2
+    training = engine_mod._training_config(seq_len=640, steps=3)
+    assert training.num_tokens_per_microbatch_per_dp_rank == 640 and training.steps == 3
+    assert getattr(training, engine_mod._graphs_flag()) is True
+    assert getattr(training, "max_context_length", 640) == 640
+    kwargs = engine_mod._training_engine_kwargs()
+    assert set(kwargs) <= {"precision"}
+    assert ("precision" in kwargs) == (storage is not None)  # both arrived together after the 0.4.0 tag
+
+
 def _gather_vocab_worker(rank, world, init_file, out_queue):
     import torch.distributed as dist
 
@@ -440,6 +456,24 @@ def _spawn(worker, world=2):
     return results
 
 
+def _parallelize(model, context, parallelism):
+    """``model.parallelize`` with the arguments of the installed TorchTitan (0.4.0 tag or main)."""
+    import inspect
+
+    params = inspect.signature(model.parallelize).parameters
+    kwargs = {"parallelism_context": context, "parallelism": parallelism, "activation_remat": None}
+    if "precision" in params:  # main
+        from torchtitan.config import PrecisionConfig
+        from torchtitan.distributed.local_compile import LocalCompileConfig
+
+        kwargs.update(precision=PrecisionConfig(), local_compile=LocalCompileConfig())
+    else:
+        from torchtitan.config import TrainingConfig
+
+        kwargs.update(training=TrainingConfig(), local_compile_regions=[])
+    return model.parallelize(**kwargs, dump_folder=tempfile.gettempdir())
+
+
 def _cp_worker(rank, world, init_file, out_queue):
     """Log-probs from TorchTitan's permuted, CP-sharded inputs, restored by the engine, per load balancer."""
     import importlib
@@ -609,7 +643,6 @@ def _tp_export_worker(rank, world, init_file, out_queue):
     import torch.distributed as dist
     from torch.distributed.tensor import distribute_tensor
     from torch.distributed.tensor.placement_types import Shard
-    from torchtitan.config import TrainingConfig
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.distributed import parallelism_context as pc_module
 
@@ -631,14 +664,7 @@ def _tp_export_worker(rank, world, init_file, out_queue):
         context.build_mesh()
         with context.activate_spmd(), torch.device("meta"):
             model = cfg.build()
-        model = model.parallelize(
-            parallelism_context=context,
-            training=TrainingConfig(),
-            parallelism=parallelism,
-            local_compile_regions=[],
-            activation_remat=None,
-            dump_folder=tempfile.gettempdir(),
-        )
+        model = _parallelize(model, context, parallelism)
         with context.activate_spmd():
             model.to_empty(device="cpu")
         torch.manual_seed(0)  # same full weights on every rank, each keeping its own shard of them
@@ -773,7 +799,6 @@ def _lora_export_worker(rank, world, init_file, out_queue):
 
     import torch.distributed as dist
     from torch.distributed.tensor import distribute_tensor
-    from torchtitan.config import TrainingConfig
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.distributed import parallelism_context as pc_module
 
@@ -800,14 +825,7 @@ def _lora_export_worker(rank, world, init_file, out_queue):
         context.build_mesh()
         with context.activate_spmd(), torch.device("meta"):
             model = cfg.build()
-        model = model.parallelize(
-            parallelism_context=context,
-            training=TrainingConfig(),
-            parallelism=parallelism,
-            local_compile_regions=[],
-            activation_remat=None,
-            dump_folder=tempfile.gettempdir(),
-        )
+        model = _parallelize(model, context, parallelism)
         with context.activate_spmd():
             model.to_empty(device="cpu")
         torch.manual_seed(0)
