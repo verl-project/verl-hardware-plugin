@@ -30,6 +30,7 @@ import importlib.machinery
 import logging
 import os
 import sys
+import threading
 from typing import Any
 
 import torch
@@ -111,28 +112,47 @@ def _wait_for_import(name: str) -> None:
         import importlib._bootstrap as bootstrap
 
         bootstrap._lock_unlock_module(name)  # type: ignore[attr-defined]
-    except Exception:  # private API: if it is missing, the completeness check in apply() still protects us
+    except Exception:  # private API: if it is missing, _patch_loaded() reports an incomplete module
         pass
+
+
+def _is_complete(mod: Any) -> bool:
+    return hasattr(mod, "BucketedWeightSender") and hasattr(mod, "get_device_name")
+
+
+def _patch_loaded(mod: Any, hook: _PatchAfterImport) -> None:
+    if hook in sys.meta_path:
+        sys.meta_path.remove(hook)
+    _try_patch(mod)
+
+
+def _patch_when_imported(hook: _PatchAfterImport) -> None:
+    _wait_for_import(_SENDER_MODULE)
+    mod = sys.modules.get(_SENDER_MODULE)
+    if mod is None:
+        return  # the import failed; the hook is still installed and catches the next attempt
+    if _is_complete(mod):
+        _patch_loaded(mod, hook)
+    else:
+        logger.warning("shm_weight_copy_patch: %s is incomplete; patch not applied", _SENDER_MODULE)
 
 
 def apply() -> None:
     global _applied
     if _applied or os.getenv("VERL_XPU_SHM_WEIGHT_COPY_PATCH", "1") == "0" or not _xpu_available():
         return
-    # Install the hook first: an import that starts after the lookup below still gets patched.
+    _applied = True
+    # Install the hook first, so an import that starts from here on is patched. An import that is already running
+    # may have missed the hook: wait for it before looking the module up.
     hook = _PatchAfterImport()
     sys.meta_path.insert(0, hook)
+    _wait_for_import(_SENDER_MODULE)
     mod = sys.modules.get(_SENDER_MODULE)
     if mod is None:
-        _applied = True
         return
-    # The import started before the hook was there, so the hook will not see it.
-    if hook in sys.meta_path:
-        sys.meta_path.remove(hook)
-    _wait_for_import(_SENDER_MODULE)
-    if not hasattr(mod, "BucketedWeightSender"):
-        # Reentrant: the platform is being built while this module is still running. The next apply() retries.
-        logger.warning("shm_weight_copy_patch: %s is not fully imported yet; patch not applied", _SENDER_MODULE)
-        return
-    _try_patch(mod)
-    _applied = True
+    if _is_complete(mod):
+        _patch_loaded(mod, hook)
+    else:
+        # The platform is being built from inside the sender's own import. That import cannot finish until this
+        # returns, so another thread waits for it.
+        threading.Thread(target=_patch_when_imported, args=(hook,), name="xpu-shm-copy-patch", daemon=True).start()

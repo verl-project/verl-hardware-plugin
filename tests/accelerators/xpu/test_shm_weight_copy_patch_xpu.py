@@ -133,13 +133,37 @@ def test_apply_waits_for_an_import_running_in_another_thread(monkeypatch, fresh_
     assert mod.BucketedWeightSender._init_buffer._xpu_blocking_shm_copy
 
 
-def test_apply_retries_after_an_unfinished_import(monkeypatch, fresh_apply):
-    monkeypatch.setitem(sys.modules, patch._SENDER_MODULE, types.ModuleType(patch._SENDER_MODULE))
-    patch.apply()
+def test_apply_waits_for_an_import_that_is_not_in_sys_modules_yet(monkeypatch, fresh_apply):
+    """Another thread has picked its loader before the hook was there, but has not published the module."""
     mod = _sender_module()
-    monkeypatch.setitem(sys.modules, patch._SENDER_MODULE, mod)
+    monkeypatch.delitem(sys.modules, patch._SENDER_MODULE, raising=False)
+    monkeypatch.setattr(patch, "_wait_for_import", lambda name: monkeypatch.setitem(sys.modules, name, mod))
     patch.apply()
     assert mod.BucketedWeightSender._init_buffer._xpu_blocking_shm_copy
+    assert not any(isinstance(f, patch._PatchAfterImport) for f in sys.meta_path)
+
+
+def test_apply_from_inside_the_senders_own_import(monkeypatch, fresh_apply, tmp_path):
+    """The sender's import builds the platform, which calls apply() once, before the class exists."""
+    import importlib
+    import threading
+
+    (tmp_path / "reentrant_sender_mod.py").write_text(
+        "import sys\nsys.call_apply()\n"
+        "def get_device_name():\n    return 'xpu'\n"
+        "class BucketedWeightSender:\n    def _init_buffer(self):\n        pass\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(patch, "_SENDER_MODULE", "reentrant_sender_mod")
+    monkeypatch.setattr(sys, "call_apply", patch.apply, raising=False)
+    # Import before the hook exists, as happens when apply() runs for the first time inside this import.
+    mod = importlib.import_module("reentrant_sender_mod")
+    for thread in threading.enumerate():
+        if thread.name == "xpu-shm-copy-patch":
+            thread.join(10)
+    monkeypatch.delitem(sys.modules, "reentrant_sender_mod")
+    assert mod.BucketedWeightSender._init_buffer._xpu_blocking_shm_copy
+    assert not any(isinstance(f, patch._PatchAfterImport) for f in sys.meta_path)
 
 
 @pytest.mark.parametrize("reason", ["env", "no_xpu"])
