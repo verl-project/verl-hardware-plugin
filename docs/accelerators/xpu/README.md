@@ -103,7 +103,8 @@ Settings to use on XPU (for both `actor_rollout_ref.actor.torchtitan` and `actor
 
 Parallel layouts: `data_parallel_shard_size` (FSDP2), `tensor_parallel_size`, `context_parallel_size`,
 `pipeline_parallel_size` and `expert_parallel_size`, plus LoRA through `model.lora_rank` (TorchTitan's
-`LoRATransform`). Pipeline parallelism cannot be combined with tensor or expert parallelism yet.
+`LoRATransform`). Pipeline parallelism combines with FSDP2, tensor parallelism and expert parallelism (tested
+PP2×TP2 and PP2×EP2 on 4 cards); TP=8 was tested on 8 cards.
 
 Engine-specific environment variables:
 

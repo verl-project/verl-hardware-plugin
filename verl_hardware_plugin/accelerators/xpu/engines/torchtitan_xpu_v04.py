@@ -26,7 +26,7 @@ XPU specifics, same as the 0.3.0 engine:
   makes the first step take many minutes on XPU. Set ``VERL_XPU_TORCHTITAN_FLEX_AUTOTUNE=0`` to compile it
   without them.
 - LoRA uses TorchTitan's ``LoRATransform`` (``torchtitan_xpu_v04_lora``). Pipeline parallelism uses TorchTitan's
-  stage split with this engine's own schedule (``torchtitan_xpu_v04_pp``); not yet combined with TP or EP.
+  stage split with this engine's own schedule (``torchtitan_xpu_v04_pp``), also together with TP or EP.
 - Context parallelism splits the packed sequence contiguously. ``VERL_XPU_TORCHTITAN_CP_LOAD_BALANCER=headtail``
   or ``ptrr`` selects TorchTitan's load balancers instead (verl has no config field for this).
 
@@ -590,8 +590,6 @@ class TorchTitanXPUV04Engine(BaseEngine):
             logger.warning("torchtitan attn_type=%s on XPU: %s", attn_type, _CUDA_ONLY_ATTN_TYPES[attn_type])
         pp_size = self.engine_config.pipeline_parallel_size
         if pp_size > 1:
-            if self.engine_config.tensor_parallel_size > 1 or self.engine_config.expert_parallel_size > 1:
-                raise NotImplementedError("pipeline parallelism with tensor or expert parallelism is not supported yet")
             pp_utils.disable_per_edge_p2p()
             if pp_utils.allow_schedule_without_metadata_cleanup():
                 logger.info("no-op register_post_metadata_inference_cleanup for TorchTitan's unused schedule")
