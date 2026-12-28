@@ -197,6 +197,35 @@ class PipelineComm:
         tensor.reshape(-1).view(torch.uint8).copy_(payload)
         return tensor
 
+    _CHUNK = 32 << 20  # the tied-gradient swap moves this many bytes per message
+
+    def sum_with_peer_stage(self, tensor: torch.Tensor) -> None:
+        """In place: add the same-shaped ``tensor`` of the other end of this pipeline (first <-> last stage).
+
+        The swap goes in chunks through two staging buffers that are kept, like ``send``/``recv`` (gradients are
+        reallocated every step). Each end adds the other's chunk to its own; float addition is commutative, so both
+        ends hold bit-identical sums.
+        """
+        if self.size < 2 or not (self.is_first or self.is_last):
+            raise ValueError("only the first and the last stage of a pipeline of two or more hold the tied weight")
+        peer = self.ranks[-1] if self.is_first else self.ranks[0]
+        flat = tensor.view(-1)
+        step = max(1, self._CHUNK // flat.element_size())
+        nbytes = min(step, flat.numel()) * flat.element_size()
+        out_buf = self._buffer("tied_send", nbytes).view(flat.dtype)
+        in_buf = self._buffer("tied_recv", nbytes).view(flat.dtype)
+        for start in range(0, flat.numel(), step):
+            piece = flat[start : start + step]
+            out, inbound = out_buf[: piece.numel()], in_buf[: piece.numel()]
+            out.copy_(piece)
+            if self.is_first:  # blocking point to point: one end sends first, the other receives first
+                dist.send(out, dst=peer, group=self.group)
+                dist.recv(inbound, src=peer, group=self.group)
+            else:
+                dist.recv(inbound, src=peer, group=self.group)
+                dist.send(out, dst=peer, group=self.group)
+            piece.add_(inbound)
+
     def stream(self, local: Iterator[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
         """Every stage's (name, tensor) pairs on every rank of the group, in stage order, one tensor at a time."""
         for stage in range(self.size):
@@ -278,17 +307,26 @@ def check_tied_shards(part, pp: PipelineComm, group) -> None:
 
 @torch.no_grad()
 def sum_tied_grads(part, pp: PipelineComm, group) -> None:
+    """Add the tied embedding's gradient of the first and the last stage, on both, so the two copies stay equal.
+
+    By default the two stages swap their gradients point to point (``PipelineComm.sum_with_peer_stage``). A oneCCL
+    all-reduce over the two ranks sometimes left one of them with a wrong sum (seen on the first sum in a fresh pod,
+    the other rank correct), and the copies then drift apart for the rest of training.
+    ``VERL_XPU_TORCHTITAN_PP_TIED_SUM=allreduce`` brings the all-reduce back for comparison.
+    """
     grad = tied_weight(part, pp).grad
     if grad is None:
         return
     local = grad.to_local() if isinstance(grad, DTensor) else grad
-    # Two stages summing the same two tensors must end up bit-identical (a + b == b + a), but on a cold start the
-    # copies sometimes came out different: one stage's collective ran against the other's gradient before (or after)
-    # it was final. Finish all work on both stages before the sum and after it. Once per step, so cheap.
-    sync = os.getenv("VERL_XPU_TORCHTITAN_PP_TIED_SYNC", "1") != "0" and local.device.type != "cpu"
-    if sync:
-        torch.xpu.synchronize()
-        dist.barrier(group=group)
-    dist.all_reduce(local, group=group)
-    if sync:
-        torch.xpu.synchronize()
+    if os.getenv("VERL_XPU_TORCHTITAN_PP_TIED_SUM", "p2p") == "allreduce":
+        if local.device.type != "cpu":
+            torch.xpu.synchronize()
+            dist.barrier(group=group)
+        dist.all_reduce(local, group=group)
+        return
+    if local.is_contiguous():
+        pp.sum_with_peer_stage(local)
+    else:
+        flat = local.contiguous()
+        pp.sum_with_peer_stage(flat)
+        local.copy_(flat)

@@ -986,6 +986,25 @@ def _pp_comm_worker(rank, world, init_file, out_queue):
         pp_mod.check_tied_shards(part, pp, group)
         pp_mod.sum_tied_grads(part, pp, group)
         out["tied_grad"] = pp_mod.tied_weight(part, pp).grad.unique().tolist()
+
+        # the swap in several messages (3 floats each, the last one shorter) and through two kept buffers;
+        # a non-contiguous gradient is summed in place too
+        pp._CHUNK = 12
+        mine = torch.arange(7, dtype=torch.float32) * (pp.rank + 1) + 0.25
+        pp.sum_with_peer_stage(mine)
+        out["swap"] = mine.tolist()
+        out["swap_buffers"] = (pp._staging["tied_send"].data_ptr(), pp._staging["tied_recv"].data_ptr())
+        pp.sum_with_peer_stage(torch.zeros(5))
+        out["swap_buffers_kept"] = out["swap_buffers"] == (
+            pp._staging["tied_send"].data_ptr(),
+            pp._staging["tied_recv"].data_ptr(),
+        )
+        strided = torch.nn.Module()
+        weight = torch.zeros(2, 3)
+        weight.grad = torch.full((3, 2), float(pp.rank + 1)).t()  # not contiguous
+        setattr(strided, "tok_embeddings" if pp.is_first else "lm_head", SimpleNamespace(weight=weight))
+        pp_mod.sum_tied_grads(strided, pp, group)
+        out["strided"] = weight.grad.unique().tolist()
         out_queue.put((rank, out))
     finally:
         dist.destroy_process_group()
@@ -1004,6 +1023,9 @@ def test_pipeline_comm_send_recv_stream_and_tied_grads():
             assert r["two"] == ([[5.0, 5.0]] * 5, [[3.0, 3.0]] * 3, True)
         assert r["stream"] == [("s0.a", [0.0, 0.0]), ("s0.b", [7]), ("s1.a", [1.0, 1.0]), ("s1.b", [7])]
         assert r["tied_grad"] == [4.0]
+        assert r["swap"] == [3.0 * i + 0.5 for i in range(7)]
+        assert r["swap_buffers_kept"]
+        assert r["strided"] == [3.0]
 
 
 def test_pipeline_comm_rejects_dtensor_and_wide_activations():
