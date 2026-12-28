@@ -6,7 +6,7 @@ Code: `verl_hardware_plugin/accelerators/xpu/engines/xpu_nixl_checkpoint_engine.
 
 ## When it applies
 
-Only when torch sees an XPU and no CUDA device. A CUDA node keeps verl's own `nixl` engine, including the trainer node of a CUDA-trainer / XPU-rollout run. `mooncake` and `sharded_nixl` are not changed.
+Only when torch sees an XPU and no CUDA device. A CUDA node keeps verl's own `nixl` engine, including the trainer node of a CUDA-trainer / XPU-rollout run. `mooncake` has its own XPU engine (see `mooncake_checkpoint_engine.md`). `sharded_p2p` does not use this engine: it takes its transport from `PlatformXPU.default_p2p_backend()`.
 
 ## What it does
 
