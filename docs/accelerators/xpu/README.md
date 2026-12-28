@@ -1,6 +1,6 @@
 # Intel XPU User Guide
 
-Last updated: 10/30/2026.
+Last updated: 12/28/2026.
 
 ## Introduction
 
@@ -16,6 +16,8 @@ verl_hardware_plugin/accelerators/xpu/
 ├── registration.py                  # Engine registration on import
 ├── engines/fsdp_xpu.py              # FSDP/FSDP2 actor + critic engines
 ├── engines/megatron_xpu.py          # Megatron engine registration (Work in Progress — not yet validated end-to-end)
+├── engines/torchtitan_xpu.py        # TorchTitan 0.3.x engine
+├── engines/torchtitan_xpu_v04.py    # TorchTitan >= 0.4 engine (+ _lora.py, _pp.py helpers)
 ├── patches/reduce_avg_allreduce_patch.py  # xccl ReduceOp.AVG workaround
 ├── patches/ray_device_pin_patch.py        # pins each Ray worker to its assigned device (otherwise every rank lands on xpu:0)
 ├── patches/fused_logprob_patch.py         # switches verl's fused Triton log-prob kernels to the tensor-descriptor path (Triton >= 3.9)
@@ -76,6 +78,49 @@ verl's dispatcher for this backend (`_get_backend_kernels` in `verl/utils/kernel
 lists only `cuda` and `npu` and raises `Unsupported device type: xpu` otherwise. The patch `fused_logprob_dispatch_patch`
 makes `xpu` use the same kernels as `cuda`. It does nothing if verl already accepts `xpu`; switch it off with
 `VERL_XPU_FUSED_LOGPROB_DISPATCH_PATCH=0`.
+
+## TorchTitan engine (`model_engine=torchtitan`)
+
+The plugin registers its own TorchTitan engine for `xpu`; verl's stock engine imports modules that TorchTitan 0.4
+removed. Whichever TorchTitan is installed decides which file registers: `torchtitan_xpu.py` for 0.3.x,
+`torchtitan_xpu_v04.py` for 0.4 and later. The 0.4 engine uses TorchTitan to build, parallelize, checkpoint and
+optimize the model; verl keeps its own micro-batch loop and loss.
+
+Tested on B60 with TorchTitan `v0.4.0` and with TorchTitan `main` at `e57a7673` (2026-12-27), both on torch 2.15.
+The engine reads the configuration layout of whichever TorchTitan is installed (main moved the FSDP options into
+`parallelism.storage_sharding` and the dtypes into `PrecisionConfig`). TorchTitan `main` also needs its own
+dependencies (`spmd_types`, `torch_remat`, `torch_checkpointing`; see its `pyproject.toml`) and targets a torch
+nightly; on torch 2.15 the engine supplies the one pipeline-schedule method main calls that torch 2.15 lacks.
+
+Settings to use on XPU (for both `actor_rollout_ref.actor.torchtitan` and `actor_rollout_ref.ref.torchtitan`):
+
+| Setting | Why |
+|---------|-----|
+| `attn_type=flex` | varlen attention needs an XPU varlen kernel that torch does not ship yet |
+| `VERL_XPU_TORCHTITAN_FLEX_AUTOTUNE=0` | without it the flex kernel compiles with max-autotune and the first step takes many minutes |
+| `ref.torchtitan.param_offload=True` | for 4B and larger models on a 24 GB card; the reference model otherwise runs out of memory next to vLLM |
+| `CCL_BUFFER_CACHE=0` | for expert parallelism (MoE all-to-all); oneCCL's buffer cache grows without bound on uneven all-to-all |
+
+Parallel layouts: `data_parallel_shard_size` (FSDP2), `tensor_parallel_size`, `context_parallel_size`,
+`pipeline_parallel_size` and `expert_parallel_size`, plus LoRA through `model.lora_rank` (TorchTitan's
+`LoRATransform`). Pipeline parallelism cannot be combined with tensor or expert parallelism yet.
+
+Engine-specific environment variables:
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `VERL_XPU_TORCHTITAN_FLEX_AUTOTUNE` | `1` | `0` compiles the flex kernel without max-autotune |
+| `VERL_XPU_TORCHTITAN_PP_SCHEDULE` | `1f1b` | `gpipe` runs all forwards before all backwards; it keeps every micro-batch's activations and needs far more memory |
+| `VERL_XPU_TORCHTITAN_PP_STAGING` | `1` | stage send/recv through persistent buffers; `0` sends fresh tensors, which makes oneCCL's IPC imports grow device memory every step |
+| `VERL_XPU_TORCHTITAN_PP_TIED_SUM` | `p2p` | how the first and last stage add their tied embedding gradients; `allreduce` uses a oneCCL all-reduce, which sometimes left one stage with a wrong sum |
+| `VERL_XPU_TORCHTITAN_PP_TIED_CHECK` | `1` | after every tied-gradient sum and optimizer step, compare the two stages' copies (three norms) and warn if they differ; `0` turns it off |
+| `VERL_XPU_TORCHTITAN_CP_LOAD_BALANCER` | contiguous | `headtail` or `ptrr` picks a TorchTitan context-parallel load balancer |
+| `VERL_XPU_TORCHTITAN_MEMLOG` | off | `1` prints per-phase device memory, including memory outside PyTorch's allocator |
+
+XPU specifics the engine handles itself: FSDP2 reductions use SUM (oneCCL aborts on AVG), a one-rank FSDP group
+divides the gradient once (torch 2.15 divides it twice, which halves expert gradients when `expert_parallel_size`
+equals the data-parallel size), Qwen3 q/k are cast to v's dtype before flex attention, and pipeline stages
+send/recv in an order that does not deadlock with blocking XCCL point-to-point.
 
 ## Docker
 
