@@ -261,9 +261,11 @@ def _memlog(engine, tag: str) -> None:
         return
     gb = 1 << 30
     role = "ref" if engine.engine_config.forward_only else "actor"
+    free, total = torch.xpu.mem_get_info()  # the whole device, including memory outside torch's allocator
     print(
         f"[tt-mem] rank={torch.distributed.get_rank()} {role} {tag}: alloc={torch.xpu.memory_allocated() / gb:.2f} "
-        f"peak={torch.xpu.max_memory_allocated() / gb:.2f} reserved={torch.xpu.memory_reserved() / gb:.2f}",
+        f"peak={torch.xpu.max_memory_allocated() / gb:.2f} reserved={torch.xpu.memory_reserved() / gb:.2f} "
+        f"device_used={(total - free) / gb:.2f}",
         flush=True,
     )
     torch.xpu.reset_peak_memory_stats()
@@ -1083,6 +1085,7 @@ class TorchTitanXPUV04Engine(BaseEngine):
                 # the helper copies without blocking; finish the copies before anything reads or frees them
                 torch.xpu.synchronize()
                 torch.xpu.empty_cache()
+            _memlog(self, f"after to(cpu, model={model}, optimizer={optimizer})")
 
     def _drop_checkpointer_cache(self) -> None:
         """Release the checkpointer's cached state dict, which would keep the device copy of offloaded weights alive.

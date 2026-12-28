@@ -942,6 +942,18 @@ def _pp_comm_worker(rank, world, init_file, out_queue):
             out["got"] = (tuple(got.shape), got.dtype)
             pp.send(torch.full((5, 1, 2), 2.0), forward=False)
 
+        # two more messages each way, of other lengths and dtypes: one staging buffer per direction, and every
+        # received tensor is its own (not a view of the reused buffer)
+        if pp.is_first:
+            ptrs = []
+            for k in (5, 3):
+                pp.send(torch.full((k, 2), float(k)), forward=True)
+                ptrs.append(pp._staging[(True, True)].data_ptr())
+            out["send_buffer_reused"] = ptrs[0] == ptrs[1]
+        else:
+            a, b = pp.recv(forward=True), pp.recv(forward=True)
+            out["two"] = (a.tolist(), b.tolist(), a.data_ptr() != pp._staging[(False, True)].data_ptr())
+
         local = iter([(f"s{pp.rank}.a", torch.full((2,), float(pp.rank))), (f"s{pp.rank}.b", torch.tensor([7]))])
         out["stream"] = [(n, t.tolist()) for n, t in pp.stream(local)]
 
@@ -968,8 +980,10 @@ def test_pipeline_comm_send_recv_stream_and_tied_grads():
         assert r["first"] == (rank % 2 == 0) and r["last"] == (rank % 2 == 1)
         if r["first"]:
             assert r["back"] == ((5, 1, 2), torch.float32, 20.0)
+            assert r["send_buffer_reused"]
         else:
             assert r["got"] == ((3, rank - 1 + 2), torch.bfloat16)
+            assert r["two"] == ([[5.0, 5.0]] * 5, [[3.0, 3.0]] * 3, True)
         assert r["stream"] == [("s0.a", [0.0, 0.0]), ("s0.b", [7]), ("s1.a", [1.0, 1.0]), ("s1.b", [7])]
         assert r["tied_grad"] == [4.0]
 

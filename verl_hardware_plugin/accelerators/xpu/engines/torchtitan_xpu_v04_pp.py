@@ -110,7 +110,15 @@ def disable_per_edge_p2p() -> None:
 
 
 class PipelineComm:
-    """This rank's place in its pipeline group and blocking shape-carrying send/recv to the neighbours."""
+    """This rank's place in its pipeline group and blocking shape-carrying send/recv to the neighbours.
+
+    Every send and receive goes through a staging buffer that this object keeps per direction, so oneCCL only ever
+    sees a few addresses. oneCCL imports a peer's buffer through a Level-Zero IPC handle and caches the import; with a
+    fresh activation tensor on every call, those imports keep memory PyTorch has already freed mapped on the device,
+    outside PyTorch's allocator, until a later allocation (vLLM waking up) fails.
+    """
+
+    _GROW = 32 << 20  # staging buffers grow in 32 MiB steps, so a slightly longer micro-batch does not reallocate
 
     def __init__(self, pp_mesh, device: torch.device):
         self.group = pp_mesh.get_group()
@@ -120,9 +128,25 @@ class PipelineComm:
         self.device = device
         self.is_first = self.rank == 0
         self.is_last = self.rank == self.size - 1
+        self._headers = {}  # (send, forward) -> int64 header buffer
+        self._staging = {}  # (send, forward) or "stream" -> uint8 payload buffer
+        self._use_staging = os.getenv("VERL_XPU_TORCHTITAN_PP_STAGING", "1") != "0"
 
     def _peer(self, forward: bool) -> int:
         return self.ranks[self.rank + (1 if forward else -1)]
+
+    def _header(self, send: bool, forward: bool) -> torch.Tensor:
+        key = (send, forward)
+        if key not in self._headers:
+            self._headers[key] = torch.zeros(2 + _MAX_DIMS, dtype=torch.int64, device=self.device)
+        return self._headers[key]
+
+    def _buffer(self, key, nbytes: int) -> torch.Tensor:
+        buf = self._staging.get(key)
+        if buf is None or buf.numel() < nbytes:
+            size = max(self._GROW, -(-nbytes // self._GROW) * self._GROW)
+            buf = self._staging[key] = torch.empty(size, dtype=torch.uint8, device=self.device)
+        return buf[:nbytes]
 
     def send(self, tensor: torch.Tensor, forward: bool) -> None:
         if isinstance(tensor, DTensor):
@@ -130,19 +154,30 @@ class PipelineComm:
         tensor = tensor.contiguous()
         if tensor.dim() > _MAX_DIMS:
             raise ValueError(f"a {tensor.dim()}-d activation cannot cross a pipeline stage")
-        header = [tensor.dim(), _DTYPES.index(tensor.dtype)] + list(tensor.shape) + [0] * (_MAX_DIMS - tensor.dim())
+        values = [tensor.dim(), _DTYPES.index(tensor.dtype)] + list(tensor.shape) + [0] * (_MAX_DIMS - tensor.dim())
+        header = self._header(send=True, forward=forward)
+        header.copy_(torch.tensor(values, dtype=torch.int64))
+        payload = tensor
+        if self._use_staging:
+            payload = self._buffer((True, forward), tensor.numel() * tensor.element_size())
+            payload.copy_(tensor.reshape(-1).view(torch.uint8))
         peer = self._peer(forward)
-        dist.send(torch.tensor(header, dtype=torch.int64, device=self.device), dst=peer, group=self.group)
-        dist.send(tensor, dst=peer, group=self.group)
+        dist.send(header, dst=peer, group=self.group)
+        dist.send(payload, dst=peer, group=self.group)
 
     def recv(self, forward: bool) -> torch.Tensor:
-        """Receive from the previous stage (``forward``) or the next one (a gradient)."""
+        """Receive from the previous stage (``forward``) or the next one (a gradient), as a tensor of its own."""
         peer = self._peer(not forward)
-        header = torch.empty(2 + _MAX_DIMS, dtype=torch.int64, device=self.device)
+        header = self._header(send=False, forward=forward)
         dist.recv(header, src=peer, group=self.group)
         h = header.tolist()
         tensor = torch.empty(h[2 : 2 + h[0]], dtype=_DTYPES[h[1]], device=self.device)
-        dist.recv(tensor, src=peer, group=self.group)
+        if not self._use_staging:
+            dist.recv(tensor, src=peer, group=self.group)
+            return tensor
+        payload = self._buffer((False, forward), tensor.numel() * tensor.element_size())
+        dist.recv(payload, src=peer, group=self.group)
+        tensor.reshape(-1).view(torch.uint8).copy_(payload)
         return tensor
 
     def stream(self, local: Iterator[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
@@ -160,9 +195,15 @@ class PipelineComm:
                 if meta[0] is None:
                     break
                 name, shape, dtype = meta[0]
-                tensor = item[1].contiguous() if mine else torch.empty(shape, dtype=_DTYPES[dtype], device=self.device)
-                dist.broadcast(tensor, src=src, group=self.group)
+                tensor = torch.empty(shape, dtype=_DTYPES[dtype], device=self.device)
+                payload = self._buffer("stream", tensor.numel() * tensor.element_size())
+                if mine:
+                    payload.copy_(item[1].contiguous().reshape(-1).view(torch.uint8))
+                dist.broadcast(payload, src=src, group=self.group)
+                tensor.reshape(-1).view(torch.uint8).copy_(payload)  # a tensor of its own: the buffer is reused
                 yield name, tensor
+        # weight-sized: give it back to the caching allocator, which usually returns the same block next time
+        self._staging.pop("stream", None)
 
 
 class TiedLastStageAdapter:
@@ -224,4 +265,13 @@ def sum_tied_grads(part, pp: PipelineComm, group) -> None:
     if grad is None:
         return
     local = grad.to_local() if isinstance(grad, DTensor) else grad
+    # Two stages summing the same two tensors must end up bit-identical (a + b == b + a), but on a cold start the
+    # copies sometimes came out different: one stage's collective ran against the other's gradient before (or after)
+    # it was final. Finish all work on both stages before the sum and after it. Once per step, so cheap.
+    sync = os.getenv("VERL_XPU_TORCHTITAN_PP_TIED_SYNC", "1") != "0" and local.device.type != "cpu"
+    if sync:
+        torch.xpu.synchronize()
+        dist.barrier(group=group)
     dist.all_reduce(local, group=group)
+    if sync:
+        torch.xpu.synchronize()
