@@ -30,6 +30,7 @@ import importlib.machinery
 import logging
 import os
 import sys
+from typing import Any
 
 import torch
 
@@ -37,6 +38,7 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 _SENDER_MODULE = "verl.workers.rollout.vllm.utils.bucketed_weight_transfer"
+_PATCHED = "_xpu_blocking_shm_copy"
 
 _applied = False
 
@@ -57,10 +59,10 @@ def _xpu_available() -> bool:
     return hasattr(torch, "xpu") and torch.xpu.is_available()
 
 
-def _patch_sender(mod) -> None:
+def _patch_sender(mod: Any) -> None:
     sender_cls = mod.BucketedWeightSender
     original = sender_cls._init_buffer
-    if getattr(original, "_xpu_blocking_shm_copy", False):
+    if getattr(original, _PATCHED, False):
         return
 
     @functools.wraps(original)
@@ -69,7 +71,7 @@ def _patch_sender(mod) -> None:
         if self.use_shm and mod.get_device_name() == "xpu":
             self.buffer = self.buffer.as_subclass(_BlockingCopyBuffer)
 
-    _init_buffer._xpu_blocking_shm_copy = True
+    setattr(_init_buffer, _PATCHED, True)
     sender_cls._init_buffer = _init_buffer
     logger.info("shm_weight_copy_patch: weight copies into shared memory now block on xpu")
 
@@ -103,16 +105,34 @@ class _PatchAfterImport(importlib.abc.MetaPathFinder):
         return spec
 
 
+def _wait_for_import(name: str) -> None:
+    """Block until another thread's import of `name` has finished (a no-op for a reentrant import)."""
+    try:
+        import importlib._bootstrap as bootstrap
+
+        bootstrap._lock_unlock_module(name)  # type: ignore[attr-defined]
+    except Exception:  # private API: if it is missing, the completeness check in apply() still protects us
+        pass
+
+
 def apply() -> None:
     global _applied
     if _applied or os.getenv("VERL_XPU_SHM_WEIGHT_COPY_PATCH", "1") == "0" or not _xpu_available():
         return
-    _applied = True
     # Install the hook first: an import that starts after the lookup below still gets patched.
     hook = _PatchAfterImport()
     sys.meta_path.insert(0, hook)
     mod = sys.modules.get(_SENDER_MODULE)
-    if mod is not None and hasattr(mod, "BucketedWeightSender"):
-        if hook in sys.meta_path:
-            sys.meta_path.remove(hook)
-        _try_patch(mod)
+    if mod is None:
+        _applied = True
+        return
+    # The import started before the hook was there, so the hook will not see it.
+    if hook in sys.meta_path:
+        sys.meta_path.remove(hook)
+    _wait_for_import(_SENDER_MODULE)
+    if not hasattr(mod, "BucketedWeightSender"):
+        # Reentrant: the platform is being built while this module is still running. The next apply() retries.
+        logger.warning("shm_weight_copy_patch: %s is not fully imported yet; patch not applied", _SENDER_MODULE)
+        return
+    _try_patch(mod)
+    _applied = True

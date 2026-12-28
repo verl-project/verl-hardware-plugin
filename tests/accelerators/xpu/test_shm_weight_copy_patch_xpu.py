@@ -112,6 +112,36 @@ def test_apply_patches_module_imported_later(monkeypatch, fresh_apply, tmp_path)
     assert not any(isinstance(f, patch._PatchAfterImport) for f in sys.meta_path)
 
 
+def test_apply_waits_for_an_import_running_in_another_thread(monkeypatch, fresh_apply, tmp_path):
+    import importlib
+    import threading
+
+    (tmp_path / "slow_sender_mod.py").write_text(
+        "import sys, time\nsys.slow_import_started.set()\ntime.sleep(0.5)\n"
+        "def get_device_name():\n    return 'xpu'\n"
+        "class BucketedWeightSender:\n    def _init_buffer(self):\n        pass\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(patch, "_SENDER_MODULE", "slow_sender_mod")
+    monkeypatch.setattr(sys, "slow_import_started", threading.Event(), raising=False)
+    importer = threading.Thread(target=importlib.import_module, args=("slow_sender_mod",))
+    importer.start()
+    assert sys.slow_import_started.wait(10)
+    patch.apply()
+    importer.join()
+    mod = sys.modules.pop("slow_sender_mod")
+    assert mod.BucketedWeightSender._init_buffer._xpu_blocking_shm_copy
+
+
+def test_apply_retries_after_an_unfinished_import(monkeypatch, fresh_apply):
+    monkeypatch.setitem(sys.modules, patch._SENDER_MODULE, types.ModuleType(patch._SENDER_MODULE))
+    patch.apply()
+    mod = _sender_module()
+    monkeypatch.setitem(sys.modules, patch._SENDER_MODULE, mod)
+    patch.apply()
+    assert mod.BucketedWeightSender._init_buffer._xpu_blocking_shm_copy
+
+
 @pytest.mark.parametrize("reason", ["env", "no_xpu"])
 def test_apply_is_a_noop_when_gated_off(monkeypatch, fresh_apply, reason):
     if reason == "env":
