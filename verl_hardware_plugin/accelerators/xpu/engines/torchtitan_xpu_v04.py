@@ -320,6 +320,33 @@ def enable_fsdp_gradient_division(model: torch.nn.Module, dp_size: int) -> None:
     for module in model.modules():
         if isinstance(module, FSDPModule):
             module.set_gradient_divide_factor(float(dp_size))
+            _single_divide_on_singleton_groups(module)
+
+
+def _single_divide_on_singleton_groups(module) -> int:
+    """Turn off force_sum_reduction on param groups whose reduce-scatter group is one rank.
+
+    Before pytorch#203693 (not in torch 2.15), FSDP2 divides such a group's gradient by the divide factor twice when
+    force_sum_reduction is on: once in its single-rank copy and again as the post-divide. That is what the routed
+    experts hit under EP when ``dp_shard * cp == ep`` (their ``edp_shard`` axis has size 1). No reduce-scatter
+    collective runs for such a group, and its all-reduce (HSDP) stays SUM, so oneCCL never sees AVG.
+    """
+    state = module._get_fsdp_state()
+    groups = getattr(state, "_fsdp_param_groups", None)
+    if groups is None:
+        groups = [g] if (g := getattr(state, "_fsdp_param_group", None)) is not None else []
+    count = 0
+    for group in groups:
+        if group.gradient_divide_factor is None or not group.force_sum_reduction_for_comms:
+            continue
+        try:
+            size = group._reduce_scatter_process_group.size()
+        except AssertionError:  # DDP-style mesh: no reduce-scatter group
+            continue
+        if size == 1:
+            group.force_sum_reduction_for_comms = False
+            count += 1
+    return count
 
 
 def _cp_load_balancer_config():
@@ -863,56 +890,50 @@ class TorchTitanXPUV04Engine(BaseEngine):
         return postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
 
     def _pp_forward_backward(self, micro_batches, loss_function, forward_only) -> list:
-        """GPipe order: every micro-batch forward through this stage, then every backward (torchtitan_xpu_v04_pp)."""
+        """Run the micro-batches through this pipeline stage (schedule and communication: torchtitan_xpu_v04_pp)."""
         pp = self._pp
-        part = self.module[0]
-        grad_ctx = torch.no_grad() if forward_only else nullcontext()
-        saved, output_lst = [], []
-        for idx, micro_batch in enumerate(micro_batches):
+        output_lst: list = []
+
+        def forward(idx, h_in):
+            grad_ctx = torch.no_grad() if forward_only else nullcontext()
             with self.parallelism_context.activate_spmd(), grad_ctx, torch.profiler.record_function(f"pp_fwd{idx}"):
-                micro_batch = micro_batch.to(get_device_id())
+                micro_batch = micro_batches[idx].to(get_device_id())
                 inputs, model_kwargs, output_args = self.prepare_model_inputs(micro_batch)
-                h_in = None
-                if not pp.is_first:
-                    h_in = pp.recv(forward=True)
+                if h_in is not None:
                     if not forward_only:
                         h_in.requires_grad_(True)
                     inputs = h_in
-                if pp.is_last:
-                    log_probs, entropy = self.model_forward_step(
-                        inputs=inputs,
-                        model_kwargs=model_kwargs,
-                        labels=output_args["labels"],
-                        temperature=micro_batch["temperature"],
-                        calculate_entropy=tu.get_non_tensor_data(
-                            data=micro_batch, key="calculate_entropy", default=False
-                        ),
+                if not pp.is_last:
+                    return self.module[0](inputs, **model_kwargs)
+                log_probs, entropy = self.model_forward_step(
+                    inputs=inputs,
+                    model_kwargs=model_kwargs,
+                    labels=output_args["labels"],
+                    temperature=micro_batch["temperature"],
+                    calculate_entropy=tu.get_non_tensor_data(data=micro_batch, key="calculate_entropy", default=False),
+                )
+                model_output = self.prepare_model_outputs(log_probs, entropy, output_args, micro_batch)
+                if loss_function is not None:
+                    loss, metrics = loss_function(
+                        model_output=model_output, data=micro_batch, dp_group=self.get_data_parallel_group()
                     )
-                    model_output = self.prepare_model_outputs(log_probs, entropy, output_args, micro_batch)
-                    if loss_function is not None:
-                        loss, metrics = loss_function(
-                            model_output=model_output, data=micro_batch, dp_group=self.get_data_parallel_group()
-                        )
-                    else:
-                        assert forward_only, "forward_only must be True when loss_function is None"
-                        loss, metrics = torch.tensor(1.0, device=get_device_name()), {}
-                    output_lst.append(
-                        {"model_output": detach_tree(model_output), "loss": loss.detach().item(), "metrics": metrics}
-                    )
-                    saved.append((h_in, loss))
                 else:
-                    out = part(inputs, **model_kwargs)
-                    pp.send(out.detach(), forward=True)
-                    saved.append((h_in, out))
-        if not forward_only:
-            for idx, (h_in, out) in enumerate(saved):
-                with self.parallelism_context.activate_spmd(), torch.profiler.record_function(f"pp_bwd{idx}"):
-                    if pp.is_last:
-                        (out * self._loss_scale).backward()
-                    else:
-                        out.backward(pp.recv(forward=False))
-                    if not pp.is_first:
-                        pp.send(h_in.grad, forward=False)
+                    assert forward_only, "forward_only must be True when loss_function is None"
+                    loss, metrics = torch.tensor(1.0, device=get_device_name()), {}
+                output_lst.append(
+                    {"model_output": detach_tree(model_output), "loss": loss.detach().item(), "metrics": metrics}
+                )
+                return loss
+
+        def backward(idx, h_in, out, grad):
+            with self.parallelism_context.activate_spmd(), torch.profiler.record_function(f"pp_bwd{idx}"):
+                if pp.is_last:
+                    (out * self._loss_scale).backward()
+                else:
+                    out.backward(grad)
+            return None if h_in is None else h_in.grad
+
+        pp_utils.run_schedule(pp, len(micro_batches), forward, backward, forward_only=forward_only)
         _memlog(self, f"after pp forward_backward(forward_only={forward_only}, n_micro={len(micro_batches)})")
         return output_lst
 

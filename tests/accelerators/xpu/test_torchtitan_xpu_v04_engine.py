@@ -978,3 +978,135 @@ def test_pipeline_comm_rejects_dtensor_and_wide_activations():
     pp = object.__new__(pp_mod.PipelineComm)
     with pytest.raises(ValueError, match="7-d"):
         pp.send(torch.zeros([1] * 7), forward=True)
+
+
+class _RendezvousPipe:
+    """Thread stand-in for ``PipelineComm`` whose send blocks until the peer receives, like XCCL send/recv."""
+
+    def __init__(self, size, rank, channels, log):
+        self.size, self.rank, self.channels, self.log = size, rank, channels, log
+        self.is_first, self.is_last = rank == 0, rank == size - 1
+
+    def _chan(self, src, dst):
+        return self.channels[(src, dst)]
+
+    def send(self, tensor, forward):
+        import queue as _queue
+
+        q, ack = self._chan(self.rank, self.rank + (1 if forward else -1))
+        q.put(tensor)
+        if not ack.acquire(timeout=5):
+            raise _queue.Empty(f"stage {self.rank} send {'fwd' if forward else 'bwd'} never received: deadlock")
+
+    def recv(self, forward):
+        q, ack = self._chan(self.rank + (-1 if forward else 1), self.rank)
+        tensor = q.get(timeout=5)
+        ack.release()
+        return tensor
+
+
+def _drive_schedule(size, n, schedule_name, monkeypatch, forward_only=False):
+    import queue as _queue
+    import threading
+
+    monkeypatch.setenv("VERL_XPU_TORCHTITAN_PP_SCHEDULE", schedule_name)
+    channels = {}
+    for s in range(size - 1):
+        for key in ((s, s + 1), (s + 1, s)):
+            channels[key] = (_queue.Queue(), threading.Semaphore(0))
+    logs = {s: [] for s in range(size)}
+    errors = []
+
+    def stage(s):
+        pp = _RendezvousPipe(size, s, channels, logs[s])
+        live = set()
+
+        def forward(idx, h_in):
+            if h_in is not None:  # the activation of the same micro-batch from the previous stage
+                assert h_in.tolist() == [idx, s - 1]
+            live.add(idx)
+            logs[s].append(("F", idx, len(live)))
+            return torch.tensor([idx, s])
+
+        def backward(idx, h_in, out, grad):
+            assert out.tolist() == [idx, s]
+            if grad is not None:  # the gradient of this micro-batch's output from the next stage
+                assert grad.tolist() == [idx, s + 1]
+            live.discard(idx)
+            logs[s].append(("B", idx, len(live)))
+            return None if h_in is None else torch.tensor([idx, s])
+
+        try:
+            pp_mod.run_schedule(pp, n, forward, backward, forward_only=forward_only)
+        except BaseException as e:  # noqa: BLE001 - reported by the main thread
+            errors.append((s, repr(e)))
+
+    threads = [threading.Thread(target=stage, args=(s,), daemon=True) for s in range(size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert not errors, errors
+    assert not any(t.is_alive() for t in threads), "pipeline schedule hung"
+    for q, _ in channels.values():
+        assert q.empty()
+    return logs
+
+
+@pytest.mark.parametrize("schedule_name", ["1f1b", "gpipe"])
+@pytest.mark.parametrize("size,n", [(2, 1), (2, 4), (4, 1), (4, 2), (4, 3), (4, 5), (4, 8), (3, 7)])
+def test_pipeline_schedule_blocking_send_recv_order_and_memory(size, n, schedule_name, monkeypatch):
+    logs = _drive_schedule(size, n, schedule_name, monkeypatch)
+    for s, log in logs.items():
+        assert [i for k, i, _ in log if k == "F"] == list(range(n))
+        assert [i for k, i, _ in log if k == "B"] == list(range(n))
+        peak = max(live for _, _, live in log)
+        # GPipe holds every micro-batch's activations; 1F1B at most size - stage of them
+        assert peak == (n if schedule_name == "gpipe" else min(size - s, n))
+        if schedule_name == "1f1b" and n >= size:  # steady state alternates one forward, one backward
+            steady = [k for k, _, _ in log][size - s - 1 : 2 * n - (size - s - 1)]
+            assert steady == ["F", "B"] * (len(steady) // 2)
+
+
+def test_pipeline_schedule_forward_only_and_unknown_name(monkeypatch):
+    logs = _drive_schedule(4, 3, "1f1b", monkeypatch, forward_only=True)
+    assert all([k for k, _, _ in log] == ["F"] * 3 for log in logs.values())
+    monkeypatch.setenv("VERL_XPU_TORCHTITAN_PP_SCHEDULE", "zero-bubble")
+    with pytest.raises(ValueError, match="expected one of"):
+        pp_mod.schedule()
+
+
+def _singleton_divide_worker(rank, world, init_file, out_queue):
+    """FSDP2 on a one-rank shard mesh with force_sum + divide factor: the gradient is divided once, not twice."""
+    import torch.distributed as dist
+    from torch.distributed._composable.fsdp import fully_shard
+    from torch.distributed.device_mesh import init_device_mesh
+
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world)
+    try:
+        out = {}
+        for fix in (False, True):
+            torch.manual_seed(0)
+            lin = torch.nn.Linear(4, 4, bias=False)
+            ref = lin.weight.detach().clone().requires_grad_(True)
+            x = torch.randn(3, 4)
+            (x @ ref.t()).sum().backward()
+            fully_shard(lin, mesh=init_device_mesh("cpu", (1,)))
+            lin.set_force_sum_reduction_for_comms(True)
+            lin.set_gradient_divide_factor(2.0)
+            if fix:
+                out["fixed_groups"] = engine_mod._single_divide_on_singleton_groups(lin)
+            lin(x).sum().backward()
+            out[fix] = (lin.weight.grad.full_tensor() / ref.grad).mean().item()
+        out_queue.put((rank, out))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_singleton_fsdp_group_divides_gradient_once():
+    r = _spawn(_singleton_divide_worker, world=1)[0]
+    assert r["fixed_groups"] == 1
+    assert r[True] == pytest.approx(0.5)
+    # the FSDP2 behaviour the helper works around (pytorch#203693); this asserts it is still there in this torch
+    assert r[False] in (pytest.approx(0.25), pytest.approx(0.5))

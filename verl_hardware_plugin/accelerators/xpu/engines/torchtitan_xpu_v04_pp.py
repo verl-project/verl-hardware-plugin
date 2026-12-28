@@ -3,8 +3,15 @@
 TorchTitan splits the model into one stage per pipeline rank (``model.pipeline``), shards and loads each stage, and
 owns the optimizer over the local stage. Its pipeline schedules are not used: they size their send/receive buffers
 once, for TorchTitan's fixed-length micro-batches, while verl's packed micro-batches change length every time. This
-engine runs a GPipe order instead (every micro-batch forward, then every backward) with blocking point-to-point
-sends that carry the shape first. The order has no cycle, so blocking XCCL send/recv cannot deadlock.
+engine runs its own schedule with blocking point-to-point sends that carry the shape first
+(``VERL_XPU_TORCHTITAN_PP_SCHEDULE``):
+
+- ``1f1b`` (default): stage ``s`` of ``P`` runs ``P - s - 1`` warm-up forwards, then alternates one forward and one
+  backward, so at most ``P - s`` micro-batches hold activations instead of all of them. The textbook order (send the
+  new activation, then receive the oldest gradient) deadlocks with blocking XCCL send/recv: the next stage is sending
+  that gradient before it receives the activation. Here each stage receives the oldest gradient first, then sends
+  the new activation; every link then sees its sends and receives in the same order, so nothing waits on a cycle.
+- ``gpipe``: every micro-batch forward, then every backward. Same gradients, more activation memory.
 
 Tied embeddings (Qwen3 0.6B-4B): TorchTitan rejects weight tying under PP. The model is built untied, the last stage
 loads its LM head from the checkpoint's token embedding, and after every backward the two copies' gradients are
@@ -27,6 +34,69 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 _DTYPES = [torch.float32, torch.bfloat16, torch.float16, torch.int64, torch.int32, torch.bool, torch.float64]
 _MAX_DIMS = 6
+
+
+_SCHEDULES = ("1f1b", "gpipe")
+
+
+def schedule() -> str:
+    name = os.getenv("VERL_XPU_TORCHTITAN_PP_SCHEDULE", "1f1b").lower()
+    if name not in _SCHEDULES:
+        raise ValueError(f"VERL_XPU_TORCHTITAN_PP_SCHEDULE={name!r}: expected one of {_SCHEDULES}")
+    return name
+
+
+def run_schedule(pp: "PipelineComm", n: int, forward, backward, forward_only: bool = False) -> None:
+    """Run ``n`` micro-batches through this stage; all pipeline communication happens here.
+
+    ``forward(idx, h_in)`` runs micro-batch ``idx`` on this stage (``h_in`` is the previous stage's activation, None
+    on the first stage) and returns the stage output (the loss on the last stage). ``backward(idx, h_in, out, grad)``
+    runs its backward (``grad`` is the next stage's input gradient, None on the last stage) and returns the gradient
+    of ``h_in`` (None on the first stage).
+    """
+
+    def fwd(idx):
+        h_in = None if pp.is_first else pp.recv(forward=True)
+        return idx, h_in, forward(idx, h_in)
+
+    def send_activation(out):
+        if not pp.is_last:
+            pp.send(out.detach(), forward=True)
+
+    def recv_grad():
+        return None if pp.is_last else pp.recv(forward=False)
+
+    def bwd(idx, h_in, out, grad):
+        h_grad = backward(idx, h_in, out, grad)
+        if not pp.is_first:
+            pp.send(h_grad, forward=False)
+
+    if forward_only or schedule() == "gpipe":
+        saved = []
+        for idx in range(n):
+            item = fwd(idx)
+            send_activation(item[2])
+            saved.append(item)
+        if not forward_only:
+            for idx, h_in, out in saved:
+                bwd(idx, h_in, out, recv_grad())
+        return
+    # 1F1B (see the module docstring for the order)
+    warmup = min(pp.size - pp.rank - 1, n)
+    pending = []
+    for idx in range(warmup):
+        item = fwd(idx)
+        send_activation(item[2])
+        pending.append(item)
+    for idx in range(warmup, n):
+        item = fwd(idx)
+        pending.append(item)
+        oldest = pending.pop(0)
+        grad = recv_grad()  # the oldest gradient first, then the new activation
+        send_activation(item[2])
+        bwd(*oldest, grad)
+    for item in pending:
+        bwd(*item, recv_grad())
 
 
 def disable_per_edge_p2p() -> None:
