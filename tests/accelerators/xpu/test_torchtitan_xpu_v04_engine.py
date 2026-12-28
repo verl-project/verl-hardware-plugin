@@ -677,3 +677,304 @@ def _tp_export_worker(rank, world, init_file, out_queue):
 def test_shard_export_under_tensor_parallel_uses_only_plain_shards(world):
     results = _spawn(_tp_export_worker, world)
     assert results == {rank: (True, True) for rank in range(world)}
+
+
+# ---- LoRA ----------------------------------------------------------------------------------------------------
+from verl_hardware_plugin.accelerators.xpu.engines import torchtitan_xpu_v04_lora as lora_mod  # noqa: E402
+
+
+def _lora_model_config(**kw):
+    base = dict(lora_rank=8, lora_alpha=16, target_modules="all-linear", lora={}, lora_adapter_path=None)
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def test_lora_off_by_default():
+    assert lora_mod.lora_settings(_lora_model_config(lora_rank=0)) is None
+
+
+def test_lora_all_linear_maps_to_the_fused_projections():
+    s = lora_mod.lora_settings(_lora_model_config(lora={"merge": True}))
+    assert s["targets"] == ["qkv_linear.wqkv", "attention.wo", "feed_forward.w13", "feed_forward.w2"]
+    assert s["hf_targets"] == ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+    assert (s["rank"], s["alpha"], s["scaling"], s["merge"]) == (8, 16.0, 2.0, True)
+
+
+def test_lora_subset_and_rank_from_the_lora_dict():
+    s = lora_mod.lora_settings(
+        _lora_model_config(lora_rank=0, lora={"rank": 16}, target_modules=["q_proj", "k_proj", "v_proj", "o_proj"])
+    )
+    assert (s["rank"], s["targets"], s["merge"]) == (16, ["qkv_linear.wqkv", "attention.wo"], False)
+
+
+@pytest.mark.parametrize(
+    "kw, error",
+    [
+        (dict(target_modules=["lm_head"]), ValueError),
+        (dict(target_modules=["experts"]), ValueError),
+        (dict(target_modules=["q_proj", "v_proj"]), ValueError),  # k_proj is fused with them
+        (dict(target_modules=["gate_proj"]), ValueError),  # up_proj is fused with it
+        (dict(exclude_modules="o_proj"), NotImplementedError),
+        (dict(target_parameters=["mlp.experts.gate_up_proj"]), NotImplementedError),
+        (dict(lora_rank=0, lora_adapter_path="/x"), ValueError),
+    ],
+)
+def test_lora_rejects_what_it_cannot_do(kw, error):
+    with pytest.raises(error):
+        lora_mod.lora_settings(_lora_model_config(**kw))
+
+
+@pytest.mark.parametrize("flavor", ["debugmodel", "debugmodel_moe"])
+def test_lora_model_trains_only_adapters_and_starts_at_the_base(flavor):
+    module = importlib.import_module("torchtitan.models.qwen3")
+    settings = lora_mod.lora_settings(_lora_model_config())
+    cfg = module.build_model_config(flavor, parallelism=ParallelismConfig(), attn_backend="flex")
+    cfg = lora_mod.apply_lora(cfg, settings)
+    with torch.device("meta"):
+        model = cfg.build()
+    model.to_empty(device="cpu")
+    model.init_states()
+    n = lora_mod.check_lora_model([model], settings)
+    # wqkv and wo in every layer, w13 and w2 only in dense MLP layers: MoE experts stay frozen and un-adapted
+    dense_mlps = sum(hasattr(layer.feed_forward, "w13") for layer in model.layers.values())
+    assert n == 2 * len(model.layers) + 2 * dense_mlps
+    assert (dense_mlps < len(model.layers)) == (flavor == "debugmodel_moe")
+    assert all(m.lora_b.weight.abs().sum() == 0 for m in lora_mod.lora_modules([model]))
+    with lora_mod.adapters_disabled([model]):
+        assert {m._lora_scaling for m in lora_mod.lora_modules([model])} == {0.0}
+    assert {m._lora_scaling for m in lora_mod.lora_modules([model])} == {2.0}
+
+
+def test_lora_b_rows_follow_the_fused_split():
+    """hf_row_index puts each HF module's B rows where the adapter's own split takes them from."""
+    module = importlib.import_module("torchtitan.models.qwen3")
+    cfg = module.build_model_config("debugmodel", parallelism=ParallelismConfig(), attn_backend="flex")
+    with torch.device("meta"):
+        model = cfg.build()
+    adapter = type(model).state_dict_adapter_cls(cfg, None)
+    for key, shape in (
+        ("layers.0.attention.qkv_linear.wqkv.weight", tuple(model.layers["0"].attention.qkv_linear.wqkv.weight.shape)),
+        ("layers.0.feed_forward.w13.weight", tuple(model.layers["0"].feed_forward.w13.weight.shape)),
+    ):
+        b = torch.randn(*shape[:-1], 8)
+        parts = lora_mod.hf_parts(adapter, key, b)
+        rows = lora_mod.hf_row_index(adapter, key, b.shape)
+        assert parts.keys() == rows.keys() and len(parts) in (2, 3)
+        rebuilt = torch.empty_like(b)
+        for name, index in rows.items():
+            assert torch.equal(b.reshape(-1, 8)[index], parts[name])
+            rebuilt.view(-1, 8)[index] = parts[name]
+        assert torch.equal(rebuilt, b)
+
+
+def _lora_export_worker(rank, world, init_file, out_queue):
+    """Merged / base / adapter export of a LoRA model that TorchTitan parallelized (FSDP, or FSDP x TP at 4)."""
+    import importlib
+
+    import torch.distributed as dist
+    from torch.distributed.tensor import distribute_tensor
+    from torchtitan.config import TrainingConfig
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.distributed import parallelism_context as pc_module
+
+    from verl.workers.engine.spec import derive_dtensor_placement, translate_flat_indices
+
+    pc_module.device_type = "cpu"
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world)
+    try:
+        tp = 2 if world == 4 else 1
+        shards = world // tp
+        module = importlib.import_module("torchtitan.models.qwen3")
+        parallelism = ParallelismConfig(
+            data_parallel_shard_degree=shards, tensor_parallel_degree=tp, enable_sequence_parallel=tp > 1
+        )
+        settings = lora_mod.lora_settings(
+            SimpleNamespace(lora_rank=8, lora_alpha=16, target_modules="all-linear", lora={}, lora_adapter_path=None)
+        )
+        cfg = module.build_model_config("debugmodel", parallelism=parallelism, attn_backend="flex")
+        cfg = lora_mod.apply_lora(cfg, settings)
+        context = pc_module.ParallelismContext(
+            dp_replicate=1, dp_shard=shards, cp=1, tp=tp, pp=1, ep=1, world_size=world, enable_sequence_parallel=tp > 1
+        )
+        context.build_mesh()
+        with context.activate_spmd(), torch.device("meta"):
+            model = cfg.build()
+        model = model.parallelize(
+            parallelism_context=context,
+            training=TrainingConfig(),
+            parallelism=parallelism,
+            local_compile_regions=[],
+            activation_remat=None,
+            dump_folder=tempfile.gettempdir(),
+        )
+        with context.activate_spmd():
+            model.to_empty(device="cpu")
+        torch.manual_seed(0)
+        full = {}
+        with torch.no_grad():
+            for name, p in sorted(model.named_parameters()):
+                full[name] = torch.randn(p.shape, dtype=p.dtype) * 0.02
+                p.to_local().copy_(
+                    distribute_tensor(full[name], p.device_mesh, p.placements, src_data_rank=None).to_local()
+                )
+
+        engine = object.__new__(engine_mod.TorchTitanXPUV04Engine)
+        adapter = type(model).state_dict_adapter_cls(cfg, None)
+        engine.engine = SimpleNamespace(state_dict_adapter=adapter, model_parts=[model])
+        engine._is_offload_param = False
+        engine.model_config = SimpleNamespace(path="/base")
+        engine_mod.load_fsdp_model_to_gpu = lambda m: None
+        engine_mod.get_device_id = lambda: "cpu"
+        checks = {}
+        bf = lambda t: t.bfloat16().float()  # noqa: E731
+
+        engine._lora = dict(settings, merge=False)
+        gen, peft = engine.get_per_tensor_param(base_sync_done=False)
+        base = {n: t.float().clone() for n, t in gen}
+        checks["base_has_peft_config"] = peft is not None and peft["r"] == 8 and peft["lora_alpha"] == 16.0
+        q_proj = "model.layers.0.self_attn.q_proj.weight"
+        checks["base_is_hf_only"] = not any("lora" in n for n in base) and q_proj in base
+        checks["base_values"] = torch.equal(
+            base["model.layers.0.mlp.down_proj.weight"], bf(full["layers.0.feed_forward.w2.weight"])
+        ) and torch.equal(base["model.layers.0.mlp.up_proj.weight"], bf(full["layers.0.feed_forward.w13.weight"][1]))
+
+        gen, peft = engine.get_per_tensor_param(base_sync_done=True)
+        ad = {n: t.float().clone() for n, t in gen}
+        n_layers = len(model.layers)
+        checks["adapter_count"] = len(ad) == 2 * 7 * n_layers
+        pre = "base_model.model.model.layers.1."
+        a_qkv = bf(full["layers.1.attention.qkv_linear.wqkv.lora_a.weight"])
+        checks["adapter_shared_a"] = all(
+            torch.equal(ad[f"{pre}self_attn.{m}.lora_A.weight"], a_qkv) for m in ("q_proj", "k_proj", "v_proj")
+        )
+        checks["adapter_stacked_b"] = torch.equal(
+            ad[f"{pre}mlp.up_proj.lora_B.weight"], bf(full["layers.1.feed_forward.w13.lora_b.weight"][1])
+        )
+
+        engine._lora = dict(settings, merge=True)
+        gen, peft = engine.get_per_tensor_param()
+        merged = {n: t.float().clone() for n, t in gen}
+        checks["merged_no_peft"] = peft is None and merged.keys() == base.keys()
+        worst = 0.0
+        for mod in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.down_proj"):
+            name = f"model.layers.1.{mod}.weight"
+            want = base[name] + 2.0 * (ad[f"{pre}{mod}.lora_B.weight"] @ ad[f"{pre}{mod}.lora_A.weight"])
+            worst = max(worst, ((merged[name] - want).abs().max() / want.abs().max()).item())
+        checks["merged_values"] = worst < 2**-6
+        checks["merged_untargeted_same"] = torch.equal(merged["model.norm.weight"], base["model.norm.weight"])
+
+        entries = []
+        for name, local, spec in engine.get_per_tensor_param_shard()[0]:
+            place, contributes, _ = derive_dtensor_placement(spec)
+            if contributes:
+                index = translate_flat_indices(torch.arange(local.numel()), place)
+                entries.append((name, tuple(spec.full_shape), index, local.float().clone()))
+        gathered = [None] * world
+        dist.all_gather_object(gathered, entries)
+        rebuilt = {}
+        for name, shape, index, value in (entry for part in gathered for entry in part):
+            rebuilt.setdefault(name, torch.full(shape, float("nan"))).view(-1)[index.long()] = value
+        checks["shard_merged"] = rebuilt.keys() == merged.keys() and all(
+            torch.equal(rebuilt[n], merged[n]) for n in merged
+        )
+        engine._lora = dict(settings, merge=False)
+        try:
+            engine.get_per_tensor_param_shard()
+            checks["shard_adapter_rejected"] = False
+        except NotImplementedError:
+            checks["shard_adapter_rejected"] = True
+        out_queue.put((rank, checks))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world", [2, 4])  # FSDP 2, and FSDP 2 x TP 2
+def test_lora_export_merged_base_and_adapter(world):
+    results = _spawn(_lora_export_worker, world)
+    for rank in range(world):
+        bad = {k: v for k, v in results[rank].items() if v is not True}
+        assert not bad, (rank, bad)
+
+
+# ---- pipeline parallelism
+
+from verl_hardware_plugin.accelerators.xpu.engines import torchtitan_xpu_v04_pp as pp_mod  # noqa: E402
+
+
+class _FakeAdapter:
+    def to_hf(self, sd):
+        return {("lm_head.weight" if k == "output.weight" else k): v for k, v in sd.items()}
+
+    def from_hf(self, sd):
+        return {("output.weight" if k == "lm_head.weight" else k): v for k, v in sd.items()}
+
+    other = "kept"
+
+
+def test_tied_last_stage_adapter_names_the_head_as_the_embedding():
+    adapter = pp_mod.TiedLastStageAdapter(_FakeAdapter())
+    w = torch.ones(2)
+    assert set(adapter.to_hf({"output.weight": w, "norm.weight": w})) == {"model.embed_tokens.weight", "norm.weight"}
+    assert set(adapter.from_hf({"model.embed_tokens.weight": w, "x": w})) == {"output.weight", "x"}
+    assert adapter.other == "kept"
+
+
+def _pp_comm_worker(rank, world, init_file, out_queue):
+    """dp=2 x pp=2 on gloo: shape-carrying send/recv both ways, stage-ordered stream, tied grad sums."""
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world)
+    try:
+        mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("dp", "pp"))
+        pp = pp_mod.PipelineComm(mesh["pp"], torch.device("cpu"))
+        out = {"first": pp.is_first, "last": pp.is_last, "ranks": pp.ranks}
+
+        # forward: first -> last with a length only the sender knows; then the gradient back
+        if pp.is_first:
+            pp.send(torch.arange(3 * (rank + 2), dtype=torch.bfloat16).view(3, rank + 2), forward=True)
+            back = pp.recv(forward=False)
+            out["back"] = (tuple(back.shape), back.dtype, back.sum().item())
+        else:
+            got = pp.recv(forward=True)
+            out["got"] = (tuple(got.shape), got.dtype)
+            pp.send(torch.full((5, 1, 2), 2.0), forward=False)
+
+        local = iter([(f"s{pp.rank}.a", torch.full((2,), float(pp.rank))), (f"s{pp.rank}.b", torch.tensor([7]))])
+        out["stream"] = [(n, t.tolist()) for n, t in pp.stream(local)]
+
+        group = pp_mod.tied_embedding_group(pp)
+        part = torch.nn.Module()
+        if pp.is_first:
+            part.tok_embeddings = torch.nn.Embedding(4, 2)
+            part.tok_embeddings.weight.grad = torch.ones(4, 2)
+        else:
+            part.lm_head = torch.nn.Linear(2, 4, bias=False)
+            part.lm_head.weight.grad = torch.full((4, 2), 3.0)
+        pp_mod.check_tied_shards(part, pp, group)
+        pp_mod.sum_tied_grads(part, pp, group)
+        out["tied_grad"] = pp_mod.tied_weight(part, pp).grad.unique().tolist()
+        out_queue.put((rank, out))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_pipeline_comm_send_recv_stream_and_tied_grads():
+    results = _spawn(_pp_comm_worker, world=4)
+    for rank, r in results.items():
+        assert r["ranks"] == ([0, 1] if rank < 2 else [2, 3])
+        assert r["first"] == (rank % 2 == 0) and r["last"] == (rank % 2 == 1)
+        if r["first"]:
+            assert r["back"] == ((5, 1, 2), torch.float32, 20.0)
+        else:
+            assert r["got"] == ((3, rank - 1 + 2), torch.bfloat16)
+        assert r["stream"] == [("s0.a", [0.0, 0.0]), ("s0.b", [7]), ("s1.a", [1.0, 1.0]), ("s1.b", [7])]
+        assert r["tied_grad"] == [4.0]
+
+
+def test_pipeline_comm_rejects_dtensor_and_wide_activations():
+    pp = object.__new__(pp_mod.PipelineComm)
+    with pytest.raises(ValueError, match="7-d"):
+        pp.send(torch.zeros([1] * 7), forward=True)

@@ -25,6 +25,8 @@ XPU specifics, same as the 0.3.0 engine:
 - FlexInnerAttention compiles its kernel with ``max_autotune`` and ``coordinate_descent_tuning`` enabled, which
   makes the first step take many minutes on XPU. Set ``VERL_XPU_TORCHTITAN_FLEX_AUTOTUNE=0`` to compile it
   without them.
+- LoRA uses TorchTitan's ``LoRATransform`` (``torchtitan_xpu_v04_lora``). Pipeline parallelism uses TorchTitan's
+  stage split with this engine's own schedule (``torchtitan_xpu_v04_pp``); not yet combined with TP or EP.
 - Context parallelism splits the packed sequence contiguously. ``VERL_XPU_TORCHTITAN_CP_LOAD_BALANCER=headtail``
   or ``ptrr`` selects TorchTitan's load balancers instead (verl has no config field for this).
 
@@ -71,6 +73,9 @@ from verl.workers.engine.fsdp.utils.fsdp_utils import (
     offload_fsdp_optimizer,
 )
 from verl.workers.engine.utils import detach_tree, postprocess_batch_func, prepare_micro_batches
+
+from . import torchtitan_xpu_v04_lora as lora_utils
+from . import torchtitan_xpu_v04_pp as pp_utils
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -489,7 +494,13 @@ def _graphs_flag() -> str:
 
 
 class TorchTitanXPUV04Engine(BaseEngine):
-    """verl engine on TorchTitan >= 0.4 ``TrainingEngine`` (FSDP2, HSDP, TP, CP; flex attention)."""
+    """verl engine on TorchTitan >= 0.4 ``TrainingEngine`` (FSDP2, HSDP, TP, CP, PP, LoRA; flex attention)."""
+
+    _lora: Optional[dict] = None  # torchtitan_xpu_v04_lora.lora_settings, None without LoRA
+    _pp: Optional[pp_utils.PipelineComm] = None  # set by initialize() under pipeline parallelism
+    _pp_tied: bool = False
+    _tied_group = None
+    _lora_hf: dict = {}  # TorchTitan base weight key -> (weight, lora_a, lora_b), refreshed on every export
 
     def __init__(
         self,
@@ -506,13 +517,15 @@ class TorchTitanXPUV04Engine(BaseEngine):
 
         if not self.model_config.use_remove_padding or not self.engine_config.use_remove_padding:
             raise ValueError("The TorchTitan engine only supports `use_remove_padding=True`.")
-        if getattr(self.model_config, "lora_rank", 0) or getattr(self.model_config, "lora_adapter_path", None):
-            raise NotImplementedError("LoRA is not supported by the TorchTitan engine; set model.lora_rank=0")
+        self._lora = lora_utils.lora_settings(self.model_config)
         attn_type = self.engine_config.attn_type
         if attn_type in _CUDA_ONLY_ATTN_TYPES:
             logger.warning("torchtitan attn_type=%s on XPU: %s", attn_type, _CUDA_ONLY_ATTN_TYPES[attn_type])
-        if self.engine_config.pipeline_parallel_size > 1:
-            raise NotImplementedError("Pipeline parallelism is not supported by verl's TorchTitan engine.")
+        pp_size = self.engine_config.pipeline_parallel_size
+        if pp_size > 1:
+            if self.engine_config.tensor_parallel_size > 1 or self.engine_config.expert_parallel_size > 1:
+                raise NotImplementedError("pipeline parallelism with tensor or expert parallelism is not supported yet")
+            pp_utils.disable_per_edge_p2p()
 
         _maybe_disable_flex_autotune()
 
@@ -528,6 +541,9 @@ class TorchTitanXPUV04Engine(BaseEngine):
             enable_sequence_parallel=ec.tensor_parallel_size > 1,
             context_parallel_degree=1,  # set below, after the model config exists (CP needs a transform)
             expert_parallel_degree=ec.expert_parallel_size,
+            pipeline_parallel_degree=ec.pipeline_parallel_size,
+            # TorchTitan builds a schedule this engine does not run (see torchtitan_xpu_v04_pp); it only has to be valid
+            num_pp_microbatches=max(1, ec.pipeline_parallel_size),
         )
         # TorchTitan 0.4 keeps one RoPE cache of [seq_len, 2 * head_dim] fp32 PER LAYER. At the model's full context
         # (40960 for Qwen3) that is 1.1 GiB per model on every rank (28 layers), twice with the ref model, and it
@@ -536,10 +552,16 @@ class TorchTitanXPUV04Engine(BaseEngine):
             self.model_config.hf_config, parallelism=parallelism, max_seq_len=ec.max_seq_len, attn_type=attn_type
         )
         _disable_moe_aux_loss(model_cfg)
+        # TorchTitan rejects weight tying under PP; see torchtitan_xpu_v04_pp for how the tie is kept
+        self._pp_tied = ec.pipeline_parallel_size > 1 and bool(getattr(model_cfg, "enable_weight_tying", False))
+        if self._pp_tied:
+            model_cfg.enable_weight_tying = False
         if ec.context_parallel_size > 1:
             model_cfg = self._apply_context_parallel(model_cfg)
             parallelism.context_parallel_degree = ec.context_parallel_size
             parallelism.context_parallel_load_balancer = _cp_load_balancer_config()
+        if self._lora is not None:
+            model_cfg = lora_utils.apply_lora(model_cfg, self._lora)  # after CP, which TorchTitan requires
         self._seq_len = seq_len
 
         if ec.pad_to_length and ec.pad_to_length_bucket > seq_len:
@@ -678,15 +700,40 @@ class TorchTitanXPUV04Engine(BaseEngine):
             mesh = pc.get_optional_mesh(axis)
             if mesh is not None:
                 is_collect = is_collect and (mesh.get_local_rank() == 0)
+        pp_mesh = pc.get_optional_mesh("pp")
+        if pp_mesh is not None:  # outputs exist on the last stage only
+            is_collect = is_collect and (pp_mesh.get_local_rank() == pp_mesh.size() - 1)
         return is_collect
 
     def initialize(self):
         """Build, parallelize and load the model (TrainingEngine.initialize), then apply the XPU workarounds."""
         self.engine.initialize(hf_assets_path=self.model_config.path)
         self.checkpointer = self.engine.checkpointer
-        self.checkpointer.load()  # initial HF weights
-
         parts = self.module
+        self._pp = None
+        if self.parallelism_context.pp_enabled:
+            assert len(parts) == 1, "one pipeline stage per rank"
+            self._pp = pp_utils.PipelineComm(self.parallelism_context.get_mesh("pp"), self.device)
+        inner_adapter = self.checkpointer.sd_adapter
+        if self._pp_tied and self._pp.is_last:
+            self.checkpointer.sd_adapter = pp_utils.TiedLastStageAdapter(inner_adapter)
+        try:
+            self.checkpointer.load()  # initial HF weights; LoRA adapters keep their init (B = 0)
+        finally:
+            self.checkpointer.sd_adapter = inner_adapter
+        self._tied_group = None
+        if self._pp_tied:
+            self._tied_group = pp_utils.tied_embedding_group(self._pp)
+            if self._tied_group is not None:
+                pp_utils.check_tied_shards(parts[0], self._pp, self._tied_group)
+        if self._lora is not None:
+            n = lora_utils.check_lora_model(parts, self._lora)
+            logger.info("LoRA rank=%d alpha=%s on %d projection(s)", self._lora["rank"], self._lora["alpha"], n)
+            if self._lora["adapter_path"]:
+                loaded = lora_utils.load_adapter(
+                    parts, self.engine.state_dict_adapter, self._lora, self._lora["adapter_path"]
+                )
+                logger.info("Loaded %d LoRA tensors from %s", loaded, self._lora["adapter_path"])
         logger.info(
             "Enabled force_sum_reduction_for_comms on %d FSDP module(s) for XPU",
             _force_sum_reduction_on_all_fsdp_modules(parts),
@@ -696,10 +743,12 @@ class TorchTitanXPUV04Engine(BaseEngine):
         )
         assert len(parts) == 1
         tp_mesh = self.parallelism_context.get_optional_mesh("tp")
-        self._log_prob_head = _ChunkedLogProbHead(
-            parts[0].lm_head.forward, tp_group=None if tp_mesh is None else tp_mesh.get_group()
-        )
-        parts[0].lm_head.forward = self._log_prob_head
+        self._log_prob_head = None
+        if parts[0].lm_head is not None:  # every rank without PP, the last stage with it
+            self._log_prob_head = _ChunkedLogProbHead(
+                parts[0].lm_head.forward, tp_group=None if tp_mesh is None else tp_mesh.get_group()
+            )
+            parts[0].lm_head.forward = self._log_prob_head
         if self._dp_division_pending:
             dp_size = self.get_data_parallel_size()
             for part in parts:
@@ -757,6 +806,12 @@ class TorchTitanXPUV04Engine(BaseEngine):
     def get_model_parallel_group(self):
         raise NotImplementedError
 
+    def disable_adapter(self):
+        """Base-model forward (verl computes ref log-probs on the LoRA actor this way)."""
+        if self._lora is None:
+            return nullcontext()
+        return lora_utils.adapters_disabled(self.module)
+
     def get_context_parallel_group(self):
         mesh = self.parallelism_context.get_optional_mesh("cp")
         return None if mesh is None else mesh.get_group()
@@ -791,6 +846,11 @@ class TorchTitanXPUV04Engine(BaseEngine):
         micro_batches, indices = prepare_micro_batches(
             data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
         )
+        if getattr(self, "_pp", None) is not None:
+            output_lst = self._pp_forward_backward(micro_batches, loss_function, forward_only)
+            if not self._pp.is_last:
+                return {}
+            return postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
         output_lst = []
         ctx = torch.no_grad() if forward_only else nullcontext()
         for idx, micro_batch in enumerate(micro_batches):
@@ -801,6 +861,60 @@ class TorchTitanXPUV04Engine(BaseEngine):
             output_lst.append(output)
         _memlog(self, f"after forward_backward_batch(forward_only={forward_only}, n_micro={len(micro_batches)})")
         return postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
+
+    def _pp_forward_backward(self, micro_batches, loss_function, forward_only) -> list:
+        """GPipe order: every micro-batch forward through this stage, then every backward (torchtitan_xpu_v04_pp)."""
+        pp = self._pp
+        part = self.module[0]
+        grad_ctx = torch.no_grad() if forward_only else nullcontext()
+        saved, output_lst = [], []
+        for idx, micro_batch in enumerate(micro_batches):
+            with self.parallelism_context.activate_spmd(), grad_ctx, torch.profiler.record_function(f"pp_fwd{idx}"):
+                micro_batch = micro_batch.to(get_device_id())
+                inputs, model_kwargs, output_args = self.prepare_model_inputs(micro_batch)
+                h_in = None
+                if not pp.is_first:
+                    h_in = pp.recv(forward=True)
+                    if not forward_only:
+                        h_in.requires_grad_(True)
+                    inputs = h_in
+                if pp.is_last:
+                    log_probs, entropy = self.model_forward_step(
+                        inputs=inputs,
+                        model_kwargs=model_kwargs,
+                        labels=output_args["labels"],
+                        temperature=micro_batch["temperature"],
+                        calculate_entropy=tu.get_non_tensor_data(
+                            data=micro_batch, key="calculate_entropy", default=False
+                        ),
+                    )
+                    model_output = self.prepare_model_outputs(log_probs, entropy, output_args, micro_batch)
+                    if loss_function is not None:
+                        loss, metrics = loss_function(
+                            model_output=model_output, data=micro_batch, dp_group=self.get_data_parallel_group()
+                        )
+                    else:
+                        assert forward_only, "forward_only must be True when loss_function is None"
+                        loss, metrics = torch.tensor(1.0, device=get_device_name()), {}
+                    output_lst.append(
+                        {"model_output": detach_tree(model_output), "loss": loss.detach().item(), "metrics": metrics}
+                    )
+                    saved.append((h_in, loss))
+                else:
+                    out = part(inputs, **model_kwargs)
+                    pp.send(out.detach(), forward=True)
+                    saved.append((h_in, out))
+        if not forward_only:
+            for idx, (h_in, out) in enumerate(saved):
+                with self.parallelism_context.activate_spmd(), torch.profiler.record_function(f"pp_bwd{idx}"):
+                    if pp.is_last:
+                        (out * self._loss_scale).backward()
+                    else:
+                        out.backward(pp.recv(forward=False))
+                    if not pp.is_first:
+                        pp.send(h_in.grad, forward=False)
+        _memlog(self, f"after pp forward_backward(forward_only={forward_only}, n_micro={len(micro_batches)})")
+        return output_lst
 
     def prepare_model_inputs(self, micro_batch: TensorDict):
         pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
@@ -905,6 +1019,8 @@ class TorchTitanXPUV04Engine(BaseEngine):
 
     def optimizer_step(self):
         optim = self.engine.optim
+        if getattr(self, "_tied_group", None) is not None:
+            pp_utils.sum_tied_grads(self.module[0], self._pp, self._tied_group)
         grad_norm = optim.gradient_clipper.clip_grad_norm_(
             optim.parameters, optim.config.max_norm, parallelism_context=self.parallelism_context
         )
@@ -1011,7 +1127,10 @@ class TorchTitanXPUV04Engine(BaseEngine):
         adapter = self.engine.state_dict_adapter
         if adapter is not None:
             params = adapter.to_hf(params)
-        if "model.embed_tokens.weight" in params and "lm_head.weight" not in params:
+        if self._pp_tied:
+            if self._pp.is_first:
+                params.pop("lm_head.weight", None)  # the last stage sends its own, identical, copy
+        elif "model.embed_tokens.weight" in params and "lm_head.weight" not in params:
             params["lm_head.weight"] = params["model.embed_tokens.weight"]
         return params
 
@@ -1025,8 +1144,11 @@ class TorchTitanXPUV04Engine(BaseEngine):
         if self._is_offload_param:
             for m in self.module:
                 offload_fsdp_model_to_cpu(m)
+        lora_state = lora_utils.split_lora_state(params) if self._lora is not None else {}
         # to_hf names only the experts in this rank's shard, so gather each expert stack before converting it
         experts = {name: params.pop(name) for name in list(params) if ".routed_experts." in name}
+        # adapted weights are converted one at a time at export (merged, or as the base for a vLLM LoRA)
+        self._lora_hf = {k: (params.pop(k), a, b) for k, (a, b) in lora_state.items()}
         dense = self._to_hf_named_params(params)
         params.clear()
         return dense, experts
@@ -1041,10 +1163,44 @@ class TorchTitanXPUV04Engine(BaseEngine):
                 yield hf_name, weight.clone()
             del full
 
-    def get_per_tensor_param(self, **kwargs):
+    def _lora_mode(self, base_sync_done: bool) -> Optional[str]:
+        """None (no LoRA), "merged", "base" (base weights for a LoRA rollout) or "adapter"."""
+        if self._lora is None:
+            return None
+        if self._lora["merge"]:
+            return "merged"
+        return "adapter" if base_sync_done else "base"
+
+    def _peft_config(self, mode: Optional[str]):
+        if mode in ("base", "adapter"):
+            return lora_utils.peft_config_dict(self._lora, self.model_config.path)
+        return None
+
+    def _iter_lora_weights(self, merged: bool, device):
+        """HF weights of the adapted projections: ``W + alpha / r * B @ A`` when merged, else ``W``."""
+        adapter = self.engine.state_dict_adapter
+        for key, (w, a, b) in self._lora_hf.items():
+            if merged:
+                full = lora_utils.merged_weight(w, a, b, self._lora["scaling"], device)
+            else:
+                full = lora_utils._full(w, device).to(torch.bfloat16)
+            yield from lora_utils.hf_parts(adapter, key, full).items()
+
+    def get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
+        """Full HF weights. Under LoRA: merged (model.lora.merge), or the base / the adapter for a vLLM LoRA."""
         _memlog(self, "get_per_tensor_param start")
         dense, experts = self._hf_named_state()
         device = get_device_id()
+        mode = self._lora_mode(base_sync_done)
+
+        if mode == "adapter":
+            dense.clear()
+            experts.clear()
+            lora_state = {k: (a, b) for k, (_, a, b) in self._lora_hf.items()}
+            gen = lora_utils.iter_adapter_tensors(self.engine.state_dict_adapter, lora_state, device)
+            if getattr(self, "_pp", None) is not None:
+                gen = self._pp.stream(gen)
+            return gen, self._peft_config(mode)
 
         def _gen():
             for name, param in dense.items():
@@ -1052,9 +1208,13 @@ class TorchTitanXPUV04Engine(BaseEngine):
                     yield name, param.to(device, non_blocking=True).full_tensor().to(torch.bfloat16, non_blocking=True)
                 else:
                     yield name, param
+            yield from self._iter_lora_weights(mode == "merged", device)
             yield from self._iter_hf_experts(experts, device)
 
-        return _gen(), None
+        gen = _gen()
+        if getattr(self, "_pp", None) is not None:  # every rank's rollout needs every stage's weights
+            gen = self._pp.stream(gen)
+        return gen, self._peft_config(mode)
 
     def get_per_tensor_param_shard(self, **kwargs):
         """Yield ``(hf_name, local_flat_shard, ShardSpec)``, in the same order on every rank.
@@ -1065,6 +1225,13 @@ class TorchTitanXPUV04Engine(BaseEngine):
         """
         from verl.workers.engine.spec import ShardSpec
 
+        if getattr(self, "_pp", None) is not None:
+            raise NotImplementedError("sharded weight export is not supported with pipeline parallelism")
+        if self._lora is not None and not self._lora["merge"]:
+            raise NotImplementedError(
+                "sharded weight export under LoRA sends merged weights only: "
+                "set actor_rollout_ref.model.lora.merge=True"
+            )
         dense, experts = self._hf_named_state()
         device = get_device_id()
 
@@ -1078,6 +1245,8 @@ class TorchTitanXPUV04Engine(BaseEngine):
                     param = param.full_tensor()
                 local = param.to_local() if isinstance(param, DTensor) else param
                 yield name, _wire(local).reshape(-1), ShardSpec.from_param(param)
+            for name, weight in self._iter_lora_weights(True, device):  # merged, gathered in full
+                yield name, weight.reshape(-1), ShardSpec(full_shape=tuple(weight.shape))
             for name, weight in self._iter_hf_experts(experts, device):
                 yield name, weight.reshape(-1), ShardSpec(full_shape=tuple(weight.shape))
 
