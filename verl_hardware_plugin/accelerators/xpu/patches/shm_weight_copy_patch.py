@@ -24,6 +24,7 @@ Import order: the sender module is usually imported after the platform is built,
 one-shot import hook runs the patch right after the module has been executed.
 """
 
+import contextlib
 import functools
 import importlib.abc
 import importlib.machinery
@@ -98,12 +99,17 @@ class _PatchAfterImport(importlib.abc.MetaPathFinder):
         def exec_module(module):
             # Stay installed until the module has really run, so a failed import can be retried.
             original_exec(module)
-            if self in sys.meta_path:
-                sys.meta_path.remove(self)
+            _remove_hooks()
             _try_patch(module)
 
         spec.loader.exec_module = exec_module
         return spec
+
+
+def _remove_hooks() -> None:
+    for hook in [f for f in sys.meta_path if isinstance(f, _PatchAfterImport)]:
+        with contextlib.suppress(ValueError):  # another thread has just removed it
+            sys.meta_path.remove(hook)
 
 
 def _wait_for_import(name: str) -> None:
@@ -126,8 +132,7 @@ class _PatchOnFirstUse(types.ModuleType):
     def __getattribute__(self, name):
         value = super().__getattribute__(name)
         if name == "BucketedWeightSender":
-            for hook in [f for f in sys.meta_path if isinstance(f, _PatchAfterImport)]:
-                sys.meta_path.remove(hook)
+            _remove_hooks()
             _try_patch(self)
             self.__class__ = types.ModuleType  # last, so no other thread can get the class unpatched
         return value
@@ -140,15 +145,13 @@ def apply() -> None:
     _applied = True
     # Install the hook first, so an import that starts from here on is patched. An import that is already running
     # may have missed the hook: wait for it before looking the module up.
-    hook = _PatchAfterImport()
-    sys.meta_path.insert(0, hook)
+    sys.meta_path.insert(0, _PatchAfterImport())
     _wait_for_import(_SENDER_MODULE)
     mod = sys.modules.get(_SENDER_MODULE)
     if mod is None:
         return
     if _is_complete(mod):
-        if hook in sys.meta_path:
-            sys.meta_path.remove(hook)
+        _remove_hooks()
         _try_patch(mod)
     else:
         # The platform is being built from inside the sender's own import, so the class does not exist yet. Code

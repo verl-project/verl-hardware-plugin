@@ -160,6 +160,28 @@ def test_apply_from_inside_the_senders_own_import(monkeypatch, fresh_apply, tmp_
     assert not any(isinstance(f, patch._PatchAfterImport) for f in sys.meta_path)
 
 
+def test_two_threads_may_use_the_sender_first_at_the_same_time(monkeypatch, fresh_apply):
+    import threading
+
+    monkeypatch.setitem(sys.modules, patch._SENDER_MODULE, mod := types.ModuleType(patch._SENDER_MODULE))
+    patch.apply()  # the module is still empty, so the patch waits for the first use
+    vars(mod).update(vars(_sender_module()))
+    both_hold_the_hook, real_remove, seen = threading.Barrier(2, timeout=10), list.remove, []
+
+    class MetaPath(list):
+        def remove(self, item):
+            both_hold_the_hook.wait()
+            real_remove(self, item)
+
+    monkeypatch.setattr(sys, "meta_path", MetaPath(sys.meta_path))
+    threads = [threading.Thread(target=lambda: seen.append(mod.BucketedWeightSender)) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(seen) == 2 and seen[0]._init_buffer._xpu_blocking_shm_copy
+
+
 def test_failed_reentrant_import_is_patched_on_the_next_attempt(monkeypatch, fresh_apply, tmp_path):
     import importlib
 
