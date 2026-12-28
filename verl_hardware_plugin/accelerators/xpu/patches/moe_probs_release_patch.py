@@ -77,6 +77,11 @@ def _wait_for_import(name: str) -> None:
         pass
 
 
+def _still_importing(mod) -> bool:
+    """Whether `mod` is still executing: importlib sets `__spec__._initializing` for that time."""
+    return bool(getattr(getattr(mod, "__spec__", None), "_initializing", False))
+
+
 def _releasing(combine_postprocess, attr: str):
     @functools.wraps(combine_postprocess)
     def wrapper(self, *args, **kwargs):
@@ -153,8 +158,8 @@ def apply() -> None:
         except ValueError:
             pass
     _wait_for_import(_DISPATCHER_MODULE)
-    if not hasattr(mod, "MoEAlltoAllTokenDispatcher"):  # module still executing in another thread
+    if _still_importing(mod):  # a reentrant import from inside the module, or a concurrent one not waited for
         logger.info("moe_probs_release_patch: %s is not fully imported yet, skipped", _DISPATCHER_MODULE)
         return
-    _patch_dispatcher_module(mod)
+    _patch_dispatcher_module(mod)  # skips each dispatcher class this Megatron does not have
     _applied = True

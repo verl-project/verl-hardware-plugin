@@ -108,6 +108,29 @@ def test_missing_class_or_method_is_skipped(monkeypatch):
     assert not hasattr(mod.MoEAlltoAllTokenDispatcher, "combine_postprocess")
 
 
+def test_loaded_module_with_only_allgather_dispatcher_is_patched(monkeypatch):
+    mod = _fake_dispatcher_module()
+    del mod.MoEAlltoAllTokenDispatcher
+    _apply_to_loaded(monkeypatch, mod)
+    dispatcher = mod.MoEAllGatherTokenDispatcher()
+    dispatcher.dispatch_postprocess("h", "p")
+    dispatcher.combine_postprocess("h2")
+    assert dispatcher.local_probs is None
+
+
+def test_module_still_importing_is_skipped_then_patched(monkeypatch):
+    mod = _fake_dispatcher_module()
+    original = mod.MoEAlltoAllTokenDispatcher.combine_postprocess
+    mod.__spec__ = importlib.machinery.ModuleSpec(patch_mod._DISPATCHER_MODULE, None)
+    mod.__spec__._initializing = True  # what importlib sets while the module executes
+    _apply_to_loaded(monkeypatch, mod)
+    assert mod.MoEAlltoAllTokenDispatcher.combine_postprocess is original
+    assert patch_mod._applied is False  # a later apply() must still patch it
+    mod.__spec__._initializing = False
+    patch_mod.apply()
+    assert getattr(mod.MoEAlltoAllTokenDispatcher.combine_postprocess, patch_mod._MARK, False)
+
+
 def test_import_hook_installed_when_module_not_loaded(monkeypatch):
     monkeypatch.setattr(patch_mod, "_xpu_available", lambda: True)
     n = len(sys.meta_path)
