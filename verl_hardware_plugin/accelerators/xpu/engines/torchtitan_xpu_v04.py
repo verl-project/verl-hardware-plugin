@@ -593,6 +593,8 @@ class TorchTitanXPUV04Engine(BaseEngine):
             if self.engine_config.tensor_parallel_size > 1 or self.engine_config.expert_parallel_size > 1:
                 raise NotImplementedError("pipeline parallelism with tensor or expert parallelism is not supported yet")
             pp_utils.disable_per_edge_p2p()
+            if pp_utils.allow_schedule_without_metadata_cleanup():
+                logger.info("no-op register_post_metadata_inference_cleanup for TorchTitan's unused schedule")
 
         _maybe_disable_flex_autotune()
 

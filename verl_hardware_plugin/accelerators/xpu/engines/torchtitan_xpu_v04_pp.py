@@ -109,6 +109,23 @@ def disable_per_edge_p2p() -> None:
         dist_config.pipeline_per_edge_p2p = False
 
 
+def allow_schedule_without_metadata_cleanup() -> bool:
+    """Let TorchTitan main build its pipeline schedule on a torch without ``register_post_metadata_inference_cleanup``.
+
+    TorchTitan main registers an FSDP iteration-state reset through that method, which torch 2.15 does not have; the
+    reset runs after the schedule's own metadata inference. This engine builds TorchTitan's schedule but never runs
+    it (``run_schedule`` drives the stages and ``PipelineComm`` sends the shapes), so the method has nothing to do
+    here. A no-op is added only where torch lacks it. Returns whether it was added.
+    """
+    from torch.distributed.pipelining import schedules
+
+    base = schedules._PipelineSchedule
+    if hasattr(base, "register_post_metadata_inference_cleanup"):
+        return False
+    base.register_post_metadata_inference_cleanup = lambda self, fn: None
+    return True
+
+
 class PipelineComm:
     """This rank's place in its pipeline group and blocking shape-carrying send/recv to the neighbours.
 

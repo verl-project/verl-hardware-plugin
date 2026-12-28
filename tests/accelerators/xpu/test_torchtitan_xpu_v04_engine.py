@@ -1100,6 +1100,25 @@ def test_pipeline_schedule_blocking_send_recv_order_and_memory(size, n, schedule
             assert steady == ["F", "B"] * (len(steady) // 2)
 
 
+def test_metadata_cleanup_noop_only_where_torch_lacks_it(monkeypatch):
+    from torch.distributed.pipelining import schedules
+
+    name = "register_post_metadata_inference_cleanup"
+    base = schedules._PipelineSchedule
+    native = vars(base).get(name)
+    if native is not None:  # newer torch: left alone
+        assert pp_mod.allow_schedule_without_metadata_cleanup() is False
+        assert vars(base)[name] is native
+        monkeypatch.delattr(base, name)  # restored after the test
+    else:
+        monkeypatch.setattr(base, name, None, raising=False)
+        monkeypatch.delattr(base, name)  # removes the no-op again after the test
+    assert pp_mod.allow_schedule_without_metadata_cleanup() is True
+    calls = []
+    assert getattr(base, name)(object(), lambda: calls.append(1)) is None and not calls
+    assert pp_mod.allow_schedule_without_metadata_cleanup() is False  # added once
+
+
 def test_pipeline_schedule_forward_only_and_unknown_name(monkeypatch):
     logs = _drive_schedule(4, 3, "1f1b", monkeypatch, forward_only=True)
     assert all([k for k, _, _ in log] == ["F"] * 3 for log in logs.values())
