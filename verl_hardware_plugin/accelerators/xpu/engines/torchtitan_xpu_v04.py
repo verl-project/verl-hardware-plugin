@@ -21,7 +21,8 @@ XPU specifics, same as the 0.3.0 engine:
 - ``ReduceOp.AVG`` aborts under oneCCL, so ``set_force_sum_reduction_for_comms`` is applied to every FSDP2 module.
 - Qwen3 q/k-norm leaves q and k in fp32 while v is bf16 and FlexAttention backward rejects mixed dtypes, so a
   forward pre-hook casts q/k to v's dtype.
-- Only flex attention is supported: varlen needs a torch build with the XPU varlen kernel.
+- Use flex attention on torch 2.15. Varlen needs the XPU varlen kernel, which the torch 2.17 nightly has (it matches
+  Hugging Face there) and torch 2.15 does not.
 - FlexInnerAttention compiles its kernel with ``max_autotune`` and ``coordinate_descent_tuning`` enabled, which
   makes the first step take many minutes on XPU. Set ``VERL_XPU_TORCHTITAN_FLEX_AUTOTUNE=0`` to compile it
   without them.
@@ -97,7 +98,7 @@ _DEFAULT_ROPE_CACHE_LEN = 8192
 _LM_HEAD_CHUNK_TOKENS = 512
 
 _CUDA_ONLY_ATTN_TYPES = {
-    "varlen": "needs the XPU varlen kernel, which only newer torch builds carry; use attn_type=flex",
+    "varlen": "needs the XPU varlen kernel (in the torch 2.17 nightly, not in 2.15); otherwise use attn_type=flex",
     "flex_flash": "needs Hopper/Blackwell (CUDA capability >= 9.0); use attn_type=flex",
 }
 

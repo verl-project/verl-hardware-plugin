@@ -96,7 +96,7 @@ Settings to use on XPU (for both `actor_rollout_ref.actor.torchtitan` and `actor
 
 | Setting | Why |
 |---------|-----|
-| `attn_type=flex` | varlen attention needs an XPU varlen kernel that torch does not ship yet |
+| `attn_type=flex` | on torch 2.15; `attn_type=varlen` needs the XPU varlen kernel, which the torch 2.17 nightly has and 2.15 does not |
 | `VERL_XPU_TORCHTITAN_FLEX_AUTOTUNE=0` | without it the flex kernel compiles with max-autotune and the first step takes many minutes |
 | `ref.torchtitan.param_offload=True` | for 4B and larger models on a 24 GB card; the reference model otherwise runs out of memory next to vLLM |
 | `CCL_BUFFER_CACHE=0` | for expert parallelism (MoE all-to-all); oneCCL's buffer cache grows without bound on uneven all-to-all |
