@@ -17,7 +17,7 @@ verl's engine imports `cupy` at module level, defaults its buckets to `device="c
 | `device="cuda"` (engine default, or set in `engine_kwargs`) | `cpu`: host buckets, registered with NIXL as host memory |
 | `device="xpu"` set explicitly | kept; see below |
 | `pin_memory=True` for every non-CUDA bucket | kept for host buckets, dropped for XPU buckets, because torch can only pin host memory |
-| module-level `import cupy` | an empty stand-in module is there only while verl's module is imported, so other libraries still see that `cupy` is missing |
+| module-level `import cupy` | if `cupy` cannot be imported, an empty stand-in module is there only while verl's module is imported, so other libraries still see that `cupy` is missing |
 | `torch.cuda.synchronize()` | `torch.xpu.synchronize()` |
 | `build_topology` with one rollout worker | rollout agents are sliced off first; verl's negative offsets return the whole list when there is a single worker |
 
@@ -29,8 +29,7 @@ They need NIXL built on a UCX with Level Zero support: UCX `--with-ze`, then NIX
 
 ## Not covered
 
-- Real RDMA between nodes was not measured.
-- `mooncake`: the engine selects its transport as `"rdma"` for everything except NPU; there is no XPU path to translate to yet.
+- A CUDA trainer with exactly one XPU rollout worker: the checkpoint manager then uses verl's own topology code on the CUDA node, which this engine does not change, and the setup stops before the first transfer. Use two or more rollout workers until verl's `build_topology` is fixed.
 
 ## If upstream changes
 

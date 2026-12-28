@@ -29,8 +29,11 @@ Only when torch sees an XPU and no CUDA device, and `mooncake` imports. A CUDA n
 
 Overrides: `VERL_XPU_MOONCAKE_DEVICE=cpu|xpu`, `VERL_XPU_MOONCAKE_PROTOCOL=tcp|rdma`.
 
+## CUDA trainer with an XPU rollout
+
+Set `MC_USE_TENT=0` on both sides. The CUDA wheel has no TENT, a TENT engine cannot connect to a classic one, and this engine turns TENT on when the variable is unset. The CUDA node keeps verl's own engine; keep host buckets (`cpu`) on the XPU side.
+
 ## Not covered
 
-- RDMA and dma-buf transfers between nodes were not measured.
-- A CUDA trainer with an XPU rollout: this engine is not registered on the CUDA node, and the Intel to NVIDIA route is not validated.
+- dma-buf transfers between nodes were not measured.
 - `device="xpu"` buckets over a real weight sync were not measured.

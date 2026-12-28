@@ -29,8 +29,7 @@ def core(monkeypatch):
         stub = types.ModuleType(name)
         stub.__getattr__ = lambda attr: MagicMock()
         monkeypatch.setitem(sys.modules, name, stub)
-    monkeypatch.delitem(sys.modules, "cupy", raising=False)
-    monkeypatch.setattr(xne.importlib.util, "find_spec", lambda name, *a: None if name == "cupy" else MagicMock())
+    monkeypatch.setitem(sys.modules, "cupy", None)  # makes "import cupy" fail
     monkeypatch.delitem(sys.modules, CORE, raising=False)
     monkeypatch.delenv(xne.DEVICE_ENV, raising=False)
     yield
@@ -113,6 +112,16 @@ def test_cupy_stand_in_is_safe_to_introspect_and_goes_away(monkeypatch):
         assert importlib.util.find_spec("cupy") is stub.__spec__  # raises ValueError without a spec
     assert "cupy" not in sys.modules
     assert importlib.util.find_spec("cupy") is None
+
+
+def test_cupy_stand_in_replaces_an_installed_but_broken_cupy(monkeypatch, tmp_path):
+    (tmp_path / "cupy.py").write_text("raise ImportError('libcudart.so: cannot open shared object file')\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "cupy", raising=False)
+    assert importlib.util.find_spec("cupy") is not None
+    with xne._cupy_stub():
+        assert isinstance(sys.modules["cupy"], xne._MissingCupy)
+    assert "cupy" not in sys.modules
 
 
 def test_cupy_stand_in_is_removed_when_the_import_fails(core):

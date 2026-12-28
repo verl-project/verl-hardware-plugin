@@ -41,7 +41,6 @@ needed. See ``docs/accelerators/xpu/nixl_checkpoint_engine.md``.
 import contextlib
 import importlib
 import importlib.machinery
-import importlib.util
 import inspect
 import logging
 import os
@@ -123,8 +122,12 @@ class _TorchShim:
 
 @contextlib.contextmanager
 def _cupy_stub():
-    """Provide a ``cupy`` to import for the duration of the block, unless a real one is there."""
-    if "cupy" in sys.modules or importlib.util.find_spec("cupy") is not None:
+    """Provide a ``cupy`` to import for the duration of the block, unless a real one works."""
+    try:
+        importlib.import_module("cupy")  # find_spec() is not enough: a CUDA cupy may be installed but not loadable
+    except ImportError:
+        pass
+    else:
         yield
         return
     stub = _MissingCupy("cupy")
