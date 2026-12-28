@@ -12,8 +12,8 @@ import types
 from unittest.mock import MagicMock
 
 import pytest
-import verl.utils.distributed.device as core_device
 
+import verl.utils.distributed.device as core_device
 from verl_hardware_plugin.accelerators.xpu.engines import xpu_mooncake_checkpoint_engine as xme
 
 CORE = "verl.checkpoint_engine.mooncake_checkpoint_engine"
@@ -143,7 +143,7 @@ def test_core_transfer_engine_is_restored_after_construction(engine_cls):
 
 def test_core_transfer_engine_is_restored_when_construction_fails(engine_cls):
     module = sys.modules[CORE]
-    with pytest.raises(Exception):
+    with pytest.raises(TypeError):
         engine_cls(bucket_size=4096, no_such_argument=True)
     assert module.TransferEngine is FakeTransferEngine
 
