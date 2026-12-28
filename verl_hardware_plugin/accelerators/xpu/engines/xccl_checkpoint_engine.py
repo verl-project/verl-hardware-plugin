@@ -90,12 +90,12 @@ def _broadcast(pg: dist.ProcessGroup, tensor: torch.Tensor) -> None:
 def _sync_stream(tensor: torch.Tensor) -> None:
     """Block the host until the work queued so far on the current stream of ``tensor``'s device is done.
 
-    This is the only kind of wait the engine does. ``torch.xpu.synchronize()`` (and ``torch.xpu.empty_cache()``,
-    which synchronizes the device too) waits for every queue on the device, including the queues oneCCL keeps for
-    its own work. A collective there only completes once every peer has joined it, so a rank that waits for the whole
-    device while a peer is not there yet blocks itself, and with it the peer: the weight sync hangs after a few
-    rounds. Waiting on the stream that the copies and the collective's completion were queued on gives the same
-    ordering guarantees for the buffers without depending on oneCCL's internal queues.
+    This is the only kind of wait the engine does during a transfer. ``torch.xpu.synchronize()`` (and
+    ``torch.xpu.empty_cache()``, which synchronizes the device too) waits for every queue on the device, including the
+    queues oneCCL keeps for its own work. A collective there only completes once every peer has joined it, so a rank
+    that waits for the whole device while a peer is not there yet blocks itself, and with it the peer: the weight sync
+    hangs after a few rounds. Waiting on the stream that the copies and the collective's completion were queued on
+    gives the same ordering guarantees for the buffers without depending on oneCCL's internal queues.
     """
     torch.xpu.current_stream(tensor.device).synchronize()
 
@@ -304,10 +304,13 @@ class XCCLCheckpointEngine(CheckpointEngine):
             self.rank = -1
             self.world_size = -1
 
-        # No torch.xpu.empty_cache() here: it synchronizes the whole device (see _sync_stream) while holding the GIL.
-        # The buffers go back to torch's caching allocator, and the next sync allocates the same sizes again.
+        # Give the buckets back to the device: verl restores vLLM's KV cache, in another process on the same card,
+        # right after finalize(), and two retained buckets may be the memory it needs. empty_cache() waits for the
+        # whole device, which is safe only here: verl calls finalize() after every rank has finished its transfer, so
+        # no collective is still waiting for a peer (see _sync_stream).
         self.send_buf = None
         self.recv_buf = None
+        torch.xpu.empty_cache()
 
     @staticmethod
     def _single_sender_ranks(actor_wg_world_size: int) -> list[int]:

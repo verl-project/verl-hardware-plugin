@@ -414,11 +414,50 @@ def test_relay_waits_on_a_stream_only(monkeypatch):
     assert wire and fake.log == ["stream"]
 
 
-def test_finalize_does_not_empty_the_cache(monkeypatch):
-    monkeypatch.setattr(engine.torch, "xpu", _FakeXPU())
+def test_finalize_releases_the_buckets_before_emptying_the_cache(monkeypatch):
+    """verl restores vLLM's KV cache right after finalize(), so the buckets must not stay in this process's cache."""
     eng = _wire_engine(0, None, None, bucket_size=16)
+    fake, held = _FakeXPU(), []
+    fake.empty_cache = lambda: held.append((eng.send_buf, eng.recv_buf))
+    monkeypatch.setattr(engine.torch, "xpu", fake)
     eng.finalize()
-    assert eng.send_buf is None and eng.recv_buf is None
+    assert held == [(None, None)]
+
+
+class _DeferredXPU(_FakeXPU):
+    """Queued work runs only when the stream it was queued on is synchronized."""
+
+    def __init__(self):
+        super().__init__()
+        self.queued = []
+
+    def current_stream(self, device=None):
+        stream = _FakeStream(self.log)
+        stream.synchronize = lambda: [self.queued.pop(0)() for _ in range(len(self.queued))]
+        return stream
+
+
+def test_wait_for_complete_returns_after_the_broadcast_has_run(monkeypatch):
+    import asyncio
+
+    import torch
+
+    fake = _DeferredXPU()
+    monkeypatch.setattr(engine.torch, "xpu", fake)
+    sent = torch.arange(16, dtype=torch.uint8)
+
+    class DeferredPG:
+        def broadcast(self, tensors, opts):
+            fake.queued.append(lambda: tensors[0].copy_(sent))
+            return _Work()
+
+    async def receive():
+        bucket = torch.zeros(16, dtype=torch.uint8)
+        socket = _WireSocket([("t", {"bucket_meta": {}, "length": 16, "is_last": True})])
+        await engine.BroadcastOperation(1, DeferredPG(), bucket, None, socket, "t").wait_for_complete()
+        return bucket
+
+    assert torch.equal(asyncio.run(receive()), sent)
 
 
 def test_engine_source_has_no_device_wide_wait():
@@ -428,4 +467,5 @@ def test_engine_source_has_no_device_wide_wait():
     code = "\n".join(line.split("#")[0] for line in src.splitlines())
     # mentions in docstrings are fine; calls are not
     assert "torch.xpu.synchronize()" not in code.replace("``torch.xpu.synchronize()``", "")
-    assert "empty_cache()" not in code.replace("``torch.xpu.empty_cache()``", "")
+    # the only cache release is in finalize(), after every rank has finished its transfer
+    assert code.replace("``torch.xpu.empty_cache()``", "").count("torch.xpu.empty_cache()") == 1
