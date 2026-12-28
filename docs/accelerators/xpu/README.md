@@ -72,10 +72,22 @@ on B60. It applies only when all of these hold; otherwise verl's kernels run unc
 
 `VERL_XPU_FUSED_LOGPROB_TILE="BM,BN,BK,num_warps,num_stages"` overrides the tile, for example to try an unlisted device.
 
-verl's dispatcher for this backend (`_get_backend_kernels` in `verl/utils/kernel/linear_cross_entropy/triton/lce_kernel.py`)
+verl's dispatcher for this backend (`_get_backend_kernels` in `verl/workers/kernel/linear_cross_entropy/triton/lce_kernel.py`)
 lists only `cuda` and `npu` and raises `Unsupported device type: xpu` otherwise. The patch `fused_logprob_dispatch_patch`
 makes `xpu` use the same kernels as `cuda`. It does nothing if verl already accepts `xpu`; switch it off with
 `VERL_XPU_FUSED_LOGPROB_DISPATCH_PATCH=0`.
+
+The same patch also switches those kernels from `triton.language.extra.cuda.libdevice` to the backend-dispatching
+`triton.language.extra.libdevice`, which Triton resolves to Intel's math library for XPU kernels (and to CUDA's for
+CUDA kernels). The CUDA one compiles softcap (`libdevice.tanh`) to an NVIDIA function Intel's Triton cannot link, and
+the kernel then fails to load with `ZE_RESULT_ERROR_INVALID_MODULE_UNLINKED`. A verl that already imports the
+backend-dispatching module is left alone.
+
+On XPU it also makes the default backward accumulate dHidden in fp32 across vocabulary chunks, as it does on CUDA.
+verl enables that only when `hidden.is_cuda`, so on XPU dHidden was rounded to bf16 after every 9504-column vocabulary
+chunk (16 chunks at vocab 151936: 0.73% vs 0.23% error against fp64 on B60, no measurable time cost). The patch logs a WARNING
+if verl's code changed so this can no longer be applied; `VERL_XPU_FUSED_LOGPROB_FP32_DHIDDEN=0` switches only this
+part off.
 
 ## Docker
 

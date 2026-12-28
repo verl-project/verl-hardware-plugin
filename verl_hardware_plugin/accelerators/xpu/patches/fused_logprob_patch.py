@@ -3,7 +3,7 @@
 
 """Make verl's fused Triton lm_head + log-prob/entropy kernels fast on Intel XPU.
 
-Why this is needed: verl's `triton` fused-kernel backend (`verl.utils.kernel.linear_cross_entropy.triton.lce_cuda`)
+Why this is needed: verl's `triton` fused-kernel backend (`verl.workers.kernel.linear_cross_entropy.triton.lce_cuda`)
 loads its matrix tiles with plain pointer arithmetic. Intel's Triton does not lower that style to 2D block
 loads, so on a B60 the stock kernel runs about 1.3-1.5 s for 4096 tokens forward + backward
 against about 0.12 s for a chunked vendor-GEMM version. The same kernel file already contains a
@@ -12,7 +12,7 @@ devices of compute capability >= 9. With Triton >= 3.9 the Intel backend compile
 descriptors to 2D block loads and reaches vendor-GEMM speed (93.7 vs 93.0 TFLOPS on B60).
 On Triton 3.8 the same path is about 13x slower than block pointers, so it must stay off there.
 
-What this patch changes in `verl.utils.kernel.linear_cross_entropy.triton.lce_cuda`, after the module is imported:
+What this patch changes in `verl.workers.kernel.linear_cross_entropy.triton.lce_cuda`, after the module is imported:
 - `SUPPORT_CUDA_TMA = True`, which turns on the tensor-descriptor path (read at call time);
 - the allocator that tensor descriptors need (`triton.set_allocator`), because the module only
   sets it at import time for CUDA;
