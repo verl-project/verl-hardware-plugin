@@ -8,6 +8,7 @@ CUDA-only import or call in verl's engine fails loudly, as it would on a real XP
 """
 
 import importlib
+import importlib.util
 import os
 import sys
 import types
@@ -82,27 +83,42 @@ def test_xpu_buckets_warn_without_ze_transport(engine_cls, monkeypatch, caplog):
     assert os.environ["UCX_MEMTYPE_CACHE"] == "n"
 
 
-def test_cpu_buckets_are_host_uint8_and_registered(engine_cls, monkeypatch):
-    # verl pins the host buckets, which needs an accelerator runtime. This test host has none, so drop the
-    # flag here; pinning on a real XPU host is covered by the B60 run, not by this test.
-    real_zeros = torch.zeros
-    monkeypatch.setattr(torch, "zeros", lambda *a, **kw: real_zeros(*a, **{**kw, "pin_memory": False}))
-    engine = engine_cls(bucket_size=4096)
+@pytest.mark.parametrize("device", ["cpu", "xpu"])
+def test_only_host_buckets_are_pinned(engine_cls, monkeypatch, device):
+    """verl asks to pin every non-CUDA bucket, and torch can only pin host memory."""
+    real_zeros, calls = torch.zeros, []
+
+    def zeros(*args, device=None, **kwargs):  # this host has no XPU: allocate on the CPU, record the request
+        calls.append((device, kwargs))
+        return real_zeros(*args, **{k: v for k, v in kwargs.items() if k != "pin_memory"})
+
+    monkeypatch.setenv("UCX_TLS", "tcp,ze_copy")
+    monkeypatch.setattr(torch, "zeros", zeros)
+    engine = engine_cls(bucket_size=4096, device=device)
     engine.prepare()
-    for buf in (engine.send_buf, engine.recv_buf):
-        assert buf.device.type == "cpu" and buf.dtype == torch.uint8 and buf.numel() == 4096
+    assert calls == [(device, {"dtype": torch.uint8, "pin_memory": device == "cpu"})] * 2
+    assert engine.send_buf.numel() == engine.recv_buf.numel() == 4096
     assert engine.agent.register_memory.call_count == 2
 
 
-def test_cupy_stand_in_is_safe_to_introspect(core):
-    """Ray workers walk sys.modules and read __file__; the stand-in must look like an empty module."""
-    xne._ensure_cupy_stub()
-    stub = sys.modules["cupy"]
-    assert getattr(stub, "__file__", None) is None
-    assert not hasattr(stub, "zeros")
-    for name, module in list(sys.modules.items()):
-        getattr(module, "__file__", None)  # must never raise, for any module including the stand-in
-        getattr(module, "__spec__", None)
+def test_cupy_stand_in_is_safe_to_introspect_and_goes_away(monkeypatch):
+    """Ray workers walk sys.modules, and other libraries probe for cupy: neither may see a broken module."""
+    monkeypatch.delitem(sys.modules, "cupy", raising=False)
+    if importlib.util.find_spec("cupy") is not None:
+        pytest.skip("cupy is installed")
+    with xne._cupy_stub():
+        stub = sys.modules["cupy"]
+        assert getattr(stub, "__file__", None) is None
+        assert not hasattr(stub, "zeros")
+        assert importlib.util.find_spec("cupy") is stub.__spec__  # raises ValueError without a spec
+    assert "cupy" not in sys.modules
+    assert importlib.util.find_spec("cupy") is None
+
+
+def test_cupy_stand_in_is_removed_when_the_import_fails(core):
+    with pytest.raises(ImportError), xne._cupy_stub():
+        raise ImportError("nixl")
+    assert "cupy" not in sys.modules
 
 
 def test_cuda_bucket_path_without_cupy_fails_clearly(core, monkeypatch):

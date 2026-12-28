@@ -17,10 +17,13 @@ CUDA-trainer / XPU-rollout run, keeps verl's own engine.
 What it changes, and nothing else:
 
 - ``device``: ``"cuda"`` (the engine default, or an explicit value in the user's
-  ``engine_kwargs``) becomes ``"cpu"``, i.e. pinned host buckets that NIXL registers
-  as DRAM. ``"xpu"`` is honoured when asked for explicitly. ``VERL_XPU_NIXL_DEVICE``
+  ``engine_kwargs``) becomes ``"cpu"``, i.e. pinned host buckets that NIXL
+  registers as DRAM. ``"xpu"`` is honoured when asked for explicitly. ``VERL_XPU_NIXL_DEVICE``
   (``cpu`` or ``xpu``) overrides both.
-- ``cupy`` is replaced by an empty stand-in module so verl's module-level import succeeds.
+- XPU buckets are not pinned. verl passes ``pin_memory=True`` for every non-CUDA bucket, and torch
+  can only pin host memory.
+- ``cupy`` is replaced by an empty stand-in module while verl's module is imported, and removed
+  again afterwards, so other libraries still see that ``cupy`` is missing.
 - ``torch.cuda.synchronize`` inside the verl engine module is routed to
   ``torch.xpu.synchronize``.
 - ``build_topology`` slices the rollout agents off first. verl's version uses negative
@@ -28,15 +31,16 @@ What it changes, and nothing else:
 
 Device-memory buckets (``device="xpu"``) need a NIXL/UCX built with Level Zero support
 (``UCX --with-ze`` and ``UCX_TLS`` listing ``ze_copy``); the stock ``nixl`` wheel is
-CUDA-only. They are not the default because they are not yet stable over repeated
-weight updates.
+CUDA-only, which is why they are not the default.
 
 Everything here is a no-op once verl's engine is device-agnostic: ``register()``
 checks the verl source for the CUDA-only calls and skips the pieces that are no longer
 needed. See ``docs/accelerators/xpu/nixl_checkpoint_engine.md``.
 """
 
+import contextlib
 import importlib
+import importlib.machinery
 import importlib.util
 import inspect
 import logging
@@ -103,24 +107,38 @@ class _CudaShim:
 
 
 class _TorchShim:
-    """``torch`` as seen by verl's nixl module, with ``torch.cuda.synchronize`` redirected."""
+    """``torch`` as seen by verl's nixl module: ``cuda.synchronize`` is redirected, ``zeros`` pins host memory only."""
 
     def __init__(self, real_torch, synchronize):
         self._real = real_torch
         self.cuda = _CudaShim(real_torch.cuda, synchronize)
 
+    def zeros(self, *args, device=None, pin_memory=False, **kwargs):
+        pin_memory = pin_memory and self._real.device(device or "cpu").type == "cpu"
+        return self._real.zeros(*args, device=device, pin_memory=pin_memory, **kwargs)
+
     def __getattr__(self, name):
         return getattr(self._real, name)
 
 
-def _ensure_cupy_stub() -> None:
+@contextlib.contextmanager
+def _cupy_stub():
+    """Provide a ``cupy`` to import for the duration of the block, unless a real one is there."""
     if "cupy" in sys.modules or importlib.util.find_spec("cupy") is not None:
+        yield
         return
-    sys.modules["cupy"] = _MissingCupy("cupy")
+    stub = _MissingCupy("cupy")
+    stub.__spec__ = importlib.machinery.ModuleSpec("cupy", None)  # find_spec() raises on a module without a spec
+    sys.modules["cupy"] = stub
+    try:
+        yield
+    finally:
+        if sys.modules.get("cupy") is stub:
+            del sys.modules["cupy"]
 
 
 def _core_has_cuda_only_code(source: str) -> bool:
-    return "torch.cuda.synchronize" in source
+    return "torch.cuda.synchronize" in source or "pin_memory=True" in source
 
 
 def _fixed_build_topology(actor_wg_world_size: int, rollout_world_size: int, metadata: list[dict]):
@@ -146,8 +164,8 @@ def build_engine_class():
     """Import verl's nixl engine and return the XPU subclass (not registered)."""
     import torch
 
-    _ensure_cupy_stub()
-    core = importlib.import_module(_CORE_MODULE)
+    with _cupy_stub():
+        core = importlib.import_module(_CORE_MODULE)
 
     if _core_has_cuda_only_code(inspect.getsource(core)):
         core.torch = _TorchShim(torch, torch.xpu.synchronize)

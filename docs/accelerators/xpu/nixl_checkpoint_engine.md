@@ -14,9 +14,10 @@ verl's engine imports `cupy` at module level, defaults its buckets to `device="c
 
 | verl behaviour | On an XPU-only host |
 |---|---|
-| `device="cuda"` (engine default, or set in `engine_kwargs`) | `cpu`: pinned host buckets, registered with NIXL as host memory |
+| `device="cuda"` (engine default, or set in `engine_kwargs`) | `cpu`: host buckets, registered with NIXL as host memory |
 | `device="xpu"` set explicitly | kept; see below |
-| module-level `import cupy` | replaced by an empty stand-in module (every attribute lookup raises `AttributeError`), so the import succeeds and introspection of `sys.modules` still works |
+| `pin_memory=True` for every non-CUDA bucket | kept for host buckets, dropped for XPU buckets, because torch can only pin host memory |
+| module-level `import cupy` | an empty stand-in module is there only while verl's module is imported, so other libraries still see that `cupy` is missing |
 | `torch.cuda.synchronize()` | `torch.xpu.synchronize()` |
 | `build_topology` with one rollout worker | rollout agents are sliced off first; verl's negative offsets return the whole list when there is a single worker |
 
@@ -24,7 +25,7 @@ Every translation is logged. `VERL_XPU_NIXL_DEVICE=cpu|xpu` overrides the choice
 
 ## Device-memory buckets (`device="xpu"`)
 
-They need NIXL built on a UCX with Level Zero support: UCX `--with-ze`, then NIXL from source. The stock `nixl` wheel is CUDA-only and cannot register XPU memory. Set `UCX_TLS` to include `ze_copy`; the engine sets `UCX_MEMTYPE_CACHE=n` if unset and warns when `UCX_TLS` lacks a `ze` transport. In internal tests this mode failed on the third weight update, so it is opt-in and host-staged buckets are the default.
+They need NIXL built on a UCX with Level Zero support: UCX `--with-ze`, then NIXL from source. The stock `nixl` wheel is CUDA-only and cannot register XPU memory. Set `UCX_TLS` to include `ze_copy`; the engine sets `UCX_MEMTYPE_CACHE=n` if unset and warns when `UCX_TLS` lacks a `ze` transport. The stock wheel cannot do this, so the mode is opt-in and host buckets are the default. It also needs the shared-memory copy workaround for the Intel driver (`shm_weight_copy_patch`); without it, runs lost the device on the second or third weight update.
 
 ## Not covered
 
@@ -33,5 +34,5 @@ They need NIXL built on a UCX with Level Zero support: UCX `--with-ze`, then NIX
 
 ## If upstream changes
 
-- **verl's engine becomes device-agnostic.** `register()` checks the verl source for `torch.cuda.synchronize` and skips the `torch` redirection when it is gone. The `device` translation and the topology slice are then the only active parts; delete the module once verl's default device comes from the platform.
+- **verl's engine becomes device-agnostic.** `register()` checks the verl source for `torch.cuda.synchronize` and `pin_memory=True` and skips the `torch` redirection when both are gone. The `device` translation and the topology slice are then the only active parts; delete the module once verl's default device comes from the platform.
 - **A platform transport hook** (verl#8940, RFC verl#8919) would replace the per-engine device handling here.
