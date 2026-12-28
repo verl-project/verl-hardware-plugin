@@ -20,6 +20,7 @@ verl_hardware_plugin/accelerators/xpu/
 ├── patches/ray_device_pin_patch.py        # pins each Ray worker to its assigned device (otherwise every rank lands on xpu:0)
 ├── patches/fused_logprob_patch.py         # switches verl's fused Triton log-prob kernels to the tensor-descriptor path (Triton >= 3.9)
 ├── patches/fused_logprob_dispatch_patch.py # lets verl's fused log-prob dispatcher accept xpu (it lists only cuda and npu)
+├── patches/shm_weight_copy_patch.py       # workaround for a driver bug: weight copies into /dev/shm block (async ones lose the device)
 ├── profilers/itt_profile_xpu.py     # ITT range markers + VtuneProfiler
 └── profilers/register_vtune.py      # claims `profiler.tool: vtune`
 ```
