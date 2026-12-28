@@ -986,6 +986,7 @@ def _pp_comm_worker(rank, world, init_file, out_queue):
         pp_mod.check_tied_shards(part, pp, group)
         pp_mod.sum_tied_grads(part, pp, group)
         out["tied_grad"] = pp_mod.tied_weight(part, pp).grad.unique().tolist()
+        out["check"] = (pp_mod.check_tied(part, pp, "gradient"), pp_mod.check_tied(part, pp, "weight"))
 
         # the swap in several messages (3 floats each, the last one shorter) and through two kept buffers;
         # a non-contiguous gradient is summed in place too
@@ -1023,6 +1024,7 @@ def test_pipeline_comm_send_recv_stream_and_tied_grads():
             assert r["two"] == ([[5.0, 5.0]] * 5, [[3.0, 3.0]] * 3, True)
         assert r["stream"] == [("s0.a", [0.0, 0.0]), ("s0.b", [7]), ("s1.a", [1.0, 1.0]), ("s1.b", [7])]
         assert r["tied_grad"] == [4.0]
+        assert r["check"] == (True, False)  # summed gradients match; the two random initial weights do not
         assert r["swap"] == [3.0 * i + 0.5 for i in range(7)]
         assert r["swap_buffers_kept"]
         assert r["strided"] == [3.0]

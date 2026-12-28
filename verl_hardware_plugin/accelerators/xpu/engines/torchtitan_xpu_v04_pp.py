@@ -14,8 +14,8 @@ engine runs its own schedule with blocking point-to-point sends that carry the s
 - ``gpipe``: every micro-batch forward, then every backward. Same gradients, more activation memory.
 
 Tied embeddings (Qwen3 0.6B-4B): TorchTitan rejects weight tying under PP. The model is built untied, the last stage
-loads its LM head from the checkpoint's token embedding, and after every backward the two copies' gradients are
-summed over a first-stage/last-stage group (as Megatron does), so both copies stay identical.
+loads its LM head from the checkpoint's token embedding, and before every optimizer step the two copies' gradients
+are summed (as Megatron does), so both copies stay identical; ``check_tied`` warns if they ever differ.
 
 Rollout export: every rank's rollout needs the whole model, so each stage's tensors are broadcast over the pipeline
 group, one tensor at a time, in stage order.
@@ -217,14 +217,36 @@ class PipelineComm:
         for start in range(0, flat.numel(), step):
             piece = flat[start : start + step]
             out, inbound = out_buf[: piece.numel()], in_buf[: piece.numel()]
-            out.copy_(piece)
-            if self.is_first:  # blocking point to point: one end sends first, the other receives first
+            # Blocking point to point: the first stage sends first, the last stage receives first. A send can finish
+            # before the peer has read the buffer, so a stage refills its send buffer only once the peer's next chunk
+            # has arrived (the peer sends it after it received the previous one). The first stage gets that from the
+            # receive that ends each round; the last stage must receive BEFORE refilling.
+            if self.is_first:
+                out.copy_(piece)
                 dist.send(out, dst=peer, group=self.group)
                 dist.recv(inbound, src=peer, group=self.group)
             else:
                 dist.recv(inbound, src=peer, group=self.group)
+                out.copy_(piece)
                 dist.send(out, dst=peer, group=self.group)
             piece.add_(inbound)
+
+    def same_on_peer_stage(self, tensor: torch.Tensor) -> tuple[bool, list, list]:
+        """Whether ``tensor`` matches the other end's copy (first <-> last stage), by three norms of each.
+
+        Identical tensors on the same kind of device give identical norms; a corrupted chunk changes them.
+        """
+        peer = self.ranks[-1] if self.is_first else self.ranks[0]
+        flat = tensor.detach().reshape(-1)
+        mine = torch.stack([flat.sum(), torch.linalg.vector_norm(flat, 1), torch.linalg.vector_norm(flat, 2)]).float()
+        theirs = torch.empty_like(mine)
+        if self.is_first:
+            dist.send(mine, dst=peer, group=self.group)
+            dist.recv(theirs, src=peer, group=self.group)
+        else:
+            dist.recv(theirs, src=peer, group=self.group)
+            dist.send(mine, dst=peer, group=self.group)
+        return torch.equal(mine, theirs), mine.tolist(), theirs.tolist()
 
     def stream(self, local: Iterator[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
         """Every stage's (name, tensor) pairs on every rank of the group, in stage order, one tensor at a time."""
@@ -326,6 +348,7 @@ def sum_tied_grads(part, pp: PipelineComm, group) -> None:
         if local.device.type != "cpu":
             dist.barrier(group=group)
         dist.all_reduce(local, group=group)
+        check_tied(part, pp, "gradient")
         return
     if local.is_contiguous():
         pp.sum_with_peer_stage(local)
@@ -333,3 +356,23 @@ def sum_tied_grads(part, pp: PipelineComm, group) -> None:
         flat = local.contiguous()
         pp.sum_with_peer_stage(flat)
         local.copy_(flat)
+    check_tied(part, pp, "gradient")
+
+
+def check_tied(part, pp: PipelineComm, what: str) -> bool:
+    """Warn when the first and last stage's copies of the tied weight (or its gradient) differ.
+
+    Cheap (three norms and a 12-byte message each way), so on by default; ``VERL_XPU_TORCHTITAN_PP_TIED_CHECK=0``
+    turns it off. Both stages must call it together.
+    """
+    if os.getenv("VERL_XPU_TORCHTITAN_PP_TIED_CHECK", "1") == "0":
+        return True
+    weight = tied_weight(part, pp)
+    tensor = weight.grad if what == "gradient" else weight
+    if tensor is None:
+        return True
+    tensor = tensor.to_local() if isinstance(tensor, DTensor) else tensor
+    same, mine, theirs = pp.same_on_peer_stage(tensor)
+    if not same:
+        logger.warning("tied %s differs between the first and last stage: here %s, there %s", what, mine, theirs)
+    return same

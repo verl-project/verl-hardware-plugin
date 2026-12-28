@@ -1093,6 +1093,8 @@ class TorchTitanXPUV04Engine(BaseEngine):
             optim.zero_grad()
         else:
             optim.optimizers.step()
+        if getattr(self, "_tied_group", None) is not None:
+            pp_utils.check_tied(self.module[0], self._pp, "weight")
         _memlog(self, "after optimizer_step")
         return grad_norm.item()
 
