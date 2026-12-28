@@ -30,7 +30,7 @@ import importlib.machinery
 import logging
 import os
 import sys
-import threading
+import types
 from typing import Any
 
 import torch
@@ -61,7 +61,7 @@ def _xpu_available() -> bool:
 
 
 def _patch_sender(mod: Any) -> None:
-    sender_cls = mod.BucketedWeightSender
+    sender_cls = vars(mod)["BucketedWeightSender"]
     original = sender_cls._init_buffer
     if getattr(original, _PATCHED, False):
         return
@@ -112,7 +112,7 @@ def _wait_for_import(name: str) -> None:
         import importlib._bootstrap as bootstrap
 
         bootstrap._lock_unlock_module(name)  # type: ignore[attr-defined]
-    except Exception:  # private API: if it is missing, _patch_loaded() reports an incomplete module
+    except Exception:  # private API: if it is missing, _is_complete() still catches a module that is not ready
         pass
 
 
@@ -120,21 +120,17 @@ def _is_complete(mod: Any) -> bool:
     return hasattr(mod, "BucketedWeightSender") and hasattr(mod, "get_device_name")
 
 
-def _patch_loaded(mod: Any, hook: _PatchAfterImport) -> None:
-    if hook in sys.meta_path:
-        sys.meta_path.remove(hook)
-    _try_patch(mod)
+class _PatchOnFirstUse(types.ModuleType):
+    """Class for a module that is still being executed: patch the sender when somebody first asks for it."""
 
-
-def _patch_when_imported(hook: _PatchAfterImport) -> None:
-    _wait_for_import(_SENDER_MODULE)
-    mod = sys.modules.get(_SENDER_MODULE)
-    if mod is None:
-        return  # the import failed; the hook is still installed and catches the next attempt
-    if _is_complete(mod):
-        _patch_loaded(mod, hook)
-    else:
-        logger.warning("shm_weight_copy_patch: %s is incomplete; patch not applied", _SENDER_MODULE)
+    def __getattribute__(self, name):
+        value = super().__getattribute__(name)
+        if name == "BucketedWeightSender":
+            for hook in [f for f in sys.meta_path if isinstance(f, _PatchAfterImport)]:
+                sys.meta_path.remove(hook)
+            _try_patch(self)
+            self.__class__ = types.ModuleType  # last, so no other thread can get the class unpatched
+        return value
 
 
 def apply() -> None:
@@ -151,8 +147,10 @@ def apply() -> None:
     if mod is None:
         return
     if _is_complete(mod):
-        _patch_loaded(mod, hook)
+        if hook in sys.meta_path:
+            sys.meta_path.remove(hook)
+        _try_patch(mod)
     else:
-        # The platform is being built from inside the sender's own import. That import cannot finish until this
-        # returns, so another thread waits for it.
-        threading.Thread(target=_patch_when_imported, args=(hook,), name="xpu-shm-copy-patch", daemon=True).start()
+        # The platform is being built from inside the sender's own import, so the class does not exist yet. Code
+        # outside the module can only reach the class through the module, so patching it there is early enough.
+        mod.__class__ = _PatchOnFirstUse

@@ -145,9 +145,6 @@ def test_apply_waits_for_an_import_that_is_not_in_sys_modules_yet(monkeypatch, f
 
 def test_apply_from_inside_the_senders_own_import(monkeypatch, fresh_apply, tmp_path):
     """The sender's import builds the platform, which calls apply() once, before the class exists."""
-    import importlib
-    import threading
-
     (tmp_path / "reentrant_sender_mod.py").write_text(
         "import sys\nsys.call_apply()\n"
         "def get_device_name():\n    return 'xpu'\n"
@@ -156,14 +153,32 @@ def test_apply_from_inside_the_senders_own_import(monkeypatch, fresh_apply, tmp_
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setattr(patch, "_SENDER_MODULE", "reentrant_sender_mod")
     monkeypatch.setattr(sys, "call_apply", patch.apply, raising=False)
-    # Import before the hook exists, as happens when apply() runs for the first time inside this import.
-    mod = importlib.import_module("reentrant_sender_mod")
-    for thread in threading.enumerate():
-        if thread.name == "xpu-shm-copy-patch":
-            thread.join(10)
-    monkeypatch.delitem(sys.modules, "reentrant_sender_mod")
-    assert mod.BucketedWeightSender._init_buffer._xpu_blocking_shm_copy
+    from reentrant_sender_mod import BucketedWeightSender  # the very first use must already be patched
+
+    assert BucketedWeightSender._init_buffer._xpu_blocking_shm_copy
+    assert type(sys.modules.pop("reentrant_sender_mod")) is types.ModuleType
     assert not any(isinstance(f, patch._PatchAfterImport) for f in sys.meta_path)
+
+
+def test_failed_reentrant_import_is_patched_on_the_next_attempt(monkeypatch, fresh_apply, tmp_path):
+    import importlib
+
+    (tmp_path / "failing_sender_mod.py").write_text(
+        "import sys\nsys.call_apply()\n"
+        "if sys.fail_once.pop():\n    raise ImportError('first attempt')\n"
+        "def get_device_name():\n    return 'xpu'\n"
+        "class BucketedWeightSender:\n    def _init_buffer(self):\n        pass\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(patch, "_SENDER_MODULE", "failing_sender_mod")
+    monkeypatch.setattr(sys, "call_apply", patch.apply, raising=False)
+    monkeypatch.setattr(sys, "fail_once", [False, True], raising=False)
+    with pytest.raises(ImportError):
+        importlib.import_module("failing_sender_mod")
+    from failing_sender_mod import BucketedWeightSender
+
+    sys.modules.pop("failing_sender_mod")
+    assert BucketedWeightSender._init_buffer._xpu_blocking_shm_copy
 
 
 @pytest.mark.parametrize("reason", ["env", "no_xpu"])
