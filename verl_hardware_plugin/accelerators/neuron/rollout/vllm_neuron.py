@@ -53,6 +53,79 @@ def serving_environment():
     return environment
 
 
+def unsupported_sampling_options(params):
+    """Names of the options set in a request that the plugin's rollout sampler cannot apply.
+
+    NeuronWorkerExtension.monkey_patch_model samples with temperature, top-k and top-p only. vLLM-Neuron builds its
+    input batch without vLLM's logits processors, so min_p, logit_bias and min_tokens would be ignored without an
+    error, and the sampler raises inside the engine on penalties, bad_words and allowed_token_ids. ``params`` is
+    verl's sampling-parameter dict or a vLLM SamplingParams.
+    """
+    if isinstance(params, dict):
+        get = params.get
+    else:
+
+        def get(name, default=None):
+            return getattr(params, name, default)
+
+    defaults = {
+        "repetition_penalty": 1.0,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "min_p": 0.0,
+        "min_tokens": 0,
+    }
+    unsupported = [name for name, default in defaults.items() if get(name, default) != default]
+    unsupported.extend(name for name in ("logit_bias", "bad_words", "logits_processors") if get(name))
+    unsupported.extend(
+        name
+        for name in ("allowed_token_ids", "thinking_token_budget", "logprob_token_ids", "seed")
+        if get(name) is not None
+    )
+    return unsupported
+
+
+def reject_unsupported_sampling_options(platform):
+    """Make vLLM-Neuron reject at the input every option the plugin's rollout sampler cannot apply.
+
+    verl's own generate() rejects them in _preprocess_sampling_params; this covers requests that reach the engine
+    another way, such as the OpenAI-compatible endpoint. Inside the engine they would be ignored or would stop it (see
+    unsupported_sampling_options). A seed is kept on greedy requests, where it changes nothing; with temperature > 0
+    the runner would create the request's generator on the Neuron device, which the native runtime does not provide.
+    This does not depend on how vLLM-Neuron samples; keep it when accept_host_sampled_requests is removed.
+    """
+    from .worker_extension import _check_native_hook
+
+    validate = _check_native_hook(platform, "validate_request", ["processed_inputs", "params"])
+
+    def validate_request(cls, processed_inputs, params):
+        from vllm.exceptions import VLLMValidationError
+        from vllm.sampling_params import SamplingParams, SamplingType
+
+        if isinstance(params, SamplingParams):
+            unsupported = unsupported_sampling_options(params)
+            if params.sampling_type != SamplingType.RANDOM_SEED and "seed" in unsupported:
+                unsupported.remove("seed")
+            if unsupported:
+                raise VLLMValidationError(f"Native Neuron sampling does not support {', '.join(unsupported)}")
+        validate(processed_inputs, params)
+
+    platform.validate_request = classmethod(validate_request)
+
+
+def accept_host_sampled_requests(platform):
+    """Let vLLM-Neuron admit the temperature > 0 requests that this plugin samples on the host.
+
+    Workaround for vLLM-Neuron 0.32.0.1.3.0: with on_device_sampling_config=None it rejects every request that is not
+    greedy or that uses penalties or allowed_token_ids, because its stock V1 CPU sampler cannot read the sampling
+    tensors kept on Neuron. NeuronWorkerExtension.monkey_patch_model replaces that sampler, so call this only after
+    the workers are patched. Remove it once vLLM-Neuron samples the full vocabulary on device or its CPU sampler reads
+    the device-resident sampling tensors.
+    """
+    if getattr(platform, "_reject_v1_cpu_sampled", False):
+        platform._reject_v1_cpu_sampled = False
+
+
 class NeuronVLLMHttpServer(vLLMHttpServer):
     def _init_model_config(self, model_config):
         model_config = super()._init_model_config(model_config)
@@ -61,6 +134,15 @@ class NeuronVLLMHttpServer(vLLMHttpServer):
             # serves the merged model: no vLLM LoRA engine arguments and no LoRARequest per generation.
             model_config.lora["merge"] = True
         return model_config
+
+    async def run_server(self, args):
+        await super().run_server(args)
+        # The upstream server has installed NeuronWorkerExtension.monkey_patch_model on every worker by now.
+        from vllm.platforms import current_platform
+
+        platform = type(current_platform)
+        reject_unsupported_sampling_options(platform)
+        accept_host_sampled_requests(platform)
 
     async def collective_rpc(self, method, timeout=None, args=(), kwargs=None):
         # verl 0.9.1 awaits this RPC but drops the TP workers' acknowledgements.
@@ -128,24 +210,7 @@ class NeuronVLLMHttpServer(vLLMHttpServer):
         return "verl_hardware_plugin.accelerators.neuron.rollout.worker_extension.NeuronWorkerExtension"
 
     def _preprocess_sampling_params(self, sampling_params):
-        # The pinned native sampler consumes only temperature, top-k and top-p;
-        # these vLLM options would otherwise affect scoring but not generation.
-        defaults = {
-            "repetition_penalty": 1.0,
-            "presence_penalty": 0.0,
-            "frequency_penalty": 0.0,
-            "min_p": 0.0,
-            "min_tokens": 0,
-        }
-        unsupported = [name for name, default in defaults.items() if sampling_params.get(name, default) != default]
-        unsupported.extend(
-            name for name in ("logit_bias", "bad_words", "logits_processors") if sampling_params.get(name)
-        )
-        unsupported.extend(
-            name
-            for name in ("allowed_token_ids", "thinking_token_budget", "logprob_token_ids", "seed")
-            if sampling_params.get(name) is not None
-        )
+        unsupported = unsupported_sampling_options(sampling_params)
         if unsupported:
             raise ValueError(f"Native Neuron sampling does not support {', '.join(unsupported)}")
 
