@@ -318,9 +318,12 @@ def sum_tied_grads(part, pp: PipelineComm, group) -> None:
     if grad is None:
         return
     local = grad.to_local() if isinstance(grad, DTensor) else grad
+    if local.device.type != "cpu":
+        # the gradient can still be in flight on another stream when the backward returns: without this, on
+        # TorchTitan main, the swap read a gradient that was not final and GRPO stopped learning after one step
+        torch.xpu.synchronize()
     if os.getenv("VERL_XPU_TORCHTITAN_PP_TIED_SUM", "p2p") == "allreduce":
         if local.device.type != "cpu":
-            torch.xpu.synchronize()
             dist.barrier(group=group)
         dist.all_reduce(local, group=group)
         return
