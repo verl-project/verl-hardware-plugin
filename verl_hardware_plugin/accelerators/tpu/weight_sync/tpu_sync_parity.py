@@ -26,6 +26,7 @@ from typing import Any, Optional
 
 import torch
 
+from verl_hardware_plugin.accelerators.tpu.weight_sync.rollout_replicas import rollout_replicas
 from verl_hardware_plugin.accelerators.tpu.weight_sync.tpu_sync_rendezvous import get_tpu_sync_rendezvous
 
 logger = logging.getLogger(__name__)
@@ -235,7 +236,8 @@ async def verify_rollout_parity(manager: Any, global_steps: Optional[int], repli
     """Compare distributed norms between the trainer and the Sampler TP workers.
 
     The trainer side is rank 0's stats, or the sum of every rank's stats when the ranks sent local shards.
-    ``replica_labels`` names each of ``manager.replicas`` in the result lines (empty strings with one replica).
+    ``replica_labels`` names each rollout replica (``rollout_replicas``) in the result lines (empty strings with one
+    replica).
 
     TODO(tpu): Refactor parity verification to use rank-local scalar partitioning.
     Instead of collecting per-tensor dictionaries across all Sampler workers and checking
@@ -271,7 +273,10 @@ async def verify_rollout_parity(manager: Any, global_steps: Optional[int], repli
         )
 
     sampler_entries = await asyncio.gather(
-        *[replica.server_handle.collective_rpc.remote(method="get_model_weights_stats") for replica in manager.replicas]
+        *[
+            replica.server_handle.collective_rpc.remote(method="get_model_weights_stats")
+            for replica in rollout_replicas(manager)
+        ]
     )
     if not sampler_entries:
         raise TPUSyncParityError(f"[TPU-SYNC PARITY | Step {step_key}] No rollout replica returned stats")

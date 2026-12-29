@@ -27,19 +27,40 @@ The platforms and engines in this repository are **reference implementations** �
 | Intel XPU | Data Center GPU Max / Arc | xccl (oneCCL) | ✅ Supported | [User Guide](docs/accelerators/xpu/README.md) |
 | Cambricon MLU | MLU | CNCL | ✅ Supported | [User Guide](docs/accelerators/mlu/README.md) |
 | MetaX | MetaX GPUs (CUDA-compatible) | NCCL API / MCCL | ✅ Supported | [User Guide](docs/accelerators/metax/README.md) |
-| Enflame GCU | GCU | ECCL / FlagCX | ✅ Example (requires vendor support) | [User Guide](docs/accelerators/enflame/README.md) |
+| Enflame GCU | GCU | ECCL / FlagCX | ✅ Supported | [User Guide](docs/accelerators/enflame/README.md) |
 | Huawei NPU | Ascend 910B | HCCL | Built-in (verl core) | [Ascend Tutorial](https://github.com/verl-project/verl/tree/main/docs/ascend_tutorial) |
 | Iluvatar | BI-V150 (CUDA-compatible) | IXCCL | ✅ Supported | [User Guide](docs/accelerators/iluvatar/README.md) |
 | Moore Threads | MUSA | MCCL | ✅ Supported | [User Guide](docs/accelerators/musa/README.md) |
-| Google TPU | v6e | tpu_dist | ✅ Supported | [User Guide](docs/accelerators/tpu/README.md), [GRPO example](https://github.com/verl-project/verl/tree/main/examples/tpu/grpo) |
+| Google TPU | v6e, v7x | tpu_dist | ✅ Supported | [User Guide](docs/accelerators/tpu/README.md), [GRPO example](https://github.com/verl-project/verl/tree/main/examples/tpu/grpo) |
+| AWS Trainium | Trainium2 | Neuron collectives / NIXL | Experimental | [User Guide](docs/accelerators/neuron/README.md) |
 | Biren | SUPA (CUDA-compatible) | BCCL | ✅ Example (requires vendor support) | [User Guide](docs/accelerators/supa/README.md) |
 | AMD ROCm | MI300X / MI355X | RCCL; MoRI-IO weight sync | Platform built-in (verl core); Primus Megatron / MaxText engines and `mori` checkpoint engine here | [User Guide](docs/accelerators/rocm/README.md) |
 
 
 ## Installation
 
+Choose the [guide for your accelerator](#supported-hardware-reference-implementations)
+before installing. The package declares `verl>=0.9.0` as its minimum dependency.
+Some backends need APIs introduced after that release.
+
+**AWS Trainium** users should follow the [Neuron setup guide](docs/accelerators/neuron/README.md#1-set-up-the-environment).
+Its installer pins verl v0.10.0 and the Neuron SDK 2.34 sources from
+[`compat/neuron.json`](compat/neuron.json) and applies the required TorchTitan scheduler import fix.
+
+For backends that track **verl main**, use the revision tested by this checkout's
+[compatibility workflow](docs/development.md#automatic-verl-main-compatibility).
+Run these commands from the plugin repository root in your backend's Python environment.
+
 ```bash
-pip install --no-build-isolation -e .
+VERL_SHA=$(python -c 'import json; print(json.load(open("compat/verl-release.json"))["commit"])')
+python -m pip install "verl @ git+https://github.com/verl-project/verl.git@${VERL_SHA}" einops
+python -m pip install --no-build-isolation -e .
+```
+
+If your backend guide already installed a compatible verl build, install just the plugin.
+
+```bash
+python -m pip install --no-build-isolation -e .
 ```
 
 ## Usage
@@ -74,7 +95,7 @@ verl_hardware_plugin/
 │   ├── rocm/       # AMD ROCm (platform built into verl; Primus engines, checkpoint engine)
 │   ├── supa/       # Biren SUPA
 │   ├── tpu/        # Google TPU
-│   ├── trainium/   # Reserved for a future AWS Trainium integration
+│   ├── neuron/     # AWS Trainium: TorchTitan, vLLM-Neuron and NIXL
 │   └── xpu/        # Intel XPU
 ├── integrations/
 │   └── flagos/     # Software integration spanning accelerator backends
@@ -84,8 +105,8 @@ verl_hardware_plugin/
 User guides mirror this layout under `docs/accelerators/<backend>/` and
 `docs/integrations/flagos/`. Accelerator-specific tests and scripts live under
 `tests/accelerators/<backend>/` and `scripts/accelerators/<backend>/`; shared tests
-and scripts stay at their existing top level. The `trainium` directories reserve
-space for future work and do not provide or register AWS Trainium support.
+and scripts stay at their existing top level. AWS Trainium support lives under
+`neuron`.
 
 Add each backend package once to `BACKEND_MODULES` in the plugin's root
 `__init__.py`. `load_backends()` first imports these packages to register their
@@ -111,6 +132,7 @@ verl (main framework)
             ├── PlatformRegistry.register("musa")     → PlatformMUSA
             ├── PlatformRegistry.register("tpu")      → PlatformTPU
             ├── PlatformRegistry.register("biren")    → PlatformSupa
+            ├── PlatformRegistry.register("aws")      → PlatformNeuron
             │
             ├── EngineRegistry.register(device="cuda", vendor="flagos")
             ├── EngineRegistry.register(device="xpu", vendor="intel")
@@ -121,14 +143,17 @@ verl (main framework)
             ├── EngineRegistry.register(device="musa", vendor="moore_threads")
             ├── EngineRegistry.register(device="tpu", vendor="google")
             ├── EngineRegistry.register(device="supa", vendor="biren")
+            ├── EngineRegistry.register(device="neuron", vendor="aws")
             │
             ├── CheckpointEngineRegistry.register("ray-plasma-store" / "tpu-sync") → Google TPU
+            ├── CheckpointEngineRegistry.register("neuron_nixl") → AWS Trainium
             │
             └── RolloutReplicaRegistry.register("vllm")  → TPUvLLMReplica on TPU
 ```
 
 FlagOS registers engines on the CUDA platform rather than a separate platform. The `vllm` rollout
-loader returns the TPU rollout on TPU and verl's own vLLM rollout on every other platform.
+loader selects the TPU or Neuron adapter on its platform and preserves verl's own
+vLLM rollout on other platforms.
 
 The plugin uses verl's decorator-based registration:
 - `@PlatformRegistry.register(platform="vendor_name")` for platform classes
@@ -164,9 +189,7 @@ Each hardware platform provides a standalone user guide (following the structure
 - **[Google TPU](docs/accelerators/tpu/README.md)** — Google TPU platform guide
 - **[Biren SUPA](docs/accelerators/supa/README.md)** — Biren SUPA accelerator user guide
 - **[AMD ROCm](docs/accelerators/rocm/README.md)** — Primus Megatron / MaxText (JAX) trainers and MoRI-IO weight sync on AMD GPUs
-
-Future integration location: [AWS Trainium](docs/accelerators/trainium/README.md)
-(placeholder only; no implementation).
+- **[AWS Trainium](docs/accelerators/neuron/README.md)** — Experimental TorchTitan and vLLM-Neuron integration targeting verl v0.10.0 and Neuron SDK 2.34.
 
 ### Developer Guides
 

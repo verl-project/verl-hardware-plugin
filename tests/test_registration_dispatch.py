@@ -17,6 +17,13 @@ import pytest
 @pytest.fixture
 def plugin():
     """Load the actual root entry point, initially suppressing backend imports."""
+    # Registration modules lazily ``import torch`` (e.g. ROCm ``_is_rocm``, the MLU profiler). Import it before any
+    # ``patch.dict(sys.modules)`` below: a first import made inside it is rolled back on exit and the next real
+    # torch import then fails or segfaults.
+    try:
+        import torch  # noqa: F401
+    except ImportError:
+        pass
     path = Path(__file__).resolve().parents[1] / "verl_hardware_plugin" / "__init__.py"
     spec = importlib.util.spec_from_file_location("verl_hardware_plugin", path)
     package = importlib.util.module_from_spec(spec)
@@ -41,6 +48,7 @@ PLATFORMS = {
     "iluvatar": "platform_cuda_iluvatar",
     "musa": "platform_musa",
     "tpu": "platform_tpu",
+    "neuron": "platform_neuron",
     "supa": "platform_supa",
 }
 ENGINES = {
@@ -48,7 +56,7 @@ ENGINES = {
     "xpu": ("fsdp_xpu", "megatron_xpu"),
     "mlu": ("fsdp_mlu", "megatron_mlu", "cncl_checkpoint_engine", "cnixl_checkpoint_engine"),
     "metax": ("fsdp_metax", "megatron_metax"),
-    "enflame": ("fsdp_enflame", "megatron_enflame"),
+    "enflame": ("fsdp_enflame", "megatron_enflame", "eccl_checkpoint_engine"),
     "iluvatar": ("fsdp_iluvatar", "megatron_iluvatar"),
     "musa": ("fsdp_musa", "megatron_musa"),
     "tpu": ("torchtitan_tpu", "weight_sync.ray_checkpoint_engine", "weight_sync.tpu_sync_checkpoint_engine"),
@@ -115,12 +123,13 @@ def implementation_stubs(*, failures=(), real_profiler=False):
             "verl.workers.rollout",
             "verl.workers.rollout.replica",
             "verl.utils",
-            "verl.utils.device",
+            "verl.plugin",
+            "verl.plugin.platform",
         )
     )
     modules["verl.workers.rollout.replica"].RolloutReplicaRegistry = RolloutRegistry
-    device = modules["verl.utils.device"]
-    device.get_resource_name = mock.Mock(return_value="GPU")
+    platform = SimpleNamespace(vendor_name="nvidia", ray_resource_name=mock.Mock(return_value="GPU"))
+    modules["verl.plugin.platform"].get_platform = mock.Mock(return_value=platform)
     real_import = builtins.__import__
 
     def load_leaf(name):
@@ -128,6 +137,8 @@ def implementation_stubs(*, failures=(), real_profiler=False):
             return
         record(name)
         module = ModuleType(name)
+        if name.endswith(".platform_neuron"):
+            module.PlatformNeuron = type("PlatformNeuron", (), {})
         if name == profiler_name:
             module._patch_tool_config = lambda: record("profiler:config")
             module._patch_get_torch_profiler = lambda: record("profiler:torch")
@@ -144,10 +155,12 @@ def implementation_stubs(*, failures=(), real_profiler=False):
         return real_import(name, globals, locals, fromlist, level)
 
     with mock.patch.dict(sys.modules, modules), mock.patch.object(builtins, "__import__", side_effect=guarded_import):
-        yield SimpleNamespace(events=events, registry=RolloutRegistry, device=device)
+        yield SimpleNamespace(events=events, registry=RolloutRegistry, platform=platform)
 
 
-def test_one_backend_entry_loads_package_then_registration(plugin):
+@pytest.mark.parametrize("platform", ["nvidia", "aws"])
+def test_one_backend_entry_loads_package_then_registration(plugin, monkeypatch, platform):
+    monkeypatch.setenv("VERL_PLATFORM", platform)
     with (
         mock.patch.object(plugin, "BACKEND_MODULES", ("new_backend",)),
         mock.patch.object(importlib, "import_module") as load,
@@ -168,8 +181,6 @@ def test_all_platforms_are_registered_before_any_engine(plugin):
         assert state.events.count("rollout:vllm") == 1
         assert state.events.count("rollout:sglang") == 1
         assert all(f"{package}.registration" in sys.modules for package in plugin.BACKEND_MODULES)
-        assert not any("trainium" in name for name in plugin.BACKEND_MODULES)
-        assert not any(name.startswith("verl_hardware_plugin.accelerators.trainium") for name in sys.modules)
 
 
 @pytest.mark.parametrize("backend", ENGINES)
@@ -228,7 +239,10 @@ def test_optional_component_failure_does_not_stop_other_registration(plugin, fai
         assert all(f"{package}.registration" in sys.modules for package in plugin.BACKEND_MODULES)
 
 
-def test_missing_backend_does_not_stop_following_backends(plugin):
+@pytest.mark.parametrize("platform", ["nvidia", "aws"])
+def test_missing_backend_does_not_stop_following_backends(plugin, monkeypatch, platform):
+    monkeypatch.setenv("VERL_PLATFORM", platform)
+
     def load(name):
         if name.startswith("missing"):
             raise RuntimeError("Broken optional backend")
@@ -299,6 +313,7 @@ def test_rollout_hook_is_lazy_and_preserves_non_tpu_loader(plugin):
 
         with mock.patch.object(builtins, "__import__", side_effect=reject_rollout_engines):
             importlib.import_module(f"{backend_package('tpu')}.registration")
+            state.platform.ray_resource_name.assert_not_called()
             original.assert_not_called()
             original_sglang.assert_not_called()
             assert state.registry._registry["vllm"]() is original.return_value
@@ -306,7 +321,7 @@ def test_rollout_hook_is_lazy_and_preserves_non_tpu_loader(plugin):
         original.assert_called_once_with()
         original_sglang.assert_called_once_with()
 
-        state.device.get_resource_name.return_value = "TPU"
+        state.platform.ray_resource_name.return_value = "TPU"
         with mock.patch.dict(sys.modules, {fake_tpu.__name__: fake_tpu, fake_tpu_sglang.__name__: fake_tpu_sglang}):
             assert state.registry._registry["vllm"]() is fake_tpu.TPUvLLMReplica
             assert state.registry._registry["sglang"]() is fake_tpu_sglang.TPUSGLangReplica

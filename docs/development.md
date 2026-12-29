@@ -69,7 +69,7 @@ Create a backend directory under `verl_hardware_plugin/accelerators/`, then add 
 platform file, e.g. `verl_hardware_plugin/accelerators/my_vendor/platform_my_vendor.py`.
 Add an `__init__.py` to the backend package to register the platform as shown in
 Step 2. Use the same layout for domestic and international accelerators, such as
-Intel XPU, Google TPU, or future AWS Trainium.
+Intel XPU, Google TPU, or AWS Trainium.
 
 Below is a **fully annotated template** — every method includes comments explaining what it does and why:
 
@@ -926,7 +926,7 @@ verl-hardware-plugin/
 │   │   ├── supa/                         # Biren SUPA
 │   │   ├── tpu/                          # Google TPU
 │   │   ├── rocm/                         # AMD ROCm (no platform: built into verl; MoRI checkpoint engine)
-│   │   ├── trainium/                     # Reserved; no implementation or registration
+│   │   ├── neuron/                       # Native AWS Trainium integration
 │   │   └── <backend>/                    # Each implemented backend owns these files
 │   │       ├── __init__.py               # Guarded platform registration only
 │   │       ├── registration.py           # Engine, profiler, and rollout registration
@@ -1124,17 +1124,18 @@ When submitting a PR for a new hardware platform, you must provide:
 
 ---
 
-## Automatic verl Release Compatibility
+## Automatic verl Main Compatibility
 
-`.github/workflows/verl-release-compat.yml` checks the latest stable semantic-version tag in
-`verl-project/verl` every day. The last validated tag is stored in
-`compat/verl-release.json`, together with the immutable commit resolved from that tag.
+`.github/workflows/verl-release-compat.yml` checks the latest commit on `verl-project/verl`
+`main` every day. The last validated commit is stored in `compat/verl-release.json` as
+`{"ref": "main", "commit": "<sha>"}`.
 
-When a new tag appears, the workflow checks every statically imported verl API and runs
-the CPU unit test suite against that exact tag. If the checks pass, it opens a draft PR
-that advances the validated tag. If installation or compatibility checks fail, it creates
-or updates a tag-specific issue with a link to the diagnostic artifact. The marker is not
-advanced until the exact upstream commit passes the compatibility gate.
+Each run checks every statically imported verl API and runs the CPU unit test suite
+against that exact commit. If the checks pass on a new commit, it opens a draft PR that
+advances the validated commit. If installation or compatibility checks fail, it creates
+or updates the `[compat] verl main requires review` issue with a link to the diagnostic
+artifact, reopening it if it was closed. The marker is not advanced until the exact
+upstream commit passes the compatibility gate.
 
 The monitor runs entirely on GitHub-hosted runners and uses only the built-in
 `GITHUB_TOKEN`; it needs no external automation service, API key, or GitHub Environment.
@@ -1147,8 +1148,9 @@ Allow GitHub Actions to create and approve pull requests**. If that setting is d
 the workflow reports the publication failure in an issue. It never auto-merges its PRs;
 CODEOWNERS review and hardware validation still apply.
 
-The workflow runs daily at 02:17 UTC and can also be started manually from the `main`
-branch in the Actions tab.
+The workflow runs daily at 02:17 UTC and can also be started manually from the Actions tab.
+Manual runs default to `dry_run=true`, which only checks and uploads diagnostics. Set
+`dry_run=false` on `main` to also publish the marker PR or the failure issue.
 
 ---
 

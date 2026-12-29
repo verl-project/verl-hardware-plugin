@@ -29,10 +29,11 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import torch
 
-from verl_hardware_plugin.accelerators.tpu.rollout import direct_install
+from verl_hardware_plugin.accelerators.tpu.rollout import direct_install, moe_weights
 from verl_hardware_plugin.accelerators.tpu.weight_sync import tpu_sync_api
 from verl_hardware_plugin.accelerators.tpu.weight_sync import tpu_sync_checkpoint_engine as tpu_sync_engine
 from verl_hardware_plugin.accelerators.tpu.weight_sync.tpu_sync_parity import ExactParityCheck, compute_tensor_stats
+from verl_hardware_plugin.accelerators.tpu.weight_sync.vllm_layout import VllmParam
 from verl_hardware_plugin.accelerators.tpu.weight_sync.weight_sync_backends import (
     get_parent_module,
     resolve_model_key,
@@ -172,11 +173,13 @@ def _slice_from_spec(spec: list[str], local_shape: list[int], tp_size: int) -> _
 
 
 def _uses_vllm_weight_loader(vllm_model: Any, global_shapes: dict[str, list[int]]) -> bool:
-    """Whether to install received weights via the engine's own checkpoint loaders (hybrid linear-attn or MoE)."""
+    """Whether to install received weights via the engine's own checkpoint loaders (hybrid linear-attn, MoE, or
+    quantized dense weights)."""
     return (
         hasattr(type(vllm_model), "get_mamba_state_shape_from_config")
         or any(len(shape) not in (1, 2) for shape in global_shapes.values())
         or any(".linear_attn." in name or ".experts." in name for name in global_shapes)
+        or bool(direct_install.non_moe_quantized_reason(vllm_model))
     )
 
 
@@ -205,6 +208,9 @@ class TPUSyncWorkerMixin:
         global_shapes: dict[str, list[int]],
         parallelism: int = tpu_sync_engine.TPU_SYNC_DEFAULT_PARALLELISM,
         job_name: str = "sampler0",
+        receive_into_vllm: bool = False,
+        direct_install_quantized_moe: bool = True,
+        global_dtypes: Optional[dict[str, str]] = None,
     ) -> bool:
         """Initialize tpu-sync WeightSynchronizer listener and register with the central tpu-sync controller.
 
@@ -212,8 +218,12 @@ class TPUSyncWorkerMixin:
         full shape of every tensor the trainer sends; the driver passes both, because rollout ``mp`` workers are
         not Ray processes. ``job_name`` is the tpu-sync job this worker's replica registers under (the driver
         names every rollout replica after its ``replica_rank``), so the ranks ``0..TP-1`` of several replicas do
-        not collide on the controller. Only the first call does work: the receive buffers, the synchronizer and
-        the registration are reused by every later sync.
+        not collide on the controller. With ``receive_into_vllm`` the trainer sends every tensor in vLLM's layout
+        (named after vLLM's parameters, see ``weight_sync/vllm_layout.py``) and this worker binds those parameters
+        as the receive buffers: no staging buffers and nothing to install. ``direct_install_quantized_moe=False``
+        (``engine_kwargs.tpu-sync.direct_install_quantized_moe``) installs quantized MoE experts through vLLM's
+        loaders instead of requantizing them directly. Only the first call does work: the receive buffers, the
+        synchronizer and the registration are reused by every later sync.
         """
         if getattr(self, "_tpu_sync_ws", None) is not None:
             return True
@@ -223,7 +233,9 @@ class TPUSyncWorkerMixin:
             logger.warning("tpu-sync Sampler: could not locate rollout model to bind parameters.")
             return False
 
-        bind_ip = get_ip(controller_address).strip("[]")
+        # The IP that reaches the controller serves the control RPCs; the weights go over the data NICs that
+        # tpu-sync finds itself (see ``tpu_sync_engine.data_plane_address``).
+        control_ip = get_ip(controller_address).strip("[]")
         rank_val = getattr(self, "rank", 0)
         # The listener port is assigned by the OS, as on the trainer side, and registered with the controller
         # below; fixed ``base + rank`` ports collided when two replicas shared a host.
@@ -244,23 +256,51 @@ class TPUSyncWorkerMixin:
                 f"from worker.vllm_config.parallel_config!"
             )
 
+        if receive_into_vllm:
+            return self._init_receive_into_vllm(
+                vllm_model,
+                controller_addr,
+                global_shapes_map,
+                tp_size,
+                parallelism,
+                job_name,
+                control_ip,
+                listener_port,
+            )
+
         # Models with a direct-install layout (``direct_install``: e.g. Qwen3.5, Qwen3 MoE) install each rank's slices
         # straight into the rollout parameters; other hybrid or MoE models go through the engine's loaders, which
         # needs every tensor whole on every rank.
         model_config = self._get_model_config()
         hf_text_config = getattr(model_config, "hf_text_config", None)
         layout, plan, no_plan_reasons = direct_install.select_layout(
-            vllm_model, global_shapes_map, hf_text_config, tp_size, rank_val
+            vllm_model,
+            global_shapes_map,
+            hf_text_config,
+            tp_size,
+            rank_val,
+            allow_quantized_moe=direct_install_quantized_moe,
+            global_dtypes=global_dtypes,
         )
-        use_vllm_loaders = layout is None and _uses_vllm_weight_loader(vllm_model, global_shapes_map)
+        dense_quant_reason = direct_install.non_moe_quantized_reason(vllm_model) if layout is None else ""
+        if dense_quant_reason:
+            no_plan_reasons = [*no_plan_reasons, dense_quant_reason]
+        use_vllm_loaders = layout is None and (
+            bool(dense_quant_reason) or _uses_vllm_weight_loader(vllm_model, global_shapes_map)
+        )
         self._tpu_sync_layout = layout
         self._tpu_sync_plan = plan
         self._tpu_sync_use_vllm_loaders = use_vllm_loaders
         # The loaders need the trainer's tensors back in HF's layout (``DirectInstallLayout.loader_weights``).
         self._tpu_sync_hf_text_config = hf_text_config
-        loader_error = direct_install.loader_error(global_shapes_map, hf_text_config) if layout is None else ""
+        loader_error = (
+            direct_install.loader_error(global_shapes_map, hf_text_config, global_dtypes=global_dtypes)
+            if layout is None
+            else ""
+        )
         if loader_error:
-            raise RuntimeError(f"tpu-sync Sampler Rank {rank_val}: {loader_error}")
+            reasons_suffix = f" ({'; '.join(no_plan_reasons)})" if no_plan_reasons else ""
+            raise RuntimeError(f"tpu-sync Sampler Rank {rank_val}: {loader_error}{reasons_suffix}")
         install_mode = (
             f"{layout.name} direct" if layout is not None else "vllm loaders" if use_vllm_loaders else "direct"
         )
@@ -273,12 +313,10 @@ class TPUSyncWorkerMixin:
             )
 
         # 3. Allocate local TPU staging buffers matching Trainer un-fused layout and sharding specs
-        # TODO(tpu): Copy the received weights straight into the rollout parameters, with no staging copy. The
-        # staging tensors are a second full copy of this rank's TP shard (~1.9 GiB per chip for Qwen3-8B,
-        # ~7.6 GiB for Qwen3-32B at TP=8) that must fit next to preallocated weights and KV cache on
-        # every sync. Unfused tensors (o_proj, down_proj, norms, embed_tokens, lm_head) could bind the parameter
-        # buffers directly; fused qkv_proj / gate_up_proj and transposed (_tpu_weight_flipped) weights need
-        # tpu_sync to write into a slice or layout of the target tensor.
+        # TODO(tpu): engine_kwargs.tpu-sync.receive_into_vllm binds vLLM's parameters directly instead (the trainer
+        # exports in vLLM's layout, weight_sync/vllm_layout.py); dense models with FSDP == TP for now. The staging
+        # tensors are a second full copy of this rank's TP shard (~1.9 GiB per chip for Qwen3-8B, ~7.6 GiB for
+        # Qwen3-32B at TP=8) that must fit next to vLLM's preallocated weights and KV cache on every sync.
         staging_tensors = {}
         staging_sharded = {}
         variable_protos = []
@@ -318,6 +356,12 @@ class TPUSyncWorkerMixin:
 
             # Allocate a local staging buffer with matching layout (the trainer sends bf16), or receive straight
             # into the rollout weight.
+            wire_dtype = torch.bfloat16
+            if global_dtypes and name in global_dtypes:
+                resolved_dtype = moe_weights.resolve_wire_dtype(global_dtypes[name])
+                if resolved_dtype is None:
+                    raise ValueError(f"tpu-sync: unknown wire dtype {global_dtypes[name]!r} for {name}")
+                wire_dtype = resolved_dtype
             t = zero_copy.get(name)
             if t is not None:
                 if list(t.shape) != list(shard.local_shape):
@@ -325,9 +369,19 @@ class TPUSyncWorkerMixin:
                         f"tpu-sync Sampler Rank {rank_val}: {name} slice {shard.local_shape} != rollout weight "
                         f"{list(t.shape)}"
                     )
+                if t.dtype != wire_dtype:
+                    raise RuntimeError(
+                        f"tpu-sync Sampler Rank {rank_val}: {name} wire dtype {wire_dtype} != rollout zero-copy "
+                        f"weight dtype {t.dtype}"
+                    )
             else:
+                if name.endswith(moe_weights.EP_FP8_SCALE_SUFFIXES) and wire_dtype != torch.float32:
+                    raise RuntimeError(
+                        f"tpu-sync Sampler Rank {rank_val}: {name} is an expert scale (expected torch.float32), "
+                        f"got staging dtype {wire_dtype} (missing global_dtypes?)"
+                    )
                 device = torch.device(tpu_sync_engine.TPU_SYNC_DEVICE)
-                t = torch.empty(shard.local_shape, dtype=torch.bfloat16, device=device)
+                t = torch.empty(shard.local_shape, dtype=wire_dtype, device=device)
             staging_tensors[name] = t
             staging_sharded[name] = "tp" in shard.sharding_spec
             valid_params.append((name, t))
@@ -349,6 +403,7 @@ class TPUSyncWorkerMixin:
         self._tpu_sync_staging_sharded = staging_sharded
         self._sorted_vllm_params = valid_params
         self._tpu_sync_replicas = replicas
+        self._tpu_sync_zero_copy_names = frozenset(zero_copy)
         if zero_copy:
             logger.info(
                 f"tpu-sync Sampler Rank {rank_val}: {len(zero_copy)} tensors "
@@ -369,7 +424,6 @@ class TPUSyncWorkerMixin:
             local_port=0,
             parallelism=parallelism,
             listener_port=listener_port,
-            bind_ip=bind_ip,
         )
 
         # Whether a tensor can skip the CPU (de)tiling pass is decided by tpu-sync's planner per transfer, from the
@@ -383,10 +437,11 @@ class TPUSyncWorkerMixin:
         try:
             ctrl_client = tpu_sync_api.controller_client(controller_addr)
             unit_id = tpu_sync_api.unit_id(job_name, str(rank_val))
+            data_address = tpu_sync_engine.data_plane_address(self._tpu_sync_ws, control_ip, rank_val)
             ctrl_client.register_work_unit(
                 unit_id,
-                [f"{bind_ip}:{self._tpu_sync_ws.local_port}"],
-                f"{bind_ip}:{self._tpu_sync_ws.listener_port}",
+                [data_address],
+                f"{control_ip}:{self._tpu_sync_ws.listener_port}",
                 mesh_shape=[1, tp_size],
                 variables=variable_protos,
                 mesh_axes=["fsdp", "tp"],
@@ -398,12 +453,171 @@ class TPUSyncWorkerMixin:
             f"tpu-sync Sampler Rank {rank_val} bound {len(valid_params)} dynamic staging tensors and registered "
             f"directly with the tpu-sync controller ({controller_addr}) as {job_name}/{rank_val}: "
             f"mesh_shape=[1, {tp_size}], "
-            f"data_port={self._tpu_sync_ws.local_port}, listener_port={self._tpu_sync_ws.listener_port}"
+            f"data_address={data_address}, listener_port={self._tpu_sync_ws.listener_port}"
         )
 
         return True
 
     @torch.no_grad()
+    def describe_vllm_params(self) -> dict:
+        """vLLM's parameters as this rank holds them, for the trainer's export in vLLM's layout (``receive_into_vllm``).
+
+        Returns ``{"tp_size": TP, "params": {name: VllmParam.to_dict()}}`` over ``vllm_model.state_dict()``;
+        ``flipped`` is vllm-torchtpu's ``_tpu_weight_flipped`` on the owning module (the weight is stored transposed,
+        ``(in, out)``). A parameter of a fused module (one the model class's ``packed_modules_mapping`` lists, e.g.
+        ``qkv_proj`` <- ``q_proj, k_proj, v_proj``) carries its HF source names in order, the module's global
+        ``output_sizes`` and its ``num_kv_head_replicas``, so the trainer needs no model knowledge. Parameters that
+        share storage (a tied ``lm_head``) are listed once.
+        """
+        vllm_model = self._get_vllm_model()
+        worker: Any = getattr(self, "worker", self)
+        vllm_config = getattr(worker, "vllm_config", None)
+        if vllm_model is None or vllm_config is None:
+            # Non-vLLM rollout workers (e.g. SGLang) do not expose vLLM's parameter metadata.
+            return {}
+        tp_size = int(vllm_config.parallel_config.tensor_parallel_size)
+        model_sd = vllm_model.state_dict()
+        unsupported_reason = ""
+        if hasattr(type(vllm_model), "get_mamba_state_shape_from_config"):
+            unsupported_reason = f"{type(vllm_model).__name__} uses hybrid Mamba/linear-attention state"
+        elif getattr(vllm_model, "expert_params_mapping", None):
+            unsupported_reason = f"{type(vllm_model).__name__} declares MoE expert_params_mapping"
+        modules = dict(vllm_model.named_modules())
+        packed = dict(getattr(vllm_model, "packed_modules_mapping", None) or {})
+        params: dict[str, dict] = {}
+        seen_storage: set[int] = set()
+        for key in sorted(model_sd):
+            t = model_sd[key]
+            t = t.to_local() if hasattr(t, "to_local") else t
+            if t.data_ptr() in seen_storage:
+                continue
+            seen_storage.add(t.data_ptr())
+            module = get_parent_module(key, modules)
+            flipped = bool(getattr(module, "_tpu_weight_flipped", False))
+            module_name, _, leaf = key.rpartition(".")
+            owner, _, module_leaf = module_name.rpartition(".")
+            sources: tuple[str, ...] = ()
+            output_sizes: tuple[int, ...] = ()
+            kv_replicas = 1
+            if module_leaf in packed:
+                prefix = f"{owner}." if owner else ""
+                sources = tuple(f"{prefix}{src}.{leaf}" for src in packed[module_leaf])
+                output_sizes = tuple(int(s) for s in getattr(module, "output_sizes", ()) or ())
+                kv_replicas = int(getattr(module, "num_kv_head_replicas", 1) or 1)
+            params[key] = VllmParam(tuple(t.shape), str(t.dtype), flipped, sources, output_sizes, kv_replicas).to_dict()
+        result: dict[str, Any] = {"tp_size": tp_size, "params": params}
+        if unsupported_reason:
+            result["unsupported_reason"] = unsupported_reason
+        rank_attr = getattr(self, "rank", None)
+        tp_rank = int(rank_attr) if isinstance(rank_attr, int) else None
+        moe_quant = moe_weights.describe_moe_quant(vllm_model, tp_size=tp_size, tp_rank=tp_rank)
+        if moe_quant is not None:
+            result["moe_quant"] = moe_quant
+        else:
+            ineligible = moe_weights.moe_quant_ineligible_reason(vllm_model, tp_size=tp_size, tp_rank=tp_rank)
+            if ineligible:
+                result["moe_quant_ineligible_reason"] = ineligible
+        return result
+
+    def _init_receive_into_vllm(
+        self,
+        vllm_model: Any,
+        controller_addr: str,
+        global_shapes: dict[str, list[int]],
+        tp_size: int,
+        parallelism: int,
+        job_name: str,
+        control_ip: str,
+        listener_port: int,
+    ) -> bool:
+        """``init_tpu_sync_on_worker`` for ``receive_into_vllm``: bind vLLM's parameters as the receive buffers.
+
+        ``global_shapes`` is keyed by vLLM parameter name and holds the trainer's virtual global shape of each (the
+        rollout ranks' local weights concatenated along the TP dim). A dim whose global size is ``tp_size`` times
+        the local size is the TP dim; equal sizes are replicated. No model knowledge is needed here.
+        """
+        rank_val = getattr(self, "rank", 0)
+        model_sd = vllm_model.state_dict()
+        bound: dict[str, torch.Tensor] = {}
+        replicas: dict[str, int] = {}
+        variable_protos = []
+        problems = []
+        for idx, (name, g_shape) in enumerate(sorted(global_shapes.items(), key=lambda x: x[0])):
+            key = resolve_model_key(name, model_sd)
+            if key not in model_sd:
+                problems.append(f"{name}: no vLLM parameter")
+                continue
+            t = model_sd[key]
+            t = t.to_local() if hasattr(t, "to_local") else t
+            if not (t.is_contiguous() and t.storage_offset() == 0 and t.dim() == len(g_shape)):
+                problems.append(f"{name}: vLLM weight is not a contiguous whole buffer of rank {len(g_shape)}")
+                continue
+            spec, mesh = [""] * len(g_shape), [1] * len(g_shape)
+            for d, (g, l_) in enumerate(zip(g_shape, t.shape, strict=True)):
+                if g == l_ * tp_size and tp_size > 1:
+                    spec[d], mesh[d] = "tp", tp_size
+                elif g != l_:
+                    problems.append(f"{name}: global {list(g_shape)} vs vLLM local {list(t.shape)} at TP={tp_size}")
+                    break
+            else:
+                if spec.count("tp") > 1:
+                    problems.append(f"{name}: more than one TP dim in {list(g_shape)} vs {list(t.shape)}")
+                    continue
+                bound[name] = t
+                replicas[name] = tp_size // math.prod(mesh)
+                variable_protos.append(
+                    tpu_sync_api.variable_metadata(
+                        name=name,
+                        shape=list(g_shape),
+                        mesh_shape=mesh,
+                        layout=list(range(len(g_shape) - 1, -1, -1)),
+                        item_size=t.element_size(),
+                        layer_idx=idx,
+                        sharding_spec=spec,
+                        global_shard_indices=[],
+                    )
+                )
+        if problems:
+            raise RuntimeError(
+                f"tpu-sync Sampler Rank {rank_val}: receive_into_vllm cannot bind {len(problems)} tensors: "
+                + "; ".join(problems[:8])
+            )
+
+        valid_params = list(bound.items())
+        self._tpu_sync_staging = dict(bound)  # the parity and install paths read the received tensors from here
+        self._tpu_sync_staging_sharded = {
+            n: "tp" in v.sharding_spec for n, v in zip(bound, variable_protos, strict=True)
+        }
+        self._sorted_vllm_params = valid_params
+        self._tpu_sync_replicas = replicas
+        self._tpu_sync_bound_names = set(bound)
+        self._tpu_sync_zero_copy_names = frozenset()
+        self._tpu_sync_layout = None
+        self._tpu_sync_plan = None
+        self._tpu_sync_use_vllm_loaders = False
+        tpu_sync_engine.tpu_synchronize()
+        logger.info(
+            f"tpu-sync Sampler Rank {rank_val}: receive_into_vllm binds {len(bound)} vLLM parameters "
+            f"({sum(t.numel() * t.element_size() for t in bound.values()) / 2**30:.2f} GiB) as the receive buffers"
+        )
+
+        self._tpu_sync_ws = tpu_sync_engine.create_torch_weight_synchronizer(
+            [[t] for _, t in valid_params],
+            local_port=0,
+            parallelism=parallelism,
+            listener_port=listener_port,
+        )
+        ctrl_client = tpu_sync_api.controller_client(controller_addr)
+        ctrl_client.register_work_unit(
+            tpu_sync_api.unit_id(job_name, str(rank_val)),
+            [tpu_sync_engine.data_plane_address(self._tpu_sync_ws, control_ip, rank_val)],
+            f"{control_ip}:{self._tpu_sync_ws.listener_port}",
+            mesh_shape=[1, tp_size],
+            variables=variable_protos,
+            mesh_axes=["fsdp", "tp"],
+        )
+        return True
+
     def install_tpu_sync_weights(self, exact_parity: bool = False) -> dict:
         """Install received weights from host staging buffer into TPU HBM via zero-copy H2D DMA
         and fuse/transpose them directly into the rollout model parameters.
@@ -423,14 +637,45 @@ class TPUSyncWorkerMixin:
 
         rank = getattr(self, "rank", 0)
         t_start = time.perf_counter()
+        # receive_into_vllm: the H2D writes vLLM's parameters itself, so the step-0 exact check compares them with a
+        # host copy taken before it (the checkpoint vLLM loaded).
+        bound_names: set[str] = getattr(self, "_tpu_sync_bound_names", set())
+        bound_before = (
+            {name: self._tpu_sync_staging[name].detach().to("cpu", copy=True) for name in sorted(bound_names)}
+            if exact_parity and bound_names
+            else {}
+        )
+        zero_copy_names: frozenset[str] = getattr(self, "_tpu_sync_zero_copy_names", frozenset())
+        zero_copy_before = (
+            {name: self._tpu_sync_staging[name].detach().to("cpu", copy=True) for name in sorted(zero_copy_names)}
+            if exact_parity and zero_copy_names
+            else {}
+        )
         t_h2d_start = time.perf_counter()
         # h2d() applies the skip_tiling plan the listener received with this transfer (see
-        # init_tpu_sync_on_worker); nothing must override it here.
-        # TODO(tpu): Remove the HBM staging buffers (see init_tpu_sync_on_worker): once the trainer sends every
-        # tensor in the rollout's layout and dtype, h2d() can write straight into its parameters and the install
-        # below goes away. That H2D must stay inside the rollout pause, as it is now.
+        # init_tpu_sync_on_worker); nothing must override it here. With receive_into_vllm it writes vLLM's
+        # parameters directly and nothing is installed below; it must stay inside the rollout pause.
         self._tpu_sync_ws.h2d()
         t_h2d = time.perf_counter() - t_h2d_start
+
+        if bound_names:
+            parity = ExactParityCheck() if exact_parity else None
+            if parity is not None:
+                for name, before in bound_before.items():
+                    parity.check(name, before, self._tpu_sync_staging[name].detach().to("cpu", copy=True))
+            t_sync_start = time.perf_counter()
+            tpu_sync_engine.tpu_synchronize()
+            t_sync = time.perf_counter() - t_sync_start
+            t_total = time.perf_counter() - t_start
+            logger.info(
+                f"[TPU-SYNC TELEMETRY | Sampler Worker] Sampler Rank {rank}: install_tpu_sync_weights "
+                f"(receive_into_vllm, nothing to install) completed in {t_total:.4f}s "
+                f"(H2D={t_h2d:.4f}s, TPUSyncBarrier={t_sync:.4f}s)"
+            )
+            result: dict[str, Any] = {"total": t_total, "h2d": t_h2d, "sync": t_sync}
+            if parity is not None:
+                result["exact_parity"] = parity.result(rank, [])
+            return result
 
         if getattr(self, "_tpu_sync_use_vllm_loaders", False):
             self._install_with_vllm_loaders()
@@ -443,7 +688,7 @@ class TPUSyncWorkerMixin:
                 f"install_tpu_sync_weights (load_weights) completed in {t_total:.4f}s "
                 f"(H2D={t_h2d:.4f}s, TPUSyncBarrier={t_sync:.4f}s)"
             )
-            result: dict[str, Any] = {"total": t_total, "h2d": t_h2d, "sync": t_sync}
+            result = {"total": t_total, "h2d": t_h2d, "sync": t_sync}
             if exact_parity:
                 # Checkpoint loaders re-shard and re-layout the tensors themselves; there is no 1:1 target to compare.
                 result["exact_parity"] = {"rank": rank, "skipped": "not supported with the vLLM-loader install"}
@@ -454,6 +699,9 @@ class TPUSyncWorkerMixin:
         model_sd = vllm_model.state_dict() if hasattr(vllm_model, "state_dict") else vllm_model.model.state_dict()
         module_dict = dict(vllm_model.named_modules()) if hasattr(vllm_model, "named_modules") else {}
         parity = ExactParityCheck() if exact_parity else None
+        if parity is not None and zero_copy_before:
+            for name in sorted(zero_copy_before):
+                parity.check(name, zero_copy_before[name], self._tpu_sync_staging[name].detach().to("cpu", copy=True))
 
         def find_model_key(k: str) -> Optional[str]:
             resolved = resolve_model_key(k, model_sd)
@@ -465,6 +713,14 @@ class TPUSyncWorkerMixin:
             parent_mod = get_parent_module(resolved_key, module_dict)
             is_flipped = bool(getattr(parent_mod, "_tpu_weight_flipped", False))
             adapted = to_target_layout(src, target_local, is_flipped)
+            if (
+                target_local.dtype not in direct_install.UNQUANTIZED_PARAM_DTYPES
+                and target_local.dtype != adapted.dtype
+            ):
+                raise RuntimeError(
+                    f"tpu-sync direct install: cannot copy unscaled {adapted.dtype} into quantized "
+                    f"{resolved_key} ({target_local.dtype})"
+                )
             if parity is not None:
                 parity.check(resolved_key, target_local, adapted)
             target_local.copy_(adapted)
@@ -484,9 +740,13 @@ class TPUSyncWorkerMixin:
         for target_suffix, src_suffixes in fused_targets:
             primary_src = src_suffixes[0]
             for name in list(self._tpu_sync_staging.keys()):
+                if name in consumed_staging:
+                    continue
                 if name.endswith(primary_src):
                     layer_prefix = name[: -len(primary_src)]
                     layer_src_keys = [layer_prefix + s for s in src_suffixes]
+                    if any(sk in consumed_staging for sk in layer_src_keys):
+                        continue
                     if all(sk in self._tpu_sync_staging for sk in layer_src_keys):
                         resolved_key = find_model_key(layer_prefix + target_suffix)
                         if resolved_key is not None:
@@ -540,7 +800,8 @@ class TPUSyncWorkerMixin:
         result = {"total": t_total, "h2d": t_h2d, "sync": t_sync}
         if parity is not None:
             # Covers every tensor written through copy_into, and the regions that a direct-install layout writes
-            # itself (e.g. the experts' w13 / w2), through the ``check`` passed to its install.
+            # itself (e.g. the experts' w13 / w2), through the ``check`` passed to its install. Quantized experts
+            # compare the requantized weights and scales with the live ones (``moe_weights.write_requantized``).
             result["exact_parity"] = parity.result(rank, unresolved)
         return result
 
@@ -719,7 +980,7 @@ def __getattr__(name: str) -> Any:
     global _VLLM_EXTENSION_CLS
     if name == "vLLMTPUSyncWorkerExtension":
         if _VLLM_EXTENSION_CLS is None:
-            from verl.workers.rollout.vllm_rollout.utils import vLLMColocateWorkerExtension
+            from verl.workers.rollout.vllm.utils.vllm_utils import vLLMColocateWorkerExtension
 
             class vLLMTPUSyncWorkerExtension(TPUSyncWorkerMixin, vLLMColocateWorkerExtension):
                 """vLLM Worker Extension for Google Cloud TPU with tpu-sync P2P weight synchronization."""
