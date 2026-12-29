@@ -333,7 +333,7 @@ def _sharded_worker(rank: int, world: int, init_file: str) -> None:
 def test_tie_with_sharded_parameters_and_the_tpu_sync_export(tmp_path):
     """2 ranks: the tie survives sharding and ``to_empty()``, gradients add up, the export has distinct buffers."""
     torch.multiprocessing.start_processes(
-        _sharded_worker, args=(2, str(tmp_path / "pg")), nprocs=2, join=True, start_method="fork"
+        _sharded_worker, args=(2, str(tmp_path / "pg")), nprocs=2, join=True, start_method="spawn"
     )
 
 
@@ -464,5 +464,5 @@ def test_tied_qwen3_5_with_simple_fsdp(tmp_path):
         args=(2, str(tmp_path / "pg"), str(tmp_path / "dump")),
         nprocs=2,
         join=True,
-        start_method="fork",
+        start_method="spawn",
     )
