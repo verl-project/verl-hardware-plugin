@@ -141,6 +141,8 @@ length changes every step.
 
 ### Workarounds, and what makes each one go away
 
+The full per-function map (generic, Intel setup, workaround) is in [torchtitan_engine_map.md](./torchtitan_engine_map.md).
+
 The engine also carries workarounds for bugs in other projects. Each one is small and can be deleted once its cause
 is fixed.
 
