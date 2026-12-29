@@ -19,6 +19,7 @@ from ..runtime import physical_core
 from ..weight_sync.nixl_transport import NixlEndpoint, NixlTopology, control_store
 from ..weight_sync.streaming import validate_box_coverage
 from ..weight_sync.weight_layout import apply_box, plan_box, plan_buckets, slot_numel_for
+from .adapter_merge import AdapterMerge, adapter_bases
 
 logger = logging.getLogger(__name__)
 
@@ -49,12 +50,7 @@ def _validate_sampling_metadata(metadata):
 
 
 def _native_logprobs(logits: torch.Tensor, token_ids: torch.Tensor, metadata, max_top_k: int) -> torch.Tensor:
-    """Mirror the pinned native sampler's candidate cap and nucleus filtering.
-
-    Native top-p drops the threshold-crossing token, unlike vLLM's CPU sampler.
-    Native top-k also keeps at most max_top_k candidates even when top_k=-1.
-    Remove this adapter once the native runner returns its own sampled-token scores.
-    """
+    """Score the selected token over the native sampler's capped candidate set."""
     values, indices = logits.topk(min(max_top_k, logits.shape[-1]), dim=-1)
     original_values = values
     if metadata.top_k is not None:
@@ -66,13 +62,12 @@ def _native_logprobs(logits: torch.Tensor, token_ids: torch.Tensor, metadata, ma
         values = values / torch.where(temperature < 1e-5, 1.0, temperature)
     probabilities = (values - values.amax(dim=-1, keepdim=True)).exp()
     probabilities /= probabilities.sum(dim=-1, keepdim=True)
-    # Match the native cumulative sum implementation and strict threshold.
-    cumulative = probabilities @ torch.triu(probabilities.new_ones((values.shape[-1], values.shape[-1])))
-    top_p = 1.0 if metadata.top_p is None else metadata.top_p.to("cpu").unsqueeze(-1)
-    excluded = cumulative > top_p
-    excluded[:, 0] = False
-    probabilities.masked_fill_(excluded, 0)
-    probabilities /= probabilities.sum(dim=-1, keepdim=True)
+    # Use the same filter as the device graph. The threshold-crossing token
+    # is retained by newer releases and dropped by older releases.
+    from vllm_neuron.functional.sampling import _top_p_filter
+
+    top_p = torch.ones_like(probabilities[:, :1]) if metadata.top_p is None else metadata.top_p.to("cpu").unsqueeze(-1)
+    probabilities = _top_p_filter(probabilities, top_p)
 
     # CPU and distributed top-k can choose different IDs at a tied cutoff.
     # Retain the actual device sample in an equally weighted surviving slot.
@@ -159,7 +154,7 @@ def cpu_topk_topp(logits, generators, k, p, use_fp64_gumbel=False):
 
 
 class NeuronWorkerExtension:
-    def weight_sync_connect(self, spec):
+    def weight_sync_connect(self, spec, schedule=None):
         if getattr(self, "_weight_sync_state", None) is not None:
             raise RuntimeError("This worker already has a weight-sync connection")
         device = torch.device(self.device)
@@ -176,6 +171,14 @@ class NeuronWorkerExtension:
                 tensors.setdefault(name, tensor)
         if not tensors or any(tensor.dtype != torch.bfloat16 for tensor in tensors.values()):
             raise ValueError("Weight synchronization requires BF16 resident parameters and buffers")
+        inventory = {name: tuple(tensor.shape) for name, tensor in tensors.items()}
+        bases = None if schedule is None else adapter_bases(schedule)
+        merge = None
+        if bases is not None:
+            # LoRA: receive the full adapters into host tensors, then merge into the resident shards.
+            merge = AdapterMerge(bases, tensors, inventory, rank, topology.rollout_tp)
+            tensors = {name: torch.zeros(shape, dtype=torch.bfloat16) for name, shape, dtype in schedule}
+            inventory = {name: tuple(tensor.shape) for name, tensor in tensors.items()}
         core = physical_core(os.environ["NEURON_RT_VISIBLE_CORES"], 0)
         store = control_store(topology)
         endpoint = NixlEndpoint(
@@ -187,7 +190,6 @@ class NeuronWorkerExtension:
             lite=True,
             timeout_s=topology.timeout_s,
         )
-        inventory = {name: tuple(tensor.shape) for name, tensor in tensors.items()}
         endpoint.store.set("inventory", json.dumps(inventory))
         self._weight_sync_state = SimpleNamespace(
             endpoint=endpoint,
@@ -195,6 +197,7 @@ class NeuronWorkerExtension:
             inventory=inventory,
             rank=rank,
             size=topology.rollout_tp,
+            merge=merge,
         )
         return {"tp_rank": rank, "n_params": len(tensors), "device": device.type}
 
@@ -214,6 +217,8 @@ class NeuronWorkerExtension:
                 applied += state.endpoint.receive(
                     lambda slot, plan=plan: apply_box(slot.to("cpu"), plan, state.tensors)
                 )
+        if state.merge is not None:
+            applied = state.merge.apply(state.tensors)
         logger.info(
             "neuron_nixl TP rank %d applied %d pieces of %d buckets in %.2fs",
             state.rank,

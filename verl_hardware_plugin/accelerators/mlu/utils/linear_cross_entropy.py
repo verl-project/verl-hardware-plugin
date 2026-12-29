@@ -9,7 +9,9 @@ import torch.distributed as dist
 from verl_hardware_plugin.utils.function_wrapper import FUNCTION_WRAPPER
 
 
-@FUNCTION_WRAPPER.register_wrapper(func_name="verl.utils.kernel.linear_cross_entropy.LinearCrossEntropy.forward")
+@FUNCTION_WRAPPER.register_wrapper(
+    func_name="verl.workers.kernel.linear_cross_entropy.triton.lce_kernel.LinearCrossEntropy.forward"
+)
 def forward(
     ctx,
     hidden: torch.Tensor,
@@ -60,7 +62,9 @@ def forward(
     return logprobs, entropy
 
 
-@FUNCTION_WRAPPER.register_wrapper(func_name="verl.utils.kernel.linear_cross_entropy.LinearCrossEntropy.backward")
+@FUNCTION_WRAPPER.register_wrapper(
+    func_name="verl.workers.kernel.linear_cross_entropy.triton.lce_kernel.LinearCrossEntropy.backward"
+)
 def backward(ctx, dlogprobs: torch.Tensor, dentropy: torch.Tensor):
     from . import kernels_mlu as kernels
 

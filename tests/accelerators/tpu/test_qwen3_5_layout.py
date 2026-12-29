@@ -406,8 +406,11 @@ EP_SHAPES = {
 
 
 def test_plan_expert_parallel():
-    def ep_model(tp, method=VllmUnquantizedFusedMoEMethod, use_ep=True):
+    def ep_model(tp, method=VllmUnquantizedFusedMoEMethod, use_ep=True, aligned_inter=INTER):
         exp = _Experts(method(), use_ep=use_ep)
+        local_e = max(1, E // tp)
+        exp.w13_weight = torch.nn.Parameter(torch.zeros(local_e, HID, 2 * aligned_inter, dtype=torch.bfloat16))
+        exp.w2_weight = torch.nn.Parameter(torch.zeros(local_e, aligned_inter, HID, dtype=torch.bfloat16))
         if use_ep:
             exp.ep_size, exp.ep_rank = tp, 0
         return _vllm_model(gdn=_GDN(tp_size=tp), experts=exp)
@@ -417,8 +420,27 @@ def test_plan_expert_parallel():
     # moe_intermediate_size need not split over the ranks under EP (the experts are not sliced).
     odd = SimpleNamespace(**{**vars(CONFIG), "moe_intermediate_size": 5})
     assert qwen3_5_layout.plan_direct_install(ep_model(1), EP_SHAPES, odd, 1, 0)[0] is not None
-    no_ep = ep_model(1, use_ep=False)
-    assert "does not use expert parallelism" in qwen3_5_layout.plan_direct_install(no_ep, EP_SHAPES, CONFIG, 1, 0)[1]
+    # Unaligned BF16 EP (live w13_weight padded to 128 while wire w13_ep is unpadded 2*INTER=8) is refused at plan time.
+    assert (
+        "w13_weight is (3, 6, 256)"
+        in qwen3_5_layout.plan_direct_install(ep_model(1, aligned_inter=128), EP_SHAPES, CONFIG, 1, 0)[1]
+    )
+    # Armed fused decode kernel and non-persistent weight buffer are refused at plan time.
+    armed_model = ep_model(1)
+    armed_model.experts.quant_method._moe_tp_decode_op = object()
+    assert (
+        "fused shared+routed decode kernel"
+        in qwen3_5_layout.plan_direct_install(armed_model, EP_SHAPES, CONFIG, 1, 0)[1]
+    )
+    non_pers = ep_model(1)
+    w2_buf = non_pers.experts.w2_weight.detach().clone()
+    del non_pers.experts.w2_weight
+    non_pers.experts.register_buffer("w2_weight", w2_buf, persistent=False)
+    assert "has no w2_weight" in qwen3_5_layout.plan_direct_install(non_pers, EP_SHAPES, CONFIG, 1, 0)[1]
+    no_ep_plan, _ = qwen3_5_layout.plan_direct_install(ep_model(1, use_ep=False), EP_SHAPES, CONFIG, 1, 0)
+    assert no_ep_plan.moe_layout == moe_weights.MOE_LAYOUT_TPU_EP
+    no_ep_tp2 = qwen3_5_layout.plan_direct_install(ep_model(2, use_ep=False), EP_SHAPES, CONFIG, 2, 0)
+    assert "does not use expert parallelism" in no_ep_tp2[1]
     quant = ep_model(1, method=Fp8MoEMethod)
     assert "unquantized" in qwen3_5_layout.plan_direct_install(quant, EP_SHAPES, CONFIG, 1, 0)[1]
     # 3 experts over 2 ranks.
@@ -920,3 +942,593 @@ def test_fp8_install_under_vllm_expert_parallelism(fake_vllm_torchtpu_fp8):
         gate_up, down = full[f"{EXPERTS}.gate_up_proj"][mine], full[f"{EXPERTS}.down_proj"][mine]
         for leaf, ref in _requantized_reference(gate_up[:, :5], gate_up[:, 5:], down).items():
             _assert_bits_equal(model_sd[f"{EXPERTS}.{leaf}"], ref, f"rank {tp_rank} {leaf}")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Trainer-side quantized MoE export (rollout_fp8_moe / auto-discovered ExpertWireQuant).
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _fp8_sent(full: dict, quant=True) -> dict:
+    return qwen3_5_layout.make_tpu_sync_local_layout(CONFIG, expert_parallel=True, fp8_moe=quant)(dict(full))
+
+
+@pytest.mark.parametrize("block_size", [None, 2])
+@pytest.mark.parametrize("inter", [INTER, 128])
+def test_trainer_fp8_expert_parallel_matches_vllm_torchtpu_reference(block_size, inter):
+    """Trainer-side quantization matches vllm-torchtpu's ``_quantize_and_format_single_moe_weight`` bit for bit,
+    including 128-alignment padding (inter=8 -> 128), blockwise scales, and all-zero output channels."""
+    cfg = SimpleNamespace(**{**vars(CONFIG), "moe_intermediate_size": inter})
+    gen = torch.Generator().manual_seed(7)
+    full = _hf_tensors(gen)
+    full[f"{EXPERTS}.gate_up_proj"] = torch.randn(E, 2 * inter, HID, generator=gen)
+    full[f"{EXPERTS}.down_proj"] = torch.randn(E, HID, inter, generator=gen)
+    full[f"{EXPERTS}.down_proj"][1, 2].zero_()  # all-zero channel stays exact zero (no NaN)
+
+    quant = moe_weights.ExpertWireQuant(FP8, block_size=block_size, activation="silu")
+    out = qwen3_5_layout.make_tpu_sync_local_layout(cfg, expert_parallel=True, fp8_moe=quant)(dict(full))
+    w13, s13 = out[f"{EXPERTS}.w13_ep"], out[f"{EXPERTS}.w13_scale_ep"]
+    w2, s2 = out[f"{EXPERTS}.w2_ep"], out[f"{EXPERTS}.w2_scale_ep"]
+    aligned = (inter + 127) // 128 * 128
+    assert w13.dtype == w2.dtype == FP8 and s13.dtype == s2.dtype == torch.float32
+    assert tuple(w13.shape) == (E, HID, 2 * aligned) and tuple(w2.shape) == (E, aligned, HID)
+    assert w13.is_contiguous() and w2.is_contiguous() and s13.is_contiguous() and s2.is_contiguous()
+    for t in (w13, s13, w2, s2):
+        assert t._tpu_sync_owned and t._tpu_sync_keep_dtype
+
+    ref = _requantized_reference(
+        full[f"{EXPERTS}.gate_up_proj"][:, :inter].to(torch.bfloat16),
+        full[f"{EXPERTS}.gate_up_proj"][:, inter:].to(torch.bfloat16),
+        full[f"{EXPERTS}.down_proj"].to(torch.bfloat16),
+        block_size=block_size,
+    )
+    _assert_bits_equal(w13, ref["w13_weight"], "w13_weight")
+    _assert_bits_equal(w2, ref["w2_weight"], "w2_weight")
+    _assert_bits_equal(s13.unsqueeze(2), ref["w13_weight_scale_inv"], "w13_scale")
+    _assert_bits_equal(s2.unsqueeze(2), ref["w2_weight_scale_inv"], "w2_scale")
+    assert not torch.isnan(w2.float()).any() and not (s2[1, :, 2] != 0).any()
+
+    with pytest.raises(ValueError, match="needs rollout_expert_parallel"):
+        qwen3_5_layout.make_tpu_sync_local_layout(CONFIG, expert_parallel=False, fp8_moe=True)
+
+
+def test_plan_and_install_fp8_expert_parallel_with_parity():
+    """Zero-copy FP8 EP plan validates live weights + scales, binds FP8 weights directly, installs 4-D scales, and runs
+    the exact parity check on scales."""
+    from verl_hardware_plugin.accelerators.tpu.weight_sync.tpu_sync_parity import ExactParityCheck
+
+    full = _hf_tensors(torch.Generator().manual_seed(0))
+    sent = _fp8_sent(full)
+    shapes = {n: list(t.shape) for n, t in sent.items()}
+
+    def ep_fp8_model(tp_size=1, tp_rank=0, **kw):
+        exp = _Fp8Experts(E // tp_size, INTER, HID, use_ep=True, ep_size=tp_size, ep_rank=tp_rank, **kw)
+        return _vllm_model(gdn=_GDN(tp_rank=tp_rank, tp_size=tp_size), experts=exp), exp
+
+    model1, _ = ep_fp8_model()
+    plan, reason = qwen3_5_layout.plan_direct_install(model1, shapes, CONFIG, 1, 0)
+    assert reason == "" and plan is not None and plan.moe_layout == moe_weights.MOE_LAYOUT_TPU_EP_FP8
+    assert moe_weights.describe_moe_quant(model1) == {
+        "quant_dtype": "torch.float8_e4m3fn",
+        "block_size": None,
+        "activation": "silu",
+    }
+
+    # Refusals: FP8 wire into bf16 rollout, bf16 wire into FP8 rollout, opt-out, missing scale, bad scale shape.
+    bf16_ep = _vllm_model(gdn=_GDN(tp_size=1), experts=_Experts(VllmUnquantizedFusedMoEMethod(), use_ep=True))
+    bf16_ep.experts.ep_size, bf16_ep.experts.ep_rank = 1, 0
+    assert "QUANTIZE_ON_LOAD_PREFIXES=experts" in qwen3_5_layout.plan_direct_install(bf16_ep, shapes, CONFIG, 1, 0)[1]
+    assert "rollout_fp8_moe" in qwen3_5_layout.plan_direct_install(model1, EP_SHAPES, CONFIG, 1, 0)[1]
+    assert (
+        "quantized experts is off"
+        in (qwen3_5_layout.plan_direct_install(model1, shapes, CONFIG, 1, 0, allow_quantized_moe=False)[1])
+    )
+    missing = {n: s for n, s in shapes.items() if not n.endswith("w2_scale_ep")}
+    assert "lacks" in qwen3_5_layout.plan_direct_install(model1, missing, CONFIG, 1, 0)[1]
+
+    ep_cfg = SimpleNamespace(**{**vars(CONFIG), "num_experts": 4})
+    gen4 = torch.Generator().manual_seed(2)
+    full4 = {
+        **full,
+        f"{EXPERTS}.gate_up_proj": torch.randn(4, 2 * INTER, HID, generator=gen4),
+        f"{EXPERTS}.down_proj": torch.randn(4, HID, INTER, generator=gen4),
+    }
+    sent4 = qwen3_5_layout.make_tpu_sync_local_layout(ep_cfg, expert_parallel=True, fp8_moe=True)(dict(full4))
+    shapes4 = {n: list(t.shape) for n, t in sent4.items()}
+    for tp_size in (1, 2):
+        el = 4 // tp_size
+        for tp_rank in range(tp_size):
+            exp = _Fp8Experts(el, INTER, HID, use_ep=True, ep_size=tp_size, ep_rank=tp_rank)
+            model = _vllm_model(gdn=_GDN(tp_rank=tp_rank, tp_size=tp_size), experts=exp)
+            plan, why = qwen3_5_layout.plan_direct_install(model, shapes4, ep_cfg, tp_size, tp_rank)
+            assert why == "", why
+            model_sd = exp.expert_sd()
+            find = lambda k, sd=model_sd: k if k in sd else None  # noqa: E731
+            targets = qwen3_5_layout.zero_copy_targets(plan, model_sd, find, shapes4)
+            assert set(targets) == {f"{EXPERTS}.w13_ep", f"{EXPERTS}.w2_ep"}
+            assert targets[f"{EXPERTS}.w2_ep"].data_ptr() == model_sd[f"{EXPERTS}.w2_weight"].data_ptr()
+            rows = slice(tp_rank * el, (tp_rank + 1) * el)
+            staging = {n: t[rows].clone() for n, t in sent4.items() if n.endswith(moe_weights.EP_FP8_SCALE_SUFFIXES)}
+            staging.update({n: t[rows] for n, t in sent4.items() if n.endswith(moe_weights.EP_EXPERT_BLOCK_SUFFIXES)})
+            consumed = qwen3_5_layout.install(staging, model_sd, find, None, plan)
+            assert consumed == set(staging)
+            torch.testing.assert_close(
+                model_sd[f"{EXPERTS}.w13_weight_scale_inv"], sent4[f"{EXPERTS}.w13_scale_ep"][rows].unsqueeze(2)
+            )
+            torch.testing.assert_close(
+                model_sd[f"{EXPERTS}.w2_weight_scale_inv"], sent4[f"{EXPERTS}.w2_scale_ep"][rows].unsqueeze(2)
+            )
+            # ExactParityCheck covers the installed scales and detects mismatches.
+            parity = ExactParityCheck()
+            qwen3_5_layout.install(staging, model_sd, find, None, plan, check=parity.check)
+            assert parity.checked == 2 and parity.mismatched == []
+            model_sd[f"{EXPERTS}.w13_weight_scale_inv"][0, 0, 0, 0] += 1.0
+            parity_bad = ExactParityCheck()
+            qwen3_5_layout.install(staging, model_sd, find, None, plan, check=parity_bad.check)
+            assert len(parity_bad.mismatched) == 1
+
+
+def test_trainer_weights_fp8_dtensor_shard0_and_shard1_and_auto_discovery(monkeypatch):
+    """TrainerWeights exports quantized EP experts locally for FSDP Shard(0), gathers in bf16 first for Shard(1), and
+    auto-discovers the rollout's quant format from describe_vllm_params."""
+    from torch.distributed.tensor import DTensor, Shard
+    from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
+
+    from verl_hardware_plugin.accelerators.tpu.engines.weight_export import TrainerWeights
+
+    class _FakeMesh:
+        ndim = 1
+        device_type = "cpu"
+
+        def size(self, d: int = 0) -> int:
+            return 2
+
+        def get_coordinate(self):
+            return [1]
+
+    gen = torch.Generator().manual_seed(11)
+    full_gu = torch.randn(4, 2 * INTER, HID, generator=gen, dtype=torch.bfloat16)
+    full_dn = torch.randn(4, HID, INTER, generator=gen, dtype=torch.bfloat16)
+
+    # 1. Shard(0): rank 1 holds experts [2, 3], quantized locally without gathering.
+    gu_s0 = DTensor(
+        full_gu[2:].clone(),
+        DTensorSpec(_FakeMesh(), (Shard(0),), tensor_meta=TensorMeta(full_gu.shape, full_gu.stride(), full_gu.dtype)),  # type: ignore[arg-type]
+        requires_grad=False,
+    )
+    dn_s0 = DTensor(
+        full_dn[2:].clone(),
+        DTensorSpec(_FakeMesh(), (Shard(0),), tensor_meta=TensorMeta(full_dn.shape, full_dn.stride(), full_dn.dtype)),  # type: ignore[arg-type]
+        requires_grad=False,
+    )
+    tw_s0 = TrainerWeights(
+        {f"{EXPERTS}.gate_up_proj": gu_s0, f"{EXPERTS}.down_proj": dn_s0},
+        [],
+        "cpu",
+        local_transform=qwen3_5_layout.make_tpu_sync_local_layout(CONFIG),
+        rollout_expert_parallel=True,
+    )
+    assert tw_s0.needs_moe_quant_probe
+    tw_s0.configure_moe_wire(
+        {"tp_size": 2, "params": {}, "moe_quant": {"quant_dtype": "torch.float8_e4m3fn", "block_size": 2}}
+    )
+    exported_s0 = {name: (t, shard) for name, t, shard in tw_s0.local_shards()}
+    assert exported_s0[f"{EXPERTS}.w13_ep"][1] == (2, 1) and exported_s0[f"{EXPERTS}.w13_scale_ep"][1] == (2, 1)
+    assert tuple(exported_s0[f"{EXPERTS}.w13_ep"][0].shape) == (2, HID, 256)
+    assert tuple(exported_s0[f"{EXPERTS}.w13_scale_ep"][0].shape) == (2, HID // 2, 256)
+    ref_s0 = _requantized_reference(
+        full_gu[2:, :INTER].float(), full_gu[2:, INTER:].float(), full_dn[2:].float(), block_size=2
+    )
+    _assert_bits_equal(exported_s0[f"{EXPERTS}.w13_ep"][0], ref_s0["w13_weight"], "Shard(0) w13")
+    _assert_bits_equal(exported_s0[f"{EXPERTS}.w2_ep"][0], ref_s0["w2_weight"], "Shard(0) w2")
+
+    # 2. Shard(1) (SimpleFSDP when fsdp_degree > num_experts): gathered in bf16 before quantization.
+    gu_s1 = DTensor(
+        full_gu[:, :INTER].clone(),
+        DTensorSpec(_FakeMesh(), (Shard(1),), tensor_meta=TensorMeta(full_gu.shape, full_gu.stride(), full_gu.dtype)),  # type: ignore[arg-type]
+        requires_grad=False,
+    )
+    monkeypatch.setattr(DTensor, "full_tensor", lambda self: full_gu if self.shape == full_gu.shape else full_dn)
+    tw_s1 = TrainerWeights(
+        {f"{EXPERTS}.gate_up_proj": gu_s1, f"{EXPERTS}.down_proj": full_dn.clone()},
+        [],
+        "cpu",
+        rollout_expert_parallel=True,
+        rollout_fp8_moe=True,
+    )
+    exported_s1 = {name: (t, shard) for name, t, shard in tw_s1.local_shards()}
+    assert exported_s1[f"{EXPERTS}.w13_ep"][1] is None and tuple(exported_s1[f"{EXPERTS}.w13_ep"][0].shape) == (
+        4,
+        HID,
+        256,
+    )
+
+    # 3. rollout_fp8_moe=True fails loudly if the rollout reports unquantized MoE or ineligible MoE.
+    tw_mismatch = TrainerWeights({}, [], "cpu", rollout_expert_parallel=True, rollout_fp8_moe=True)
+    with pytest.raises(RuntimeError, match="not quantized"):
+        tw_mismatch.configure_moe_wire({"tp_size": 2, "params": {"w": {}}})
+    tw_inelig = TrainerWeights({}, [], "cpu", rollout_expert_parallel=True, rollout_fp8_moe=True)
+    with pytest.raises(RuntimeError, match="use_ep=False"):
+        tw_inelig.configure_moe_wire({"tp_size": 2, "moe_quant_ineligible_reason": "use_ep=False"})
+
+
+def test_describe_moe_quant_eligibility_and_global_dtypes_verification():
+    """``describe_moe_quant`` checks all zero-copy EP conditions; ``plan_direct_install`` verifies exact 1-byte wire
+    dtypes via ``global_dtypes``; ``loader_error`` rejects trainer-quantized wire tensors before staging."""
+    from verl_hardware_plugin.accelerators.tpu.rollout import direct_install
+
+    # 1. Valid EP FP8 (including blockwise CPU-fallback inference).
+    bs2_model = _vllm_model(
+        gdn=_GDN(tp_size=1), experts=_Fp8Experts(E, INTER, HID, block_size=2, use_ep=True, ep_size=1, ep_rank=0)
+    )
+    assert moe_weights.describe_moe_quant(bs2_model, tp_size=1) == {
+        "quant_dtype": "torch.float8_e4m3fn",
+        "block_size": 2,
+        "activation": "silu",
+    }
+
+    no_ep_tp1 = _vllm_model(gdn=_GDN(tp_size=1), experts=_Fp8Experts(E, INTER, HID, use_ep=False))
+    assert moe_weights.moe_quant_ineligible_reason(no_ep_tp1, tp_size=1) is None
+
+    # 2. Ineligible rollout configurations return None from describe_moe_quant and explain why.
+    no_ep = _vllm_model(gdn=_GDN(tp_size=2), experts=_Fp8Experts(E, INTER // 2, HID, use_ep=False))
+    assert moe_weights.describe_moe_quant(no_ep, tp_size=2) is None
+    assert "use_ep=False" in (moe_weights.moe_quant_ineligible_reason(no_ep, tp_size=2) or "")
+
+    bad_ep_size = _vllm_model(
+        gdn=_GDN(tp_size=2), experts=_Fp8Experts(E, INTER, HID, use_ep=True, ep_size=1, ep_rank=0)
+    )
+    assert moe_weights.describe_moe_quant(bad_ep_size, tp_size=2) is None
+    assert "ep_size=1" in (moe_weights.moe_quant_ineligible_reason(bad_ep_size, tp_size=2) or "")
+
+    fp8_dense = _vllm_model(gdn=_GDN(tp_size=1), experts=_Fp8Experts(E, INTER, HID, use_ep=True, ep_size=1, ep_rank=0))
+    fp8_dense.gdn.in_proj_qkvz.quant_method = type("VllmFp8LinearMethodTPU", (), {})()
+    assert moe_weights.describe_moe_quant(fp8_dense, tp_size=1) is None
+    assert "VllmFp8LinearMethodTPU" in (moe_weights.moe_quant_ineligible_reason(fp8_dense, tp_size=1) or "")
+
+    swiglu_m = _vllm_model(
+        gdn=_GDN(tp_size=1),
+        experts=_Fp8Experts(E, INTER, HID, method=VllmFp8MoEMethodTPU("swigluoai"), use_ep=True, ep_size=1, ep_rank=0),
+    )
+    assert moe_weights.describe_moe_quant(swiglu_m, tp_size=1) is None
+    assert "swigluoai" in (moe_weights.moe_quant_ineligible_reason(swiglu_m, tp_size=1) or "")
+
+    armed_qm = VllmFp8MoEMethodTPU()
+    armed_qm._fused_moe_decode_op = object()
+    armed_m = _vllm_model(
+        gdn=_GDN(tp_size=1), experts=_Fp8Experts(E, INTER, HID, method=armed_qm, use_ep=True, ep_size=1, ep_rank=0)
+    )
+    assert moe_weights.describe_moe_quant(armed_m, tp_size=1) is None
+
+    bad_s13 = _vllm_model(gdn=_GDN(tp_size=1), experts=_Fp8Experts(E, INTER, HID, use_ep=True, ep_size=1, ep_rank=0))
+    bad_s13.experts.w13_weight_scale_inv = torch.nn.Parameter(
+        torch.zeros(E, 4, 1, 256), requires_grad=False
+    )  # 6 % 4 != 0
+    assert moe_weights.describe_moe_quant(bad_s13, tp_size=1) is None
+
+    # 3. Exact 1-byte wire dtype verification via global_dtypes (int8 vs float8_e4m3fn refused!).
+    full = _hf_tensors(torch.Generator().manual_seed(0))
+    sent = _fp8_sent(full)
+    shapes = {n: list(t.shape) for n, t in sent.items()}
+    dtypes_ok = {n: str(t.dtype) for n, t in sent.items() if t.dtype != torch.bfloat16}
+    valid_m = _vllm_model(gdn=_GDN(tp_size=1), experts=_Fp8Experts(E, INTER, HID, use_ep=True, ep_size=1, ep_rank=0))
+    sel_ok = direct_install.select_layout(valid_m, shapes, CONFIG, 1, 0, global_dtypes=dtypes_ok)
+    assert sel_ok.layout is qwen3_5_layout.LAYOUT
+
+    dtypes_int8 = {**dtypes_ok, f"{EXPERTS}.w13_ep": "torch.int8"}
+    sel_bad = direct_install.select_layout(valid_m, shapes, CONFIG, 1, 0, global_dtypes=dtypes_int8)
+    assert sel_bad.layout is None and any("torch.int8" in r for r in sel_bad.reasons)
+
+    dtypes_bad_scale = {**dtypes_ok, f"{EXPERTS}.w13_scale_ep": "torch.bfloat16"}
+    sel_bad_s = direct_install.select_layout(valid_m, shapes, CONFIG, 1, 0, global_dtypes=dtypes_bad_scale)
+    assert sel_bad_s.layout is None and any("torch.float32" in r for r in sel_bad_s.reasons)
+
+    # 4. loader_error fast-fails on quantized scale suffixes or quantized global_dtypes.
+    assert "cannot install trainer-quantized" in direct_install.loader_error(shapes, CONFIG)
+    assert "cannot install quantized wire tensor" in direct_install.loader_error(
+        EP_SHAPES, CONFIG, global_dtypes={f"{EXPERTS}.w13_ep": "torch.float8_e4m3fn"}
+    )
+
+
+def test_incomplete_ep_expert_stack_group_raises():
+    """Missing one of gate_proj / up_proj / down_proj in expert_stacks under rollout_expert_parallel raises."""
+    from verl_hardware_plugin.accelerators.tpu.engines.weight_export import TrainerWeights
+    from verl_hardware_plugin.accelerators.tpu.rollout import qwen3_moe_layout
+
+    gate = torch.randn(E, INTER, HID, dtype=torch.bfloat16)
+    up = torch.randn(E, INTER, HID, dtype=torch.bfloat16)
+    slots_g = [(f"{EXPERTS}.{e}.gate_proj.weight", (INTER, HID)) for e in range(E)]
+    slots_u = [(f"{EXPERTS}.{e}.up_proj.weight", (INTER, HID)) for e in range(E)]
+    tw = TrainerWeights(
+        {},
+        [(gate, slots_g), (up, slots_u)],
+        "cpu",
+        expert_stack_wire=qwen3_moe_layout.expert_stack_wire_name,
+        rollout_expert_parallel=True,
+    )
+    with pytest.raises(RuntimeError, match="incomplete MoE expert stack projections"):
+        list(tw.local_shards())
+
+
+@pytest.mark.parametrize("mode", ["fmd_buffers", "static_dispatch", "unarmed_fp8_shared"])
+@pytest.mark.parametrize("wire_path", ["ep_fp8", "rollout_requant"])
+def test_plan_and_install_fp8_shared_expert_and_fused_moe_decode(fake_vllm_torchtpu_fp8, mode, wire_path):
+    """Direct install supports armed ``_fused_moe_decode_op`` (both ``main`` ``_fmd_*`` buffers and PR #3648 static
+    dispatch) and unarmed FP8 ``shared_expert`` on both Path A (EP zero-copy FP8) and Path B (rollout requant)."""
+    from verl_hardware_plugin.accelerators.tpu.weight_sync.tpu_sync_parity import ExactParityCheck
+
+    VllmFp8LinearMethodTPU = type("VllmFp8LinearMethodTPU", (), {})
+    UnquantizedLinearMethod = type("UnquantizedLinearMethod", (), {})
+    tp_size = 2
+    ep_experts = 4  # divisible by tp_size=2
+    shared_inter = 4  # global; local_shared_inter = 2 per TP rank
+    local_shared_inter = shared_inter // tp_size
+    cfg = SimpleNamespace(
+        model_type="qwen3_5_moe_text",
+        linear_num_key_heads=NK,
+        linear_num_value_heads=NV,
+        linear_key_head_dim=HK,
+        linear_value_head_dim=HV,
+        moe_intermediate_size=INTER,
+        num_experts=ep_experts,
+        hidden_size=HID,
+    )
+
+    def make_hf(seed):
+        g = torch.Generator().manual_seed(seed)
+
+        def rand(*shape):
+            return torch.randn(*shape, generator=g, dtype=torch.bfloat16)
+
+        return {
+            f"{GDN}.in_proj_qkv.weight": rand(2 * K + V, HID),
+            f"{GDN}.in_proj_z.weight": rand(V, HID),
+            f"{GDN}.conv1d.weight": rand(2 * K + V, 1, CONV_K),
+            f"{GDN}.A_log": rand(NV),
+            f"{GDN}.dt_bias": rand(NV),
+            f"{EXPERTS}.gate_up_proj": rand(ep_experts, 2 * INTER, HID),
+            f"{EXPERTS}.down_proj": rand(ep_experts, HID, INTER),
+            "model.layers.0.mlp.shared_expert.gate_proj.weight": rand(shared_inter, HID),
+            "model.layers.0.mlp.shared_expert.up_proj.weight": rand(shared_inter, HID),
+            "model.layers.0.mlp.shared_expert.down_proj.weight": rand(HID, shared_inter),
+            "model.layers.0.mlp.shared_expert_gate.weight": rand(1, HID),
+        }
+
+    def make_sent(full):
+        if wire_path == "ep_fp8":
+            return qwen3_5_layout.make_tpu_sync_local_layout(cfg, expert_parallel=True, fp8_moe=True)(dict(full))
+        return qwen3_5_layout.make_tpu_sync_local_layout(cfg)(dict(full))
+
+    def make_vllm_rank(full, tp_rank, *, distinct_buffers=False):
+        armed = mode in ("fmd_buffers", "static_dispatch")
+        static = mode == "static_dispatch"
+        use_ep = wire_path == "ep_fp8"
+        qm = VllmFp8MoEMethodTPU()
+        if armed:
+            qm._fused_moe_decode_op = object()
+            if static:
+                qm._fused_moe_decode_qm_static_dispatch = True
+        local_e = ep_experts // tp_size if use_ep else ep_experts
+        local_i = INTER if use_ep else INTER // tp_size
+        experts = _Fp8Experts(
+            local_e,
+            local_i,
+            HID,
+            method=qm,
+            use_ep=use_ep,
+            ep_size=tp_size if use_ep else 1,
+            ep_rank=tp_rank if use_ep else 0,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            global_num_experts=ep_experts,
+            local_num_experts=local_e,
+        )
+        # Populate routed experts with checkpoint-quantized values for step-0 exact parity.
+        if use_ep:
+            e_sl = slice(tp_rank * local_e, (tp_rank + 1) * local_e)
+            q_w13, s_w13 = moe_weights.format_ep_expert_weight(
+                full[f"{EXPERTS}.gate_up_proj"][e_sl], "w13", moe_weights.ExpertWireQuant(FP8, None)
+            )
+            q_w2, s_w2 = moe_weights.format_ep_expert_weight(
+                full[f"{EXPERTS}.down_proj"][e_sl], "w2", moe_weights.ExpertWireQuant(FP8, None)
+            )
+            experts.w13_weight.data.copy_(q_w13)
+            experts.w13_weight_scale_inv.data.copy_(s_w13.unsqueeze(2))
+            experts.w2_weight.data.copy_(q_w2)
+            experts.w2_weight_scale_inv.data.copy_(s_w2.unsqueeze(2))
+        else:
+            gu = full[f"{EXPERTS}.gate_up_proj"]
+            dn = full[f"{EXPERTS}.down_proj"]
+            sl = slice(tp_rank * local_i, (tp_rank + 1) * local_i)
+            ref = _requantized_reference(
+                gu[:, sl], gu[:, INTER + tp_rank * local_i : INTER + (tp_rank + 1) * local_i], dn[:, :, sl]
+            )
+            for leaf, val in ref.items():
+                getattr(experts, leaf).data.copy_(val)
+
+        # Build realistic nested model tree:
+        # model.layers.0.{linear_attn, mlp.{experts.routed_experts, shared_expert, shared_expert_gate}}.
+        def rank_rows(t, start, length):
+            per = length // tp_size
+            return t[start + tp_rank * per : start + (tp_rank + 1) * per]
+
+        root = torch.nn.Module()
+        root.model = torch.nn.Module()
+        layer0 = torch.nn.Module()
+        gdn = _GDN(tp_rank=tp_rank, tp_size=tp_size)
+        qkv, conv = full[f"{GDN}.in_proj_qkv.weight"], full[f"{GDN}.conv1d.weight"]
+        bounds = ((0, K), (K, K), (2 * K, V))
+        qkvz = torch.cat([*(rank_rows(qkv, s, n) for s, n in bounds), rank_rows(full[f"{GDN}.in_proj_z.weight"], 0, V)])
+        gdn.in_proj_qkvz.weight = torch.nn.Parameter(qkvz.T.contiguous().to(torch.bfloat16), False)
+        gdn.conv1d = torch.nn.Module()
+        gdn.conv1d.weight = torch.nn.Parameter(
+            torch.cat([rank_rows(conv, s, n) for s, n in bounds]).to(torch.bfloat16), False
+        )
+        gdn.A_log = torch.nn.Parameter(rank_rows(full[f"{GDN}.A_log"], 0, NV).to(torch.bfloat16), False)
+        gdn.dt_bias = torch.nn.Parameter(rank_rows(full[f"{GDN}.dt_bias"], 0, NV).to(torch.bfloat16), False)
+        layer0.linear_attn = gdn
+
+        mlp = torch.nn.Module()
+        runner = torch.nn.Module()
+        runner.routed_experts = experts
+        mlp.experts = runner
+
+        s_sl = slice(tp_rank * local_shared_inter, (tp_rank + 1) * local_shared_inter)
+        sh_gate = full["model.layers.0.mlp.shared_expert.gate_proj.weight"][s_sl]
+        sh_up = full["model.layers.0.mlp.shared_expert.up_proj.weight"][s_sl]
+        sh_down = full["model.layers.0.mlp.shared_expert.down_proj.weight"][:, s_sl]
+        gu_q, gu_s = moe_weights.quantize_fp8_linear_kmajor(torch.cat([sh_gate, sh_up], dim=0))
+        dn_q, dn_s = moe_weights.quantize_fp8_linear_kmajor(sh_down)
+
+        shared = torch.nn.Module()
+        shared.gate_up_proj = torch.nn.Module()
+        shared.gate_up_proj.quant_method = VllmFp8LinearMethodTPU()
+        shared.gate_up_proj._tpu_weight_flipped = True
+        shared.gate_up_proj.weight = torch.nn.Parameter(gu_q, requires_grad=False)
+        shared.gate_up_proj.weight_scale = torch.nn.Parameter(gu_s, requires_grad=False)
+        shared.down_proj = torch.nn.Module()
+        shared.down_proj.quant_method = VllmFp8LinearMethodTPU()
+        shared.down_proj._tpu_weight_flipped = True
+        shared.down_proj.weight = torch.nn.Parameter(dn_q, requires_grad=False)
+        shared.down_proj.weight_scale = torch.nn.Parameter(dn_s, requires_grad=False)
+        mlp.shared_expert = shared
+
+        sg = torch.nn.Module()
+        sg.quant_method = UnquantizedLinearMethod()
+        sg.weight = torch.nn.Parameter(
+            full["model.layers.0.mlp.shared_expert_gate.weight"].clone(), requires_grad=False
+        )
+        mlp.shared_expert_gate = sg
+
+        if mode == "fmd_buffers":
+            for buf_name, src in (
+                ("_fmd_w1s", shared.gate_up_proj.weight.data),
+                ("_fmd_s1s", shared.gate_up_proj.weight_scale.data),
+                ("_fmd_w2s", shared.down_proj.weight.data),
+                ("_fmd_s2s", shared.down_proj.weight_scale.data),
+                ("_fmd_wg", sg.weight.data),
+            ):
+                experts.register_buffer(buf_name, src.clone() if distinct_buffers else src, persistent=False)
+
+        layer0.mlp = mlp
+        root.model.layers = torch.nn.ModuleList([layer0])
+        return root, experts
+
+    def slice_for_rank(sent, plan, tp_rank):
+        staging = {}
+        for name, t in sent.items():
+            rule = qwen3_5_layout.sampler_sharding_rule(name, list(t.shape), tp_size, plan)
+            if rule is None:
+                if name.endswith(".down_proj.weight"):
+                    rule = (["", "tp"], [t.shape[0], t.shape[1] // tp_size])
+                elif t.ndim == 2:
+                    rule = (["tp", ""], [t.shape[0] // tp_size, t.shape[1]])
+                else:
+                    rule = ([""], list(t.shape))
+            spec, local = rule
+            if "tp" in spec:
+                dim = spec.index("tp")
+                t = t.narrow(dim, tp_rank * local[dim], local[dim])
+            staging[name] = t.clone()
+        return staging
+
+    full0 = make_hf(seed=0)
+    sent0 = make_sent(full0)
+    shapes0 = {k: list(v.shape) for k, v in sent0.items()}
+    dtypes0 = {k: str(v.dtype) for k, v in sent0.items() if v.dtype != torch.bfloat16}
+
+    # Check describe_moe_quant + plan_direct_install + allow_quantized_moe=False + shape/dtype refusals.
+    m0, _ = make_vllm_rank(full0, 0)
+    if wire_path == "ep_fp8":
+        assert moe_weights.describe_moe_quant(m0, tp_size=tp_size, tp_rank=0) == {
+            "quant_dtype": "torch.float8_e4m3fn",
+            "block_size": None,
+            "activation": "silu",
+        }
+    plan_off, why_off = qwen3_5_layout.plan_direct_install(
+        m0, shapes0, cfg, tp_size, 0, allow_quantized_moe=False, global_dtypes=dtypes0
+    )
+    assert plan_off is None and "direct_install_quantized_moe=False" in why_off
+
+    bad_shared_shapes = {**shapes0, "model.layers.0.mlp.shared_expert.gate_proj.weight": [shared_inter * 2, HID]}
+    p_bad, why_bad = qwen3_5_layout.plan_direct_install(m0, bad_shared_shapes, cfg, tp_size, 0, global_dtypes=dtypes0)
+    assert p_bad is None and "shards to local" in why_bad and "FP8 shared_expert gives" in why_bad
+
+    indivisible_shapes = {**shapes0, "model.layers.0.mlp.shared_expert.down_proj.weight": [HID, shared_inter + 1]}
+    p_indiv, why_indiv = qwen3_5_layout.plan_direct_install(
+        m0, indivisible_shapes, cfg, tp_size, 0, global_dtypes=dtypes0
+    )
+    assert p_indiv is None and "does not split evenly over TP=2" in why_indiv
+
+    if mode in ("fmd_buffers", "static_dispatch"):
+        unparseable_shapes = {k.replace("model.layers.0", "model.blocks.0"): v for k, v in shapes0.items()}
+        unparseable_dtypes = {k.replace("model.layers.0", "model.blocks.0"): v for k, v in dtypes0.items()}
+        p_unp, why_unp = qwen3_5_layout.plan_direct_install(
+            m0, unparseable_shapes, cfg, tp_size, 0, global_dtypes=unparseable_dtypes
+        )
+        assert p_unp is None and "cannot verify layer alignment" in why_unp
+
+    bad_shared_dtype = {**dtypes0, "model.layers.0.mlp.shared_expert.gate_proj.weight": "torch.float8_e4m3fn"}
+    p_bad_dt, why_bad_dt = qwen3_5_layout.plan_direct_install(
+        m0, shapes0, cfg, tp_size, 0, global_dtypes=bad_shared_dtype
+    )
+    assert p_bad_dt is None and "expected unquantized float" in why_bad_dt
+
+    # Step 0 exact parity + Step 1 update across both TP ranks (distinct _fmd_* buffers prove non-aliasing copy).
+    full1 = make_hf(seed=7)
+    sent1 = make_sent(full1)
+    for tp_rank in range(tp_size):
+        model, experts = make_vllm_rank(full0, tp_rank, distinct_buffers=True)
+        plan, why = qwen3_5_layout.plan_direct_install(model, shapes0, cfg, tp_size, tp_rank, global_dtypes=dtypes0)
+        assert why == "" and plan is not None
+        assert list(plan.shared_experts) == ["model.layers.0"]
+        sd = model.state_dict()
+        find_key = lambda k, d=sd: k if k in d else None
+
+        # Step 0 exact parity passes bit for bit.
+        staging0 = slice_for_rank(sent0, plan, tp_rank)
+        parity0 = ExactParityCheck()
+        consumed = qwen3_5_layout.install(staging0, sd, find_key, _copy_into(sd), plan, check=parity0.check)
+        assert not parity0.mismatched, parity0.mismatched
+        assert {
+            "model.layers.0.mlp.shared_expert.gate_proj.weight",
+            "model.layers.0.mlp.shared_expert.up_proj.weight",
+            "model.layers.0.mlp.shared_expert.down_proj.weight",
+        } <= consumed
+        if mode in ("fmd_buffers", "static_dispatch"):
+            assert "model.layers.0.mlp.shared_expert_gate.weight" in consumed
+        else:
+            assert "model.layers.0.mlp.shared_expert_gate.weight" not in consumed
+
+        # Step 1 writes new weights into live shared_expert params AND all 5 _fmd_* buffers.
+        staging1 = slice_for_rank(sent1, plan, tp_rank)
+        qwen3_5_layout.install(staging1, sd, find_key, _copy_into(sd), plan)
+        s_sl = slice(tp_rank * local_shared_inter, (tp_rank + 1) * local_shared_inter)
+        ref_gu_q, ref_gu_s = moe_weights.quantize_fp8_linear_kmajor(
+            torch.cat(
+                [
+                    full1["model.layers.0.mlp.shared_expert.gate_proj.weight"][s_sl],
+                    full1["model.layers.0.mlp.shared_expert.up_proj.weight"][s_sl],
+                ],
+                dim=0,
+            )
+        )
+        ref_dn_q, ref_dn_s = moe_weights.quantize_fp8_linear_kmajor(
+            full1["model.layers.0.mlp.shared_expert.down_proj.weight"][:, s_sl]
+        )
+        sp = plan.shared_experts["model.layers.0"]
+        _assert_bits_equal(sd[sp.gate_up_weight_key], ref_gu_q, "shared gate_up weight")
+        _assert_bits_equal(sd[sp.gate_up_scale_key], ref_gu_s, "shared gate_up scale")
+        _assert_bits_equal(sd[sp.down_weight_key], ref_dn_q, "shared down weight")
+        _assert_bits_equal(sd[sp.down_scale_key], ref_dn_s, "shared down scale")
+        if mode == "fmd_buffers":
+            _assert_bits_equal(experts._fmd_w1s, ref_gu_q, "_fmd_w1s")
+            _assert_bits_equal(experts._fmd_s1s, ref_gu_s, "_fmd_s1s")
+            _assert_bits_equal(experts._fmd_w2s, ref_dn_q, "_fmd_w2s")
+            _assert_bits_equal(experts._fmd_s2s, ref_dn_s, "_fmd_s2s")
+            _assert_bits_equal(experts._fmd_wg, full1["model.layers.0.mlp.shared_expert_gate.weight"], "_fmd_wg")
+            # Corrupting 1 element of _fmd_w2s is caught by exact parity.
+            experts._fmd_w2s[0, 0] = torch.tensor(-float(experts._fmd_w2s[0, 0].float().item()) - 4.0, dtype=FP8)
+            bad_p = ExactParityCheck()
+            qwen3_5_layout.install(staging1, sd, find_key, _copy_into(sd), plan, check=bad_p.check)
+            assert any("_fmd_w2s" in line for line in bad_p.mismatched)

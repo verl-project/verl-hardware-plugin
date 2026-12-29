@@ -45,6 +45,7 @@ anything else (other models, unknown MoE methods or placements, a replicated ``i
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, NamedTuple, Optional
 
@@ -55,15 +56,28 @@ from verl_hardware_plugin.accelerators.tpu.rollout.direct_install import (
     non_moe_quantized_reason,
 )
 from verl_hardware_plugin.accelerators.tpu.rollout.moe_weights import (
+    EP_EXPERT_BLOCK_SUFFIXES,
+    EP_EXPERT_TENSORS,
+    EP_FP8_SCALE_SUFFIXES,
+    FP8_MOE_DTYPE,
     MOE_LAYOUT_TPU_EP,
+    MOE_LAYOUT_TPU_EP_QUANT,
     MOE_QUANTIZED_LAYOUTS,
+    ExpertWireQuant,
+    Fp8SharedExpertPlan,
     MoeRequant,
     ParityCheckFn,
-    expert_param,
-    moe_attr,
-    moe_parallel_mode,
+    allowed_fp8_shared_expert_modules,
+    discover_fp8_shared_experts,
+    ep_quant_loader_error,
+    ep_zero_copy_targets,
+    format_ep_expert_weight,
+    plan_ep_moe_layers,
+    plan_fp8_shared_experts,
     plan_moe_layers,
+    write_ep_scales,
     write_experts,
+    write_fp8_shared_expert,
 )
 
 # HF model types of the Qwen3.5 text models this module installs.
@@ -132,26 +146,7 @@ GDN_LAYER_SUFFIXES = (
 EXPERT_BLOCK_SUFFIXES = (*SPLIT_TENSORS[2].pieces, ".mlp.experts.down_proj")
 
 
-# TODO(tpu): Remove ``rollout_expert_parallel`` / ``EP_EXPERT_TENSORS`` / ``zero_copy_targets`` once tpu-sync stages
-# received weights in host DRAM, linearizes/transposes on host, and H2Ds directly into vLLM weights. Standard
-# ``EXPERT_BLOCK_SUFFIXES`` already install directly under vLLM expert parallelism (``plan.expert_parallel`` shards them
-# on dim 0); this transposed wire layout exists only to avoid the HBM staging copy on large MoEs such as
-# Qwen3.5-397B-A17B where 42.2 GiB/rank of expert staging buffers would OOM 94.7 GiB HBM alongside weights + KV cache.
-class EPExpertTensor(NamedTuple):
-    """An HF expert stack sent in vLLM's expert-parallel layout (``engine_kwargs.tpu.rollout_expert_parallel``)."""
-
-    hf: str  # suffix of the HF tensor
-    ep: str  # suffix of the tpu-sync tensor: the HF tensor with its last two dimensions transposed
-    leaf: str  # vLLM's expert weight it is received into
-
-
-EP_EXPERT_TENSORS = (
-    EPExpertTensor(".mlp.experts.gate_up_proj", ".mlp.experts.w13_ep", "w13_weight"),
-    EPExpertTensor(".mlp.experts.down_proj", ".mlp.experts.w2_ep", "w2_weight"),
-)
-EP_EXPERT_BLOCK_SUFFIXES = tuple(t.ep for t in EP_EXPERT_TENSORS)
-for _t in EP_EXPERT_TENSORS:
-    SPLIT_TP_DIMS[_t.ep] = 0
+SPLIT_TP_DIMS.update({sfx: 0 for sfx in EP_EXPERT_BLOCK_SUFFIXES + EP_FP8_SCALE_SUFFIXES})
 # vLLM fuses these into one parameter: (fused suffix, source suffixes in concat order).
 FUSED_TARGETS = (
     (
@@ -211,10 +206,15 @@ class DirectInstallPlan:
     expert_keys: dict[tuple[str, str], str] = field(default_factory=dict)
     # The rollout's quantized expert format for ``moe_weights.MOE_QUANTIZED_LAYOUTS`` (resolved once by the plan).
     moe_requant: Optional[MoeRequant] = None
+    # Per-block validated FP8 ``shared_expert`` (+ optional ``fused_moe_decode`` ``_fmd_*`` buffers) plans, keyed by
+    # trainer block prefix (e.g. ``model.layers.0``).
+    shared_experts: dict[str, Fp8SharedExpertPlan] = field(default_factory=dict)
 
 
 def make_tpu_sync_local_layout(
-    hf_text_config: Any, expert_parallel: bool = False
+    hf_text_config: Any,
+    expert_parallel: bool = False,
+    fp8_moe: bool | ExpertWireQuant = False,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """Trainer side: the ``TrainerWeights.local_transform`` that exports the ``SPLIT_TENSORS`` as their pieces.
 
@@ -232,6 +232,11 @@ def make_tpu_sync_local_layout(
     # that replicated tensor. Small for Qwen3.5-35B-A3B (~32 MiB per layer, ~1 GB per sync, one layer at a time). To
     # export them as local shards with no gather, take torchtitan's unfused q / k / v before the adapter fuses them
     # (for local_shards() only: plain iteration needs HF's fused tensors).
+    if fp8_moe and not expert_parallel:
+        raise ValueError("tpu-sync: rollout_fp8_moe needs rollout_expert_parallel")
+    wire_quant: Optional[ExpertWireQuant] = (
+        fp8_moe if isinstance(fp8_moe, ExpertWireQuant) else (ExpertWireQuant(FP8_MOE_DTYPE, None) if fp8_moe else None)
+    )
     dims = Qwen3_5Dims.from_config(hf_text_config)
     qkv_rows = (dims.key_dim, dims.key_dim, dims.value_dim)
 
@@ -239,10 +244,20 @@ def make_tpu_sync_local_layout(
         if expert_parallel:
             for ep in EP_EXPERT_TENSORS:
                 for name in [n for n in chunk if n.endswith(ep.hf)]:
-                    ep_tensor = chunk.pop(name).transpose(-2, -1).contiguous()
-                    # A fresh copy, not the parameter: the export sends it without another copy.
+                    prefix = name[: -len(ep.hf)]
+                    hf_tensor = chunk.pop(name)
+                    # Match TrainerWeights._export_ep_tensor: round FP32 master weights to bf16 before FP8
+                    # quantization so sub-bf16 updates do not coherently flip FP8 half-ULP midpoint ties.
+                    base = hf_tensor.to(torch.bfloat16) if wire_quant is not None else hf_tensor
+                    ep_tensor, scale = format_ep_expert_weight(base, ep.kind, wire_quant)
+                    del base, hf_tensor
                     ep_tensor._tpu_sync_owned = True
-                    chunk[name[: -len(ep.hf)] + ep.ep] = ep_tensor
+                    if scale is not None:
+                        ep_tensor._tpu_sync_keep_dtype = True
+                        scale._tpu_sync_owned = True
+                        scale._tpu_sync_keep_dtype = True
+                        chunk[prefix + ep.scale] = scale
+                    chunk[prefix + ep.ep] = ep_tensor
         for split in SPLIT_TENSORS:
             for name in [n for n in chunk if n.endswith(split.fused)]:
                 tensor = chunk.pop(name)
@@ -259,20 +274,31 @@ def make_tpu_sync_local_layout(
     return local_layout
 
 
-def refuse_split_tensors(weights: Iterator[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
+def refuse_split_tensors(
+    weights: Iterator[tuple[str, torch.Tensor]], *, rewrite_ep: bool = True
+) -> Iterator[tuple[str, torch.Tensor]]:
     """Undoes ``make_tpu_sync_local_layout`` for vLLM's checkpoint loaders: yields HF's fused tensors.
 
     Used when the rollout falls back to vLLM's loaders (``plan_direct_install`` returned no plan), which expect HF's
     ``in_proj_qkv`` / ``conv1d`` / stacked ``mlp.experts.gate_up_proj`` / ``down_proj`` (also undoes the
-    expert-parallel layout). A fused tensor is yielded once all of its
+    expert-parallel layout when ``rewrite_ep`` is True). A fused tensor is yielded once all of its
     pieces arrived (sorted names keep a layer's pieces together); other tensors pass through.
     """
     pending: dict[str, dict[str, torch.Tensor]] = {}
     for name, tensor in weights:
-        ep = next((t for t in EP_EXPERT_TENSORS if name.endswith(t.ep)), None)
-        if ep is not None:
-            yield name[: -len(ep.ep)] + ep.hf, tensor.transpose(-2, -1)
-            continue
+        if name.endswith(EP_FP8_SCALE_SUFFIXES) or (
+            name.endswith(EP_EXPERT_BLOCK_SUFFIXES)
+            and tensor.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        ):
+            raise RuntimeError(
+                f"tpu-sync: cannot install trainer-quantized expert tensor {name} ({tensor.dtype}) via vLLM's "
+                "checkpoint loaders; inspect the rejected direct-install plan log above"
+            )
+        if rewrite_ep:
+            ep = next((t for t in EP_EXPERT_TENSORS if name.endswith(t.ep)), None)
+            if ep is not None:
+                yield name[: -len(ep.ep)] + ep.hf, tensor.transpose(-2, -1)
+                continue
         for split in SPLIT_TENSORS:
             piece = next((p for p in split.pieces if name.endswith(p)), None)
             if piece is None:
@@ -297,6 +323,7 @@ def plan_direct_install(
     tp_size: int,
     worker_rank: int,
     allow_quantized_moe: bool = True,
+    global_dtypes: Optional[Mapping[str, str]] = None,
 ) -> tuple[Optional[DirectInstallPlan], str]:
     """``(plan, "")`` if this module can install into ``vllm_model`` directly, else ``(None, reason)``.
 
@@ -321,6 +348,9 @@ def plan_direct_install(
     if dims.num_k_heads % tp_size or dims.num_v_heads % tp_size:
         return None, f"GatedDeltaNet heads ({dims.num_k_heads} k, {dims.num_v_heads} v) do not split over TP={tp_size}"
     wire_ep = any(n.endswith(EP_EXPERT_BLOCK_SUFFIXES) for n in global_shapes)
+    wire_quant = any(n.endswith(EP_FP8_SCALE_SUFFIXES) for n in global_shapes)
+    if wire_quant and not wire_ep:
+        return None, "the trainer sent quantized expert scales without the expert-parallel layout"
 
     expected_rows = {
         ".in_proj_q.weight": dims.key_dim,
@@ -340,7 +370,8 @@ def plan_direct_install(
         return None, "the trainer sent no GatedDeltaNet (linear_attn) tensors"
     expert_blocks = {n.split(".mlp.experts.", 1)[0] for n in global_shapes if ".mlp.experts." in n}
     expert_suffixes = EP_EXPERT_BLOCK_SUFFIXES if wire_ep else EXPERT_BLOCK_SUFFIXES
-    for layers, suffixes in ((gdn_layers, GDN_LAYER_SUFFIXES), (expert_blocks, expert_suffixes)):
+    required_expert_suffixes = expert_suffixes + (EP_FP8_SCALE_SUFFIXES if wire_quant else ())
+    for layers, suffixes in ((gdn_layers, GDN_LAYER_SUFFIXES), (expert_blocks, required_expert_suffixes)):
         for layer in sorted(layers):
             missing = [s for s in suffixes if layer + s not in global_shapes]
             if missing:
@@ -366,13 +397,29 @@ def plan_direct_install(
         return None, f"worker rank {worker_rank} is not its TP rank {tp_rank}"
 
     moe_modules = [(n, m) for n, m in modules if hasattr(m, "w13_weight") and hasattr(m, "quant_method")]
-    quant_why = non_moe_quantized_reason(vllm_model, moe_modules if expert_blocks else ())
+    shared_plans: list[Fp8SharedExpertPlan] = []
+    if expert_blocks and moe_modules:
+        discovered, shared_why = discover_fp8_shared_experts(vllm_model, moe_modules)
+        if discovered is None:
+            return None, shared_why
+        shared_plans = discovered
+    if shared_plans and not allow_quantized_moe:
+        return None, (
+            "vLLM's FP8 shared_expert: the direct install of quantized experts is off "
+            "(engine_kwargs.tpu-sync.direct_install_quantized_moe=False)"
+        )
+    quant_why = non_moe_quantized_reason(
+        vllm_model,
+        moe_modules if expert_blocks else (),
+        allowed_quantized_modules=allowed_fp8_shared_expert_modules(shared_plans),
+    )
     if quant_why:
         return None, quant_why
 
     moe_layout = None
     expert_parallel = False
     moe_requant = None
+    planned_shared_experts: dict[str, Fp8SharedExpertPlan] = {}
     if expert_blocks:
         non_3d = sorted(
             name for name, shape in global_shapes.items() if name.endswith(expert_suffixes) and len(shape) != 3
@@ -395,18 +442,24 @@ def plan_direct_install(
                 None,
                 f"vLLM has {len(moe_modules)} fused-MoE layers, the trainer sent {len(expert_blocks)} MoE blocks",
             )
+        validated_fmd_moe_ids = {id(p.moe_module) for p in shared_plans if p.fused_moe_decode_armed}
 
         if wire_ep:
-            for mod_name, m in moe_modules:
-                method = type(m.quant_method).__name__
-                if not bool(moe_attr(m, "use_ep", False)):
-                    return None, "the trainer sent the expert-parallel layout but vLLM does not use expert parallelism"
-                if method != "VllmUnquantizedFusedMoEMethod":
-                    return None, f"expert-parallel direct install needs vllm-torchtpu's unquantized MoE, not {method}"
-                ep_mode, why = moe_parallel_mode(m, num_experts, dims.moe_intermediate_size, tp_size, tp_rank)
-                if ep_mode is None:
-                    return None, f"vLLM's {mod_name}: {why}"
-            moe_layout, expert_parallel = MOE_LAYOUT_TPU_EP, True
+            ep_plan, why = plan_ep_moe_layers(
+                moe_modules,
+                global_shapes,
+                expert_blocks,
+                num_experts,
+                dims.moe_intermediate_size,
+                tp_size,
+                tp_rank,
+                allow_quantized=allow_quantized_moe,
+                global_dtypes=global_dtypes,
+                validated_fmd_moe_ids=validated_fmd_moe_ids,
+            )
+            if ep_plan is None:
+                return None, why
+            moe_layout, expert_parallel, moe_requant = ep_plan
         else:
             cfg_hidden = getattr(hf_text_config, "hidden_size", None)
             hidden = (
@@ -423,6 +476,7 @@ def plan_direct_install(
                 tp_rank,
                 allow_quantized=allow_quantized_moe,
                 use_ep_at_tp1=True,
+                validated_fmd_moe_ids=validated_fmd_moe_ids,
             )
             if moe_plan is None:
                 return None, why
@@ -440,10 +494,32 @@ def plan_direct_install(
                             f"(moe_intermediate_size={dims.moe_intermediate_size})"
                         )
             moe_layout, expert_parallel, moe_requant = moe_plan
+
+        if shared_plans:
+            planned_shared, shared_why = plan_fp8_shared_experts(
+                shared_plans,
+                expert_blocks,
+                moe_modules,
+                global_shapes,
+                tp_size,
+                global_dtypes=global_dtypes,
+                vllm_model=vllm_model,
+            )
+            if planned_shared is None:
+                return None, shared_why
+            planned_shared_experts = planned_shared
     elif dims.moe_intermediate_size and dims.moe_intermediate_size % tp_size:
         return None, f"moe_intermediate_size {dims.moe_intermediate_size} does not split over TP={tp_size}"
     return (
-        DirectInstallPlan(dims, tp_rank, tp_size, moe_layout, expert_parallel=expert_parallel, moe_requant=moe_requant),
+        DirectInstallPlan(
+            dims,
+            tp_rank,
+            tp_size,
+            moe_layout,
+            expert_parallel=expert_parallel,
+            moe_requant=moe_requant,
+            shared_experts=planned_shared_experts,
+        ),
         "",
     )
 
@@ -460,24 +536,9 @@ def zero_copy_targets(
     of each expert tensor is its vLLM ``w13_weight`` / ``w2_weight``, so those weights are bound to tpu-sync as the
     receive buffers: no HBM staging copy of the experts, and nothing to install after the transfer.
     """
-    if plan.moe_layout != MOE_LAYOUT_TPU_EP:
-        return {}
-    targets = {}
-    for name, shape in global_shapes.items():
-        ep = next((t for t in EP_EXPERT_TENSORS if name.endswith(t.ep)), None)
-        if ep is None:
-            continue
-        prefix = name[: -len(ep.ep)] + ".mlp.experts"
-        weight = _local(model_sd[expert_param(model_sd, find_model_key, prefix, ep.leaf, plan.expert_keys)])
-        expected = (shape[0] // plan.tp_size, *shape[1:])
-        if tuple(weight.shape) != expected or weight.dtype != torch.bfloat16 or not weight.is_contiguous():
-            raise RuntimeError(
-                f"{_ERROR_PREFIX}: vLLM's {prefix}.{ep.leaf} is {tuple(weight.shape)} {weight.dtype} "
-                f"(contiguous={weight.is_contiguous()}); the expert-parallel layout needs {expected}, bfloat16, "
-                "contiguous"
-            )
-        targets[name] = weight
-    return targets
+    return ep_zero_copy_targets(
+        plan.moe_layout, plan.tp_size, plan.expert_keys, model_sd, find_model_key, global_shapes
+    )
 
 
 def sampler_sharding_rule(
@@ -557,9 +618,11 @@ def install(
             write(f"{prefix}.{vec}", rank_rows(f"{prefix}.{vec}", dims.num_v_heads))
         consumed.update(qkvz + conv + [f"{prefix}.A_log", f"{prefix}.dt_bias"])
 
-    if plan.moe_layout == MOE_LAYOUT_TPU_EP:
-        # Received straight into vLLM's expert weights (zero_copy_targets): nothing to copy.
+    if plan.moe_layout in (MOE_LAYOUT_TPU_EP, MOE_LAYOUT_TPU_EP_QUANT):
+        # Received straight into vLLM's expert weights (zero_copy_targets); quantized runs also install the FP32 scales.
         consumed.update(n for n in staging if n.endswith(EP_EXPERT_BLOCK_SUFFIXES))
+        if plan.moe_layout == MOE_LAYOUT_TPU_EP_QUANT:
+            consumed.update(write_ep_scales(staging, model_sd, find_model_key, plan.expert_keys, check=check))
     for name in list(staging):
         m = _EXPERTS_RE.match(name)
         if m is None:
@@ -607,8 +670,31 @@ def install(
             check=check,
         )
         consumed.update(pieces)
+    for block, sp in plan.shared_experts.items():
+        gate_k = f"{block}.mlp.shared_expert.gate_proj.weight"
+        up_k = f"{block}.mlp.shared_expert.up_proj.weight"
+        down_k = f"{block}.mlp.shared_expert.down_proj.weight"
+        shared_pieces = [gate_k, up_k, down_k]
+        gate_w_k = f"{block}.mlp.shared_expert_gate.weight" if sp.gate_weight_key is not None else None
+        if gate_w_k is not None:
+            shared_pieces.append(gate_w_k)
+        missing = [p for p in shared_pieces if p not in staging]
+        if missing:
+            raise RuntimeError(f"{_ERROR_PREFIX}: {block} lacks {missing}")
+        write_fp8_shared_expert(
+            sp,
+            model_sd,
+            find_model_key,
+            block,
+            staging[gate_k],
+            staging[up_k],
+            staging[down_k],
+            gate_weight=staging[gate_w_k] if gate_w_k is not None else None,
+            check=check,
+        )
+        consumed.update(shared_pieces)
     # Requantized experts are written whole (fresh zero padding), so no padding is checked for them.
-    plan.padding_checked = plan.moe_layout not in MOE_QUANTIZED_LAYOUTS
+    plan.padding_checked = plan.moe_layout not in (MOE_QUANTIZED_LAYOUTS | {MOE_LAYOUT_TPU_EP_QUANT})
     return consumed
 
 
@@ -617,7 +703,18 @@ def _local(param: torch.Tensor) -> torch.Tensor:
 
 
 def _loader_weights(weights: Iterator[tuple[str, torch.Tensor]], hf_text_config: Any) -> Iterator:
-    return refuse_split_tensors(weights)
+    rewrite_ep = hf_text_config is None or getattr(hf_text_config, "model_type", None) in QWEN3_5_MODEL_TYPES
+    return refuse_split_tensors(weights, rewrite_ep=rewrite_ep)
+
+
+def _loader_error(
+    global_shapes: dict[str, list[int]],
+    hf_text_config: Any = None,
+    *,
+    global_dtypes: Optional[Mapping[str, str]] = None,
+) -> str:
+    del hf_text_config
+    return ep_quant_loader_error(global_shapes, global_dtypes)
 
 
 def _sharding_rule(name: str, global_shape: list[int], tp_size: int, plan: DirectInstallPlan) -> Optional[Any]:
@@ -632,4 +729,5 @@ LAYOUT = DirectInstallLayout(
     fused_targets=FUSED_TARGETS,
     zero_copy_targets=zero_copy_targets,
     loader_weights=_loader_weights,
+    loader_error=_loader_error,
 )

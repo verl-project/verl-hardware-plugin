@@ -112,8 +112,9 @@ def test_text_only_cache_reset_rejects_a_resident_vision_cache():
         NeuronWorkerExtension.reset_encoder_cache(worker)
 
 
-@pytest.mark.parametrize("top_p,candidates", [(None, 256), (0.751, 192)])
+@pytest.mark.parametrize("top_p,candidates", [(None, 256), (0.75, 192)])
 def test_native_logprobs_match_capped_distribution_and_preserve_tied_sample(top_p, candidates):
+    pytest.importorskip("vllm_neuron.functional.sampling")
     logits = torch.zeros(1, 512)
     # Choose an ID absent from CPU top-k to exercise different distributed tie ordering.
     selected = next(token for token in range(512) if token not in logits.topk(256).indices[0])
@@ -174,6 +175,7 @@ def sampling_runner():
 @pytest.mark.parametrize("greedy", [True, False])
 @pytest.mark.parametrize("num_requests,padded_rows", [(1, 1), (3, 4)])
 def test_native_logprobs_with_real_vllm_sampler(sampling_runner, topk, greedy, num_requests, padded_rows):
+    pytest.importorskip("vllm_neuron.functional.sampling")
     runner = sampling_runner(
         num_requests,
         greedy,
@@ -204,8 +206,6 @@ def test_cpu_sampling_scores_the_selected_token_and_preserves_batch(
     def unexpected_triton(*args, **kwargs):
         raise AssertionError("CPU sampling dispatched to Triton")
 
-    monkeypatch.setattr(topk_topp_sampler, "HAS_TRITON", True)
-    monkeypatch.setattr(topk_topp_sampler, "apply_top_k_top_p_triton", unexpected_triton, raising=False)
     vocab_size = 151936
     padded_rows = 1 << (num_requests - 1).bit_length()
     runner = sampling_runner(
@@ -224,6 +224,10 @@ def test_cpu_sampling_scores_the_selected_token_and_preserves_batch(
         ),
         _get_grammar_bitmask=lambda scheduler_output: None,
     )
+    # The SDK 2.34 sampler registers Triton warmups at construction. Model
+    # a Triton dispatch at sampling time after constructing the CPU sampler.
+    monkeypatch.setattr(topk_topp_sampler, "HAS_TRITON", True)
+    monkeypatch.setattr(topk_topp_sampler, "apply_top_k_top_p_triton", unexpected_triton, raising=False)
     device, metadata = runner.device, runner.input_batch.sampling_metadata
     if top_p is not None:
         metadata.top_p = torch.full((num_requests,), top_p, device=device)
