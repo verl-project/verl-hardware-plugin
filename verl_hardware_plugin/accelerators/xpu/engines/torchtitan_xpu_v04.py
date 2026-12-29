@@ -275,7 +275,10 @@ def _memlog(engine, tag: str) -> None:
 
 
 def _force_sum_reduction_on_all_fsdp_modules(model_parts) -> int:
-    """oneCCL aborts on ReduceOp.AVG: force sum-based gradient reduction on every FSDP2 module."""
+    """oneCCL aborts on ReduceOp.AVG: force sum-based gradient reduction on every FSDP2 module.
+
+    REMOVE WHEN: oneCCL supports AVG (and then `_single_divide_on_singleton_groups` goes too).
+    """
     count = 0
     for part in model_parts:
         for module in part.modules():
@@ -336,6 +339,8 @@ def enable_fsdp_gradient_division(model: torch.nn.Module, dp_size: int) -> None:
 
 def _single_divide_on_singleton_groups(module) -> int:
     """Turn off force_sum_reduction on param groups whose reduce-scatter group is one rank.
+
+    REMOVE WHEN: the torch in use includes pytorch#203693 (the loop below then finds nothing to change).
 
     Before pytorch#203693 (not in torch 2.15), FSDP2 divides such a group's gradient by the divide factor twice when
     force_sum_reduction is on: once in its single-rank copy and again as the post-divide. That is what the routed

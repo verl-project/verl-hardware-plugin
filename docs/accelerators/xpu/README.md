@@ -130,10 +130,34 @@ Engine-specific environment variables:
 | `VERL_XPU_TORCHTITAN_CP_LOAD_BALANCER` | contiguous | `headtail` or `ptrr` picks a TorchTitan context-parallel load balancer |
 | `VERL_XPU_TORCHTITAN_MEMLOG` | off | `1` prints per-phase device memory, including memory outside PyTorch's allocator |
 
-XPU specifics the engine handles itself: FSDP2 reductions use SUM (oneCCL aborts on AVG), a one-rank FSDP group
-divides the gradient once (torch 2.15 divides it twice, which halves expert gradients when `expert_parallel_size`
-equals the data-parallel size), Qwen3 q/k are cast to v's dtype before flex attention, and pipeline stages
-send/recv in an order that does not deadlock with blocking XCCL point-to-point.
+### What the engine adds for verl
+
+verl's stock `torchtitan` engine imports modules TorchTitan 0.4 removed, so it cannot start on XPU. This engine lets
+`actor_rollout_ref.actor.strategy` run TorchTitan's parallelism (FSDP2, TP, CP, PP, EP) for the actor and the
+reference model on Intel GPUs, with verl keeping its own micro-batch loop, loss and weight sync to the rollout. Most
+of the code is not Intel specific: building the model from a Hugging Face config, packed-sequence micro-batches,
+sliced log-probs, sharded and delta weight export, LoRA, and a pipeline schedule that copes with micro-batches whose
+length changes every step.
+
+### Workarounds, and what makes each one go away
+
+The engine also carries workarounds for bugs in other projects. Each one is small and can be deleted once its cause
+is fixed.
+
+| Workaround | Bug it avoids | Owner | Delete when |
+|------------|---------------|-------|-------------|
+| FSDP2 reductions use SUM (`set_force_sum_reduction_for_comms`) | oneCCL aborts on `ReduceOp.AVG` | oneCCL | oneCCL supports AVG |
+| One-rank FSDP groups divide the gradient once | FSDP2 divides a one-rank group's gradient twice when SUM is forced (torch 2.15), which halves expert gradients when `expert_parallel_size` equals the data-parallel size | PyTorch FSDP2 (fixed in PyTorch `main` by pytorch#203693) | torch includes that fix; the workaround is then a no-op |
+| Qwen3 q/k are cast to v's dtype before flex attention | dtype mismatch in the flex path | not investigated | not investigated |
+| `VERL_XPU_TORCHTITAN_FLEX_AUTOTUNE=0` | the flex kernel compiles with max-autotune and the first step takes many minutes | not investigated | not investigated |
+| `attn_type=flex` instead of `varlen` | no XPU varlen kernel in torch 2.15 | PyTorch XPU | torch 2.17 nightly has it (varlen then works) |
+| Pipeline stages send and receive through persistent buffers (`VERL_XPU_TORCHTITAN_PP_STAGING`) | fresh tensors make oneCCL IPC imports grow device memory every step | oneCCL | the IPC cache growth is fixed |
+| Pipeline stages receive the oldest gradient before sending the next activation | blocking XCCL send/recv deadlocks the textbook 1F1B order | XCCL point-to-point semantics | send/recv no longer blocks |
+| The tied embedding gradient is summed point-to-point (`VERL_XPU_TORCHTITAN_PP_TIED_SUM`) | a oneCCL all-reduce sometimes left one stage with a wrong sum | oneCCL | the all-reduce is fixed |
+| `CCL_BUFFER_CACHE=0` for expert parallelism | oneCCL's buffer cache grows without bound on uneven all-to-all | oneCCL | the cache is bounded |
+
+MoE rollout also needs the vLLM weight-reload fix (`vllm_moe_reload_patch`, a separate change; see
+PTF1-173 and VLLMZ-4167).
 
 ## Docker
 
