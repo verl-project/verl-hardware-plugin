@@ -1951,10 +1951,11 @@ def test_keep_kv_across_sync_falls_back_to_abort(fake_tpu_sync, worker_ext, has_
     assert tpu_sync_engine._live_replicas(manager) == list(enumerate(manager.replicas))
 
 
-def _rollout_config(prefix_caching=True, invalidation="reset", vllm_kwargs=None):
+def _rollout_config(prefix_caching=True, invalidation="reset", vllm_kwargs=None, prefix_cache_salt=None):
     return SimpleNamespace(
         enable_prefix_caching=prefix_caching,
         external_kv_cache_invalidation=invalidation,
+        prefix_cache_salt=prefix_cache_salt,
         engine_kwargs={"vllm": vllm_kwargs or {}},
     )
 
@@ -1986,12 +1987,98 @@ def test_keep_kv_across_sync_needs_salt_with_prefix_caching(
     manager, events = _keep_kv_setup(worker_ext, pause)
     manager.replicas[0].config = _rollout_config(prefix_caching, invalidation, vllm_kwargs)
     if refused:
-        with pytest.raises(ValueError, match="external_kv_cache_invalidation=salt"):
+        with pytest.raises(ValueError, match="prefix_cache_salt\\.enable=true"):
             asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=global_steps))
         assert "update_weights" not in events and "install_tpu_sync_weights" not in events
     else:
         asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=global_steps))
         assert "install_tpu_sync_weights" in events
+
+
+def _ensure_verl_salt_predicate(monkeypatch):
+    """Use verl's real prefix_cache_salting_enabled when installed; otherwise stub it for pre-verl#9230 CI."""
+    try:
+        from verl.workers.rollout.replica import prefix_cache_salting_enabled as _real  # noqa: F401
+
+        return
+    except ImportError:
+        pass
+
+    def _stub(config):
+        if getattr(config, "external_kv_cache_invalidation", "reset") == "salt":
+            return True
+        salt_cfg = getattr(config, "prefix_cache_salt", None)
+        if salt_cfg is None:
+            return False
+        return bool(salt_cfg.get("enable", False) if hasattr(salt_cfg, "get") else getattr(salt_cfg, "enable", False))
+
+    fake_replica = ModuleType("verl.workers.rollout.replica")
+    fake_replica.prefix_cache_salting_enabled = _stub  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "verl.workers.rollout.replica", fake_replica)
+
+
+@pytest.mark.parametrize(
+    "prefix_cache_salt,refused",
+    [
+        (SimpleNamespace(enable=True, carried_max_age=3), False),
+        ({"enable": True, "carried_max_age": 0}, False),
+        (SimpleNamespace(enable=False, carried_max_age=0), True),
+        ({"enable": False}, True),
+    ],
+)
+def test_keep_kv_across_sync_accepts_decoupled_prefix_cache_salt_config(
+    fake_tpu_sync, worker_ext, monkeypatch, prefix_cache_salt, refused
+):
+    """verl#9230 decouples local prefix-cache salting (prefix_cache_salt.enable=True) from
+    external_kv_cache_invalidation='reset'; keep_kv_across_sync must accept it and enforce global_steps."""
+    _ensure_verl_salt_predicate(monkeypatch)
+
+    async def pause(events):
+        events.append("pause_keep_kv")
+        return 0
+
+    manager, events = _keep_kv_setup(worker_ext, pause)
+    manager.replicas[0].config = _rollout_config(
+        prefix_caching=True, invalidation="reset", prefix_cache_salt=prefix_cache_salt
+    )
+    if refused:
+        with pytest.raises(ValueError, match="prefix_cache_salt\\.enable=true"):
+            asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=1))
+        assert "install_tpu_sync_weights" not in events
+    else:
+        asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=1))
+        assert "install_tpu_sync_weights" in events
+        # Salted configs still require global_steps on every weight update.
+        with pytest.raises(ValueError, match="requires global_steps"):
+            asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=None))
+
+
+def test_salted_delegates_to_verl_prefix_cache_salting_enabled_and_fails_closed_on_older_verl(monkeypatch):
+    """_salted() delegates to verl.workers.rollout.replica.prefix_cache_salting_enabled when available, and fails
+    closed to legacy external_kv_cache_invalidation=='salt' only on an older verl without the predicate."""
+    cfg_local = _rollout_config(invalidation="reset", prefix_cache_salt=SimpleNamespace(enable=True, carried_max_age=3))
+    cfg_legacy = _rollout_config(invalidation="salt")
+    cfg_off = _rollout_config(invalidation="reset")
+
+    called = []
+    fake_replica = ModuleType("verl.workers.rollout.replica")
+
+    def fake_enabled(config):
+        called.append(config)
+        return config is cfg_local
+
+    fake_replica.prefix_cache_salting_enabled = fake_enabled  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "verl.workers.rollout.replica", fake_replica)
+    assert tpu_sync_engine._salted(cfg_local) is True
+    assert tpu_sync_engine._salted(cfg_off) is False
+    assert called == [cfg_local, cfg_off]
+
+    # Simulate an older verl whose replica module lacks prefix_cache_salting_enabled:
+    # must fail closed for prefix_cache_salt.enable (older verl does not salt requests for it).
+    monkeypatch.setitem(sys.modules, "verl.workers.rollout.replica", ModuleType("verl.workers.rollout.replica"))
+    assert tpu_sync_engine._salted(cfg_local) is False
+    assert tpu_sync_engine._salted(cfg_legacy) is True
+    assert tpu_sync_engine._salted(cfg_off) is False
 
 
 def test_salt_requires_global_steps(fake_tpu_sync, worker_ext):
