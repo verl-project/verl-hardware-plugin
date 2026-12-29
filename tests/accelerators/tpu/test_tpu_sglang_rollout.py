@@ -782,7 +782,9 @@ def test_sglang_tpu_sync_worker_checks_the_tied_lm_head(monkeypatch, caplog):
         for rank, model in enumerate(models):
             assert torch.equal(model.lm_head.weight, weights["w"]["model.embed_tokens.weight"].chunk(tp, dim=0)[rank])
 
-    # A copy into one worker's lm_head that does not land: the next sync fails before generation resumes.
+    # A copy into one worker's lm_head that does not land: the next sync fails before generation resumes. The
+    # failed install drops the only replica, so the sync stops; the test has no load balancer to scan for.
+    monkeypatch.setattr(tpu_sync_engine, "_rollout_load_balancers", lambda: [])
     models[1].lm_head.weight = _NoCopyParameter(models[1].lm_head.weight.data, requires_grad=False)
     weights["w"] = _tied_trainer_weights(seed=30)
     events.clear()

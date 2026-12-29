@@ -1378,8 +1378,9 @@ def test_receive_into_vllm_with_tie_word_embeddings_is_refused(fake_tpu_sync):
 @pytest.mark.parametrize("receive_into_vllm", [None, "auto", False, "off"], ids=["default", "auto", "False", "off"])
 def test_tie_word_embeddings_syncs_through_the_staging_buffers(fake_tpu_sync, worker_ext, caplog, receive_into_vllm):
     """On a dense FSDP == TP setup, where receive_into_vllm=auto binds vLLM's parameters (the control),
-    tie_word_embeddings resolves auto to off, and off (False) stays off: the driver asks the rollout for no parameter
-    description, every rank stages and installs, lm_head is copied from the embedding and the check passes."""
+    tie_word_embeddings resolves auto to off, and off (False) stays off: the driver publishes the rollout's parameter
+    description without the parameter list, every rank stages and installs, lm_head is copied from the embedding and
+    the check passes."""
     tp = 2
     weights = {"current": _trainer_weights(seed=0)}
 
@@ -1413,8 +1414,9 @@ def test_tie_word_embeddings_syncs_through_the_staging_buffers(fake_tpu_sync, wo
         lines = _tied_lines(caplog.text, step)
         assert len(lines) == tp
         assert all("lm_head copied" in line and "(bitwise equal)" in line for line in lines)
-    assert not hasattr(manager, "_tpu_sync_vllm_params_checked")  # no describe_vllm_params call
-    assert fake_tpu_sync.registry_state.get_vllm_params() is None
+    # With off the driver still asks once (for MoE quantization) and publishes the description without parameters.
+    published = fake_tpu_sync.registry_state.get_vllm_params()
+    assert published is not None and published.get("dense_receive_disabled") is True and "params" not in published
     assert all(not getattr(sampler, "_tpu_sync_bound_names", None) for sampler in samplers)
     assert "lm_head.weight" not in fake_tpu_sync.registry_state.get_global_shapes()
 
@@ -2741,8 +2743,10 @@ def test_tied_lm_head_check_fails_on_a_checkpoint_lm_head_that_is_not_the_embedd
     assert "install_tpu_sync_weights" in events and "resume" not in events
 
 
-def test_tied_lm_head_check_fails_when_lm_head_is_out_of_the_copys_reach(fake_tpu_sync, worker_ext):
+def test_tied_lm_head_check_fails_when_lm_head_is_out_of_the_copys_reach(fake_tpu_sync, worker_ext, monkeypatch):
     """Without the check, this rollout would keep the checkpoint's lm_head for the whole run."""
+    # The failed install drops the only replica, so the sync stops; the test has no load balancer to scan for.
+    monkeypatch.setattr(tpu_sync_engine, "_rollout_load_balancers", lambda: [])
     weights = _tied_trainer_weights(seed=0)
     manager, _, _, events, _ = _tied_setup(worker_ext, weights, True, wrap=_OneLevelDown)
     with pytest.raises(RuntimeError, match=r"TIED LM_HEAD CHECK FAILED \(fail-closed\).*neither received"):
@@ -2750,7 +2754,9 @@ def test_tied_lm_head_check_fails_when_lm_head_is_out_of_the_copys_reach(fake_tp
     assert "install_tpu_sync_weights" in events and "resume" not in events
 
 
-def test_tied_lm_head_check_fails_when_the_copy_does_not_land(fake_tpu_sync, worker_ext):
+def test_tied_lm_head_check_fails_when_the_copy_does_not_land(fake_tpu_sync, worker_ext, monkeypatch):
+    # The failed install drops the only replica, so the sync stops; the test has no load balancer to scan for.
+    monkeypatch.setattr(tpu_sync_engine, "_rollout_load_balancers", lambda: [])
     weights = _tied_trainer_weights(seed=0)
 
     def no_copy(model):
@@ -4028,6 +4034,12 @@ def test_qwen3_5_ep_fp8_fused_moe_decode_end_to_end(fake_tpu_sync, worker_ext, s
 
         layer0.mlp = mlp
         root.model.layers = nn.ModuleList([layer0])
+        # The worker's tied LM head check fails closed on a model whose lm_head is neither received nor reachable by
+        # the tied-embedding copy. The trainer sends neither weight here, so the head shares the embedding.
+        root.model.embed_tokens = nn.Module()
+        root.model.embed_tokens.weight = nn.Parameter(torch.zeros(8, hid, dtype=torch.bfloat16), requires_grad=False)
+        root.lm_head = nn.Module()
+        root.lm_head.weight = root.model.embed_tokens.weight
         return root
 
     def make_sampler(rank, model):
