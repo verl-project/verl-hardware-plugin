@@ -79,6 +79,12 @@ from verl.workers.engine.utils import detach_tree, postprocess_batch_func, prepa
 
 from . import torchtitan_xpu_v04_lora as lora_utils
 from . import torchtitan_xpu_v04_pp as pp_utils
+from .torchtitan_xpu_v04_workarounds import (  # noqa: E402
+    _force_sum_reduction_on_all_fsdp_modules,
+    _maybe_disable_flex_autotune,
+    _register_qkv_dtype_hooks,
+    _single_divide_on_singleton_groups,
+)
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -274,59 +280,6 @@ def _memlog(engine, tag: str) -> None:
     torch.xpu.reset_peak_memory_stats()
 
 
-def _force_sum_reduction_on_all_fsdp_modules(model_parts) -> int:
-    """oneCCL aborts on ReduceOp.AVG: force sum-based gradient reduction on every FSDP2 module.
-
-    REMOVE WHEN: oneCCL supports AVG (and then `_single_divide_on_singleton_groups` goes too).
-    """
-    count = 0
-    for part in model_parts:
-        for module in part.modules():
-            if hasattr(module, "set_force_sum_reduction_for_comms"):
-                module.set_force_sum_reduction_for_comms(True)
-                count += 1
-    return count
-
-
-def _align_qkv_dtype_pre_hook(module, args, kwargs):
-    """Cast q and k to v's dtype before a flex-attention forward (positional q, k, v)."""
-    if len(args) >= 3:
-        q, k, v = args[:3]
-        if q.dtype != v.dtype or k.dtype != v.dtype:
-            args = (q.to(v.dtype), k.to(v.dtype), v) + tuple(args[3:])
-    return args, kwargs
-
-
-def _register_qkv_dtype_hooks(model_parts) -> int:
-    count = 0
-    for part in model_parts:
-        for module in part.modules():
-            if type(module).__name__ == "FlexInnerAttention":
-                module.register_forward_pre_hook(_align_qkv_dtype_pre_hook, with_kwargs=True)
-                count += 1
-    return count
-
-
-def _maybe_disable_flex_autotune() -> None:
-    """Recompile the flex kernel without max_autotune / coordinate descent when asked to."""
-    if os.getenv("VERL_XPU_TORCHTITAN_FLEX_AUTOTUNE", "1") != "0":
-        return
-    from torch.nn.attention.flex_attention import flex_attention
-    from torchtitan.models.common.attention import attention as attn_mod
-
-    opts = dict(attn_mod.FlexInnerAttention.inductor_configs)
-    opts["max_autotune"] = False
-    opts["coordinate_descent_tuning"] = False
-    try:  # main: TorchTitan's always-compiled helper (awaits async collective inputs, raised recompile limit)
-        from torchtitan.distributed.local_compile import compile as tt_compile
-    except ImportError:  # the 0.4.0 tag
-        compiled = torch.compile(flex_attention, fullgraph=True, options=opts)
-    else:
-        compiled = tt_compile(flex_attention, fullgraph=True, options=opts, recompile_limit=16)
-    attn_mod.FlexInnerAttention._compiled_flex_attn = compiled
-    logger.info("TorchTitan flex attention compiled without max_autotune/coordinate_descent_tuning")
-
-
 def enable_fsdp_gradient_division(model: torch.nn.Module, dp_size: int) -> None:
     """TorchTitan sets gradient_divide_factor=1.0; verl's loss scaling needs gradients averaged over dp ranks."""
     from torch.distributed._composable.fsdp import FSDPModule
@@ -335,34 +288,6 @@ def enable_fsdp_gradient_division(model: torch.nn.Module, dp_size: int) -> None:
         if isinstance(module, FSDPModule):
             module.set_gradient_divide_factor(float(dp_size))
             _single_divide_on_singleton_groups(module)
-
-
-def _single_divide_on_singleton_groups(module) -> int:
-    """Turn off force_sum_reduction on param groups whose reduce-scatter group is one rank.
-
-    REMOVE WHEN: the torch in use includes pytorch#203693 (the loop below then finds nothing to change).
-
-    Before pytorch#203693 (not in torch 2.15), FSDP2 divides such a group's gradient by the divide factor twice when
-    force_sum_reduction is on: once in its single-rank copy and again as the post-divide. That is what the routed
-    experts hit under EP when ``dp_shard * cp == ep`` (their ``edp_shard`` axis has size 1). No reduce-scatter
-    collective runs for such a group, and its all-reduce (HSDP) stays SUM, so oneCCL never sees AVG.
-    """
-    state = module._get_fsdp_state()
-    groups = getattr(state, "_fsdp_param_groups", None)
-    if groups is None:
-        groups = [g] if (g := getattr(state, "_fsdp_param_group", None)) is not None else []
-    count = 0
-    for group in groups:
-        if group.gradient_divide_factor is None or not group.force_sum_reduction_for_comms:
-            continue
-        try:
-            size = group._reduce_scatter_process_group.size()
-        except AssertionError:  # DDP-style mesh: no reduce-scatter group
-            continue
-        if size == 1:
-            group.force_sum_reduction_for_comms = False
-            count += 1
-    return count
 
 
 def _cp_load_balancer_config():
