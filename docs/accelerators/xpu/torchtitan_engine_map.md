@@ -60,6 +60,6 @@ All **G**: TorchTitan's `LoRATransform`, adapter split, merged weights and PEFT 
 
 ## Rough size
 
-By function size, in `torchtitan_xpu_v04.py` about 50 lines are **W** and about 40 are **S**. The other roughly 1,260
+By function size, in `torchtitan_xpu_v04.py` about 75 lines are **W** and about 30 are **S**. The other roughly 1,250
 lines are **G**. In `torchtitan_xpu_v04_pp.py` about 100 of 378 lines are **W**; the rest is **G**. The per-file
 split is an estimate from reading function bodies, not a measurement.
