@@ -151,7 +151,9 @@ def apply() -> None:
         if mod is None:
             hook = _PatchAfterImport()
             sys.meta_path.insert(0, hook)
-            # An import that finished between the lookup above and the insert never saw the hook: look again.
+            # An import that started before the insert never sees the hook: wait for it (it holds the module's
+            # import lock from before its finder lookup until it is done), then look again.
+            _wait_for_import(_DISPATCHER_MODULE)
             mod = sys.modules.get(_DISPATCHER_MODULE)
             if mod is None:
                 _applied = True

@@ -152,6 +152,22 @@ def test_module_replaced_while_waiting_patches_the_new_one(monkeypatch):
     assert getattr(fresh.MoEAlltoAllTokenDispatcher.combine_postprocess, patch_mod._MARK, False)
 
 
+def test_import_in_flight_when_the_hook_is_installed_is_patched(monkeypatch):
+    late = _fake_dispatcher_module()
+
+    def in_flight_import_finishes(name):  # it passed the finders before the hook was inserted
+        if name not in sys.modules:
+            sys.modules[name] = late
+
+    monkeypatch.setattr(patch_mod, "_wait_for_import", in_flight_import_finishes)
+    monkeypatch.setattr(patch_mod, "_xpu_available", lambda: True)
+    n = len(sys.meta_path)
+    patch_mod.apply()
+    assert getattr(late.MoEAlltoAllTokenDispatcher.combine_postprocess, patch_mod._MARK, False)
+    assert len(sys.meta_path) == n  # the hook was taken out again
+    assert patch_mod._applied is True
+
+
 def test_import_hook_installed_when_module_not_loaded(monkeypatch):
     monkeypatch.setattr(patch_mod, "_xpu_available", lambda: True)
     n = len(sys.meta_path)
