@@ -133,7 +133,7 @@ Engine-specific environment variables:
 ### What the engine adds for verl
 
 verl's stock `torchtitan` engine imports modules TorchTitan 0.4 removed, so it cannot start on XPU. This engine lets
-`actor_rollout_ref.actor.strategy` run TorchTitan's parallelism (FSDP2, TP, CP, PP, EP) for the actor and the
+`model_engine=torchtitan` run TorchTitan's parallelism (FSDP2, TP, CP, PP, EP) for the actor and the
 reference model on Intel GPUs, with verl keeping its own micro-batch loop, loss and weight sync to the rollout. Most
 of the code is not Intel specific: building the model from a Hugging Face config, packed-sequence micro-batches,
 sliced log-probs, sharded and delta weight export, LoRA, and a pipeline schedule that copes with micro-batches whose
