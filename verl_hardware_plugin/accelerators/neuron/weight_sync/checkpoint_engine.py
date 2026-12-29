@@ -6,8 +6,8 @@
 import json
 import logging
 import os
-import socket
 import time
+from contextlib import contextmanager
 from datetime import timedelta
 
 import torch
@@ -21,6 +21,18 @@ from .weight_layout import pack_box, plan_box, plan_buckets, slot_numel_for
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+
+@contextmanager
+def receiver_failures(peers, key):
+    """Name the rollout receiver and its host in any failure while talking to it."""
+    try:
+        yield
+    except Exception as error:
+        replica, rank = key
+        raise RuntimeError(
+            f"NIXL weight sync with rollout replica {replica} TP rank {rank} on {peers[replica]} failed: {error}"
+        ) from error
 
 
 @CheckpointEngineRegistry.register("neuron_nixl")
@@ -64,11 +76,15 @@ class NeuronNixlCheckpointEngine(CheckpointEngine):
                 checksums[name] = [host.sum().item(), host.abs().sum().item()]
         metadata["checksums"] = checksums
         if self.rank == 0:
-            if not hasattr(self, "port"):
-                with socket.socket() as listener:
-                    listener.bind(("127.0.0.1", 0))
-                    self.port = listener.getsockname()[1]
-            metadata.update(host=ray.util.get_node_ip_address(), port=self.port, timeout_s=self.timeout_s)
+            host = ray.util.get_node_ip_address()
+            if getattr(self, "master_store", None) is None:
+                # Bind port 0 and keep the listening store. Probing a free port, closing it and binding it
+                # again in init_process_group races with other processes on the host (EADDRINUSE).
+                self.master_store = control_store(
+                    NixlTopology(host, 0, rollout_tp=1, replicas=1, timeout_s=self.timeout_s), master=True
+                )
+                self.port = self.master_store.port
+            metadata.update(host=host, port=self.port, timeout_s=self.timeout_s)
         return metadata
 
     @classmethod
@@ -91,7 +107,16 @@ class NeuronNixlCheckpointEngine(CheckpointEngine):
             timeout_s=master["timeout_s"],
             replicas=rollout_world_size,
         )
-        actor_args = {"spec": [spec] * actor_wg_world_size}
+        if any(not item.get("host") for item in replicas):
+            raise ValueError("Every rollout replica must report its host for NIXL weight sync")
+        keys = [(replica, rank) for replica in range(rollout_world_size) for rank in range(spec.rollout_tp)]
+        receivers = [keys[sender :: len(actors)] for sender in range(len(actors))]
+        hosts = {replica: item["host"] for replica, item in enumerate(replicas)}
+        actor_args = {
+            "spec": [spec] * actor_wg_world_size,
+            "receivers": receivers,
+            "peers": [hosts] * actor_wg_world_size,
+        }
         rollout_args = {
             "spec": [spec] * rollout_world_size,
             "schedule": [master["schedule"]] * rollout_world_size,
@@ -101,25 +126,22 @@ class NeuronNixlCheckpointEngine(CheckpointEngine):
         }
         return actor_args, rollout_args
 
-    def init_process_group(self, spec):
+    def init_process_group(self, spec, receivers, peers):
+        receivers = [tuple(key) for key in receivers]
         if self.connected:
-            if self.spec != spec:
+            if (self.spec, self.receivers) != (spec, receivers):
                 raise ValueError("NIXL topology cannot change during this run")
             return
-        self.spec = spec
-        self.store = control_store(spec, master=self.rank == 0)
-        for replica in range(spec.replicas):
-            for rank in range(spec.rollout_tp):
-                if (replica * spec.rollout_tp + rank) % self.world_size != self.rank:
-                    continue
-                prefix = f"replica-{replica}-tp-{rank}"
-                endpoint = NixlEndpoint(
-                    self.store, prefix, self.device, self.core, sender=True, timeout_s=spec.timeout_s
-                )
-                self.endpoints[replica, rank] = endpoint
-                self.inventories[replica, rank] = {
-                    name: tuple(shape) for name, shape in json.loads(endpoint.store.get("inventory")).items()
-                }
+        self.spec, self.receivers, self.peers = spec, receivers, peers
+        store = getattr(self, "master_store", None) if self.rank == 0 else None
+        self.store = store if store is not None else control_store(spec, master=self.rank == 0)
+        for replica, rank in receivers:
+            prefix = f"replica-{replica}-tp-{rank}"
+            endpoint = NixlEndpoint(self.store, prefix, self.device, self.core, sender=True, timeout_s=spec.timeout_s)
+            self.endpoints[replica, rank] = endpoint
+            with receiver_failures(peers, (replica, rank)):
+                inventory = json.loads(endpoint.store.get("inventory"))
+            self.inventories[replica, rank] = {name: tuple(shape) for name, shape in inventory.items()}
         self.connected = True
 
     async def send_weights(self, weights, global_steps=None):
@@ -134,7 +156,8 @@ class NeuronNixlCheckpointEngine(CheckpointEngine):
                 plan_box(bucket, shapes, self.inventories[key], key[1], self.spec.rollout_tp) for bucket in buckets
             ]
             validate_box_coverage(plans[key], self.inventories[key])
-            endpoint.register(slot_numel_for(plans[key]))
+            with receiver_failures(self.peers, key):
+                endpoint.register(slot_numel_for(plans[key]))
         torch.distributed.barrier(group=self.export_group)
         for index, buffer in enumerate(iter_weight_buckets(weights, buckets, self.device)):
             if self.rank == 0:
@@ -145,7 +168,8 @@ class NeuronNixlCheckpointEngine(CheckpointEngine):
                 plan = plans[key][index]
                 if plan.numel:
                     pack_box(endpoint.buffer, buffer, buckets[index], plan)
-                    endpoint.push(plan.numel)
+                    with receiver_failures(self.peers, key):
+                        endpoint.push(plan.numel)
             torch.distributed.barrier(group=self.export_group)
             if self.rank == 0:
                 logger.info(

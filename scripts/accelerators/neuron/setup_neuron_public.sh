@@ -65,7 +65,7 @@ excluded_packages=(
     "torch==2.13.0+cpu" "torch-neuronx==2.13.3.1.53673+12cb4e6" \
     "libtorch-neuronx-lite==2.13.0.1.0.4452+284c23a0" \
     "vllm==0.32.0" "torch-xla==2.13.0" "torchvision==0.28.0+cpu" \
-    "ray==2.55.0" "TransferQueue==0.1.11" \
+    "ray==2.55.0" "TransferQueue==0.1.12" \
     "transformers==5.16.1" "torchdata==0.11.0" "spmd-types==0.2.1" \
     "triton==3.8.0" "protobuf==6.33.6" \
     "neuronx-cc==2.29.16866.0+afdc7c06" "nki==0.8.0+44686950052.g5b291982" \

@@ -489,13 +489,16 @@ def test_startup_affinity_mask_reads_the_exec_environment(tmp_path):
     script = (
         "import os\n"
         "from verl_hardware_plugin.accelerators.xpu.patches import ray_device_pin_patch as p\n"
-        "os.environ['ZE_AFFINITY_MASK'] = '3'\n"
+        "os.environ['ZE_AFFINITY_MASK'] = '1'\n"
         "print(p._startup_affinity_mask())\n"
     )
-    env = dict(os.environ, ZE_AFFINITY_MASK="2,3")
+    # Card 0 exists on every XPU host. A startup mask naming only absent cards (e.g. "2,3" on a 2-card host)
+    # leaves no visible device, and on some setups the child then segfaults in the import chain before the
+    # code under test runs, so keep the mask to a card that is always there.
+    env = dict(os.environ, ZE_AFFINITY_MASK="0")
     out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True, env=env)
 
-    assert out.stdout.split()[-1] == "2,3"
+    assert out.stdout.split()[-1] == "0"
 
 
 def test_without_rays_intel_manager_the_id_is_already_the_index(ray_actor, recorder, monkeypatch):
