@@ -36,6 +36,7 @@ from verl.plugin.platform.platform_manager import PlatformRegistry
 from verl_hardware_plugin.accelerators.xpu.patches import (
     fused_logprob_dispatch_patch,
     fused_logprob_patch,
+    moe_probs_release_patch,
     numa_affinity_patch,
     ray_device_pin_patch,
     reduce_avg_allreduce_patch,
@@ -56,6 +57,7 @@ _PATCHES = (
     numa_affinity_patch,
     fused_logprob_patch,
     fused_logprob_dispatch_patch,
+    moe_probs_release_patch,
 )
 
 
