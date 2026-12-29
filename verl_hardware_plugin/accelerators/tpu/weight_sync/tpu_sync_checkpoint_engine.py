@@ -1531,12 +1531,15 @@ async def _finish_tpu_sync(
     #    missing stats/results; it runs before resume_generation_replicas, so a failed sync stops the run instead
     #    of resuming generation on wrong weights.
     t_parity_start = time.perf_counter()
+    # install_results holds the replicas that answered the install (_call_live_replicas drops one that stops
+    # answering), so both reports name those replicas.
+    labels = _replica_labels(manager)
+    installed_labels = [labels[index] for index, _ in installed]
     # The tied LM head check of every rollout worker: one line each; with tie_word_embeddings set, a missing, not
     # copied or not bitwise equal lm_head raises TPUSyncParityError here, before generation resumes.
-    _tied_lm_head_report(global_steps, install_results, _replica_labels(manager), bool(options.tie_word_embeddings))
+    _tied_lm_head_report(global_steps, install_results, installed_labels, bool(options.tie_word_embeddings))
     if exact_install_kwargs:
-        labels = _replica_labels(manager)
-        report_exact_parity(global_steps, install_results, [labels[index] for index, _ in installed])
+        report_exact_parity(global_steps, install_results, installed_labels)
     if verify_parity:
         await _verify_parity(manager, global_steps)
     t_parity = time.perf_counter() - t_parity_start

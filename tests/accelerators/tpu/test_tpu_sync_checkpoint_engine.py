@@ -2798,6 +2798,45 @@ def test_tied_lm_head_check_without_worker_results(fake_tpu_sync, worker_ext, ca
         assert events[-1] == "resume" and not _tied_lines(caplog.text, 0)
 
 
+def test_tied_lm_head_check_reports_the_replicas_left_after_a_drop(fake_tpu_sync, worker_ext, caplog):
+    """A dropped replica gets no install, so the check covers, and names, the replicas that answered it."""
+    tp, num_replicas = 2, 2
+    weights = _tied_trainer_weights(seed=0)
+    models = [[_FakeVllmModel(tp) for _ in range(tp)] for _ in range(num_replicas)]
+    for group in models:
+        for rank, model in enumerate(group):
+            model.load_state_dict(_expected_vllm_state(weights, rank, tp))
+    samplers = [[_make_sampler(worker_ext, rank, tp, model) for rank, model in enumerate(group)] for group in models]
+    current = {"weights": weights}
+    events: list = []
+    manager, _ = _make_manager(
+        [_trainer_engine(rank, tie_word_embeddings=True) for rank in range(2)],
+        lambda rank: _LocalShardWeights(current["weights"], rank, 2),
+        None,
+        events,
+        replica_samplers=samplers,
+        tie_word_embeddings=True,
+    )
+
+    async def answer():
+        return None
+
+    for replica in manager.replicas:  # once a replica is dropped, abort and resume go replica by replica
+        replica.abort_all_requests = replica.resume_generation = answer
+    asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=0))
+
+    tpu_sync_engine._dead_replica_keys(manager).add(tpu_sync_engine._replica_key(manager.replicas[1], 1))
+    current["weights"] = weights = _tied_trainer_weights(seed=1)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=tpu_sync_engine.__name__):
+        asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=1))
+    lines = _tied_lines(caplog.text, 1)
+    assert len(lines) == tp
+    assert all("| Step 1 | replica 0] rank " in line and "(bitwise equal)" in line for line in lines)
+    for rank, model in enumerate(models[0]):
+        assert torch.equal(model.lm_head.weight, weights["model.embed_tokens.weight"].chunk(tp, dim=0)[rank])
+
+
 def test_tied_lm_head_report_names_replicas_and_fails_only_with_the_option(caplog):
     def check(rank, mode, equal=True):
         return {"rank": rank, "mode": mode, "numel": 4, "equal": equal, "max_abs_diff": 0.0 if equal else 0.5}
