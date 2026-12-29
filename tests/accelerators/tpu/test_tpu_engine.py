@@ -4228,3 +4228,201 @@ def test_configure_qwen3_5_expert_parallel_forwards_new_ep_options():
             tpu_model_kernels.configure_qwen3_5_expert_parallel(
                 spec, expert_parallel_degree=8, ep_overflow_mode="chunked"
             )
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Loss-row bucketing end to end in forward_backward_batch (CPU, toy model): against loss_row_bucketing=false, verl's
+# partition, the losses, the gradients and the engine's own PPO metrics stay the same.
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+class _ToyPolicy:
+    """Log-prob of the label at packed position t: -softplus(theta[label_t] + w * position_t / 64), in float64.
+
+    It depends only on the token and its position in its sequence, so the padding never changes a real token's value.
+    """
+
+    def __init__(self):
+        gen = torch.Generator().manual_seed(7)
+        self.theta = (0.3 * torch.randn(64, generator=gen, dtype=torch.float64)).requires_grad_(True)
+        self.w = torch.tensor(0.2, dtype=torch.float64, requires_grad=True)
+
+    def padded_log_probs(self, micro_batch):
+        """The bucket-padded log-probs (the device leaf) and their trimmed host view, as prepare_model_outputs."""
+        from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import TPU_PADDED_VALUES_ATTR
+
+        ids, positions, labels, orig = pad_packed_inputs_for_tpu(
+            micro_batch["input_ids"], micro_batch["position_ids"], micro_batch, "cpu", 32
+        )
+        padded = -torch.nn.functional.softplus(self.theta[labels] + self.w * positions.to(torch.float64) / 64)
+        offsets = micro_batch["input_ids"].offsets()
+        log_probs = torch.nested.nested_tensor_from_jagged(padded.detach()[:orig].clone(), offsets)
+        setattr(log_probs, TPU_PADDED_VALUES_ATTR, padded)
+        return log_probs, int(ids.shape[0])
+
+    def forward_step(self, micro_batch, loss_function, calls):
+        """The engine's per-micro-batch path on CPU: pad, "model", trimmed view with the padded leaf, loss inputs."""
+        from verl_hardware_plugin.accelerators.tpu.losses.loss_inputs import prepare_tpu_loss_inputs
+
+        log_probs, padded_len = self.padded_log_probs(micro_batch)
+        loss_output, loss_data = prepare_tpu_loss_inputs({"log_probs": log_probs}, micro_batch)
+        calls.append(
+            SimpleNamespace(
+                seqs=int(micro_batch.batch_size[0]),
+                rows=tuple(loss_data["advantages"].shape),
+                padded_len=padded_len,
+                num_seqs_key=tu.get_non_tensor_data(micro_batch, "tpu_padded_num_seqs", None),
+            )
+        )
+        loss, metrics = loss_function(model_output=loss_output, data=loss_data)
+        model_output = {"log_probs": torch.nested.nested_tensor_from_jagged(log_probs.values(), log_probs.offsets())}
+        return loss, {"model_output": model_output, "loss": float(loss.detach()), "metrics": metrics}
+
+
+def _toy_ppo_mini_batch(n, seed, max_prompt=20, max_response=40):
+    """A packed PPO mini-batch of ``n`` sequences for verl's dynamic micro-batching (256-token budget)."""
+    import random
+
+    from verl.utils.dataset.dataset_utils import DatasetPadMode
+
+    rng = random.Random(seed)
+    gen = torch.Generator().manual_seed(seed)
+    lengths = [(rng.randint(2, max_prompt), rng.randint(1, max_response)) for _ in range(n)]
+
+    def nested(rows):
+        return torch.nested.as_nested_tensor(rows, layout=torch.jagged)
+
+    data = TensorDict(
+        {
+            "input_ids": nested([torch.randint(1, 50, (p + r,), generator=gen) for p, r in lengths]),
+            "position_ids": nested([torch.arange(p + r) for p, r in lengths]),
+            "prompts": nested([torch.randint(1, 50, (p,), generator=gen) for p, _ in lengths]),
+            "responses": nested([torch.randint(1, 50, (r,), generator=gen) for _, r in lengths]),
+            "response_mask": nested([torch.ones(r, dtype=torch.int64) for _, r in lengths]),
+            "loss_mask": nested(
+                [torch.cat([torch.zeros(p, dtype=torch.int64), torch.ones(r, dtype=torch.int64)]) for p, r in lengths]
+            ),
+            "old_log_probs": nested([(-0.5 - torch.rand(r, generator=gen)).double() for _, r in lengths]),
+            "advantages": nested([torch.randn(r, generator=gen).double() for _, r in lengths]),
+        },
+        batch_size=[n],
+    )
+    tu.assign_non_tensor(
+        data,
+        use_dynamic_bsz=True,
+        use_remove_padding=True,
+        pad_mode=DatasetPadMode.NO_PADDING,
+        max_token_len_per_gpu=256,
+        global_batch_size=n,
+        temperature=1.0,
+    )
+    return data
+
+
+def _toy_ppo_loss_function():
+    from verl.workers.config import ActorConfig
+    from verl.workers.utils.losses import ppo_loss
+
+    config = ActorConfig(strategy="fsdp", rollout_n=8, ppo_micro_batch_size_per_gpu=4, loss_agg_mode="token-mean")
+    return functools.partial(ppo_loss, config=config)
+
+
+@pytest.fixture
+def toy_policy_engine(monkeypatch):
+    """A TorchTitanTPUEngineWithLMHead without a model: the toy policy's forward step, one process, SimpleFSDP."""
+    from verl_hardware_plugin.accelerators.tpu.engines import torchtitan_tpu
+
+    monkeypatch.setattr(torchtitan_tpu, "tpu_synchronize", lambda *args, **kwargs: None)
+
+    def make(tpu_kwargs):
+        toy, calls = _ToyPolicy(), []
+        engine = object.__new__(torchtitan_tpu.TorchTitanTPUEngineWithLMHead)
+        engine.engine_config = SimpleNamespace(
+            engine_kwargs={"tpu": {"seq_bucket_size": 32, **tpu_kwargs}},
+            tensor_parallel_size=1,
+            context_parallel_size=1,
+        )
+        engine.parallel_dims = SimpleNamespace(cp_enabled=False)
+        engine._use_simple_fsdp, engine._tpu_eager_mode, engine._simple_fsdp_loss_scale = True, None, None
+        engine._tpu_kernels = frozenset()
+        engine.trainer = SimpleNamespace(train_context=nullcontext)
+        engine.get_data_parallel_group = lambda: None
+        engine.get_data_parallel_size = lambda: 1
+        engine.forward_step = lambda micro_batch, loss_function, forward_only, loss_scalars=None: toy.forward_step(
+            micro_batch, loss_function, calls
+        )
+        return engine, toy, calls
+
+    return make
+
+
+# One packed length and one response width for every micro-batch, as in the 8K static configuration.
+_TOY_STATIC_SHAPES = {"static_micro_batch_len": 256, "static_max_response_len": 64}
+
+
+@pytest.mark.parametrize("bucketing", [{}, {"static_micro_batch_num_seqs": 16}], ids=["bucketed", "static-16"])
+def test_row_bucketing_keeps_verls_partition_losses_and_gradients(toy_policy_engine, bucketing):
+    """Bucketed loss rows against loss_row_bucketing=false, through forward_backward_batch with verl's ppo_loss.
+
+    verl's partition, every micro-batch's loss and the gradients are the same; with bucketing every micro-batch of the
+    mini-batch gets one row count (and the static width).
+    """
+    from verl.workers.utils.losses import ppo_loss
+
+    results = {}
+    for name, rows in (("exact", {"loss_row_bucketing": False}), ("bucketed", bucketing)):
+        engine, toy, calls = toy_policy_engine({**_TOY_STATIC_SHAPES, **rows})
+        output = engine.forward_backward_batch(_toy_ppo_mini_batch(48, seed=3), _toy_ppo_loss_function())
+        results[name] = (output, toy.theta.grad.clone(), toy.w.grad.clone(), calls)
+    (out_x, theta_x, w_x, calls_x), (out_b, theta_b, w_b, calls_b) = results["exact"], results["bucketed"]
+
+    assert [c.seqs for c in calls_b] == [c.seqs for c in calls_x]  # verl's partition, unchanged
+    assert len(calls_b) > 2 and len({c.seqs for c in calls_b}) > 1  # several micro-batches of varying sizes
+    assert {c.padded_len for c in calls_b} == {256}
+    (row_target,) = {c.num_seqs_key for c in calls_b}
+    assert row_target >= max(c.seqs for c in calls_b) and row_target >= bucketing.get("static_micro_batch_num_seqs", 0)
+    assert {c.rows for c in calls_b} == {(row_target, 64)}  # one loss-row count and width
+    assert {c.num_seqs_key for c in calls_x} == {None}
+    assert {c.rows for c in calls_x} == {(c.seqs, 64) for c in calls_x}
+    assert len(out_b["loss"]) == len(out_x["loss"])
+    for a, b in zip(out_b["loss"], out_x["loss"], strict=True):
+        assert a == pytest.approx(b, rel=1e-12, abs=1e-12)
+    torch.testing.assert_close(theta_b, theta_x, rtol=1e-12, atol=1e-14)
+    torch.testing.assert_close(w_b, w_x, rtol=1e-12, atol=1e-14)
+
+    # A loss that only wraps verl's ppo_loss keeps the exact rows: the engine pads the rows of verl's ppo_loss only.
+    def other_loss(config, model_output, data, dp_group=None):
+        return ppo_loss(config, model_output, data, dp_group)
+
+    engine, _, calls = toy_policy_engine({**_TOY_STATIC_SHAPES, **bucketing})
+    engine.forward_backward_batch(
+        _toy_ppo_mini_batch(48, seed=3),
+        functools.partial(other_loss, config=_toy_ppo_loss_function().keywords["config"]),
+    )
+    assert {c.num_seqs_key for c in calls} == {None} and {c.rows for c in calls} == {(c.seqs, 64) for c in calls}
+
+
+def test_row_bucketing_keeps_the_engines_own_ppo_metrics(toy_policy_engine, monkeypatch):
+    """forward_step's own token-mean PPO metrics are the same with bucketed loss rows (the toy policy as the model)."""
+    from verl_hardware_plugin.accelerators.tpu.engines import torchtitan_tpu
+
+    monkeypatch.setattr(torchtitan_tpu, "get_device_name", lambda: "cpu")
+    names = ("actor/ppo_kl_token_mean", "actor/ppo_k3_token_mean", "actor/logprob_gap_abs_token_mean")
+    results = {}
+    for name, rows in (("exact", {"loss_row_bucketing": False}), ("bucketed", {"static_micro_batch_num_seqs": 16})):
+        engine, toy, _ = toy_policy_engine({**_TOY_STATIC_SHAPES, **rows})
+        del engine.forward_step  # the engine's own forward_step, around the toy policy
+        engine.prepare_model_inputs = lambda micro_batch: (None, {}, {}, {})
+        engine.model_forward_step = lambda **kwargs: None
+        engine.prepare_model_outputs = lambda logits, output_args, micro_batch, toy=toy: {
+            "log_probs": toy.padded_log_probs(micro_batch)[0]
+        }
+        output = engine.forward_backward_batch(_toy_ppo_mini_batch(48, seed=3), _toy_ppo_loss_function())
+        values = {key: getattr(output["metrics"][key], "values", output["metrics"][key]) for key in names}
+        results[name] = (values, toy.theta.grad.clone())
+
+    (metrics_x, theta_x), (metrics_b, theta_b) = results["exact"], results["bucketed"]
+    assert len(metrics_x[names[0]]) > 2 and any(value > 0 for value in metrics_x[names[2]])
+    for key in names:
+        assert metrics_b[key] == pytest.approx(metrics_x[key], rel=1e-6, abs=1e-9), key
+    torch.testing.assert_close(theta_b, theta_x, rtol=1e-12, atol=1e-14)
