@@ -16,18 +16,21 @@ which every vLLM model declares and its weight loader follows), the per-source o
 how many ranks replicate each KV head. Nothing here is specific to a model family. Unfused tensors keep their FSDP
 blocks (transposed when vLLM flipped them) and tpu-sync reshards them for the rollout's TP split as usual. A fused
 parameter's rollout-rank slice is the concatenation of the sources' slices, so with FSDP degree F equal to the
-rollout TP degree, trainer rank t's shards of q/k/v are exactly rollout rank t's slices and the fused block is a local
-concatenation; no communication is needed.
+rollout TP degree and no KV head replication, trainer rank t's shards of q/k/v are exactly rollout rank t's slices
+and the fused block is a local concatenation; no communication is needed. When F != TP or vLLM replicates KV heads,
+each fused parameter's sharded sources are gathered one parameter at a time through the caller's ``gather`` callback,
+re-packed in rollout-rank order, and sliced back to this trainer rank's 1/F block so peak extra trainer HBM stays at
+one fused parameter and network volume stays sharded.
 
-TODO(tpu): F != TP, interleaved placements (MoE round-robin experts, Qwen3.5 head interleaving) and replicated GQA KV
-heads need an exchange among trainer ranks before the export; they raise ``VllmLayoutError`` for now.
+TODO(tpu): interleaved placements (MoE round-robin experts, Qwen3.5 head interleaving) are not supported yet and
+raise ``VllmLayoutError``.
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import torch
 
@@ -109,6 +112,21 @@ def _find_weight(weights: dict[str, torch.Tensor], name: str) -> Optional[str]:
     return None
 
 
+def _validate_rank_slices(q_rows: int, other_rows: list[int], tp_size: int, local_out: int, kv_replicas: int) -> None:
+    """Checks that source global row counts split cleanly into ``tp_size`` rollout slices of ``local_out`` rows."""
+    m = kv_replicas
+    if q_rows % tp_size:
+        raise VllmLayoutError(f"first source has {q_rows} rows, not a multiple of TP={tp_size}")
+    if m < 1 or tp_size % m or any(r % (tp_size // m) for r in other_rows):
+        raise VllmLayoutError(f"KV replication factor {m} does not divide TP={tp_size} or the KV rows")
+    rows = q_rows // tp_size + sum(r // (tp_size // m) for r in other_rows)
+    if rows != local_out:
+        raise VllmLayoutError(
+            f"sources {[q_rows, *other_rows]} give {rows} rows per rank at TP={tp_size}, "
+            f"kv_replicas={m}; vLLM holds {local_out}"
+        )
+
+
 def _rank_slices(
     sources: list[torch.Tensor], tp_size: int, local_out: int, kv_replicas: int
 ) -> list[list[torch.Tensor]]:
@@ -118,18 +136,8 @@ def _rank_slices(
     ``kv_replicas`` ranks, so the other sources (k, v) are split ``tp_size // kv_replicas`` ways and rank r takes
     block ``r // kv_replicas``. The per-rank row count is checked against ``local_out``.
     """
-    q_rows = sources[0].shape[0]
+    _validate_rank_slices(sources[0].shape[0], [s.shape[0] for s in sources[1:]], tp_size, local_out, kv_replicas)
     m = kv_replicas
-    if q_rows % tp_size:
-        raise VllmLayoutError(f"first source has {q_rows} rows, not a multiple of TP={tp_size}")
-    if m < 1 or tp_size % m or any(s.shape[0] % (tp_size // m) for s in sources[1:]):
-        raise VllmLayoutError(f"KV replication factor {m} does not divide TP={tp_size} or the KV rows")
-    rows = q_rows // tp_size + sum(s.shape[0] // (tp_size // m) for s in sources[1:])
-    if rows != local_out:
-        raise VllmLayoutError(
-            f"sources {[s.shape[0] for s in sources]} give {rows} rows per rank at TP={tp_size}, "
-            f"kv_replicas={m}; vLLM holds {local_out}"
-        )
     out = []
     for r in range(tp_size):
         slices = [sources[0].chunk(tp_size, dim=0)[r]]
@@ -156,6 +164,7 @@ def build_vllm_layout_export(
     shard_info: dict[str, tuple[int, int]],
     vllm_params: dict[str, VllmParam],
     tp_size: int,
+    gather: Optional[Callable[[torch.Tensor, int, int], torch.Tensor]] = None,
 ) -> VllmLayoutExport:
     """Re-packs HF-named trainer tensors into vLLM's per-parameter layout.
 
@@ -165,16 +174,20 @@ def build_vllm_layout_export(
         shard_info: ``hf_name -> (num_shards, shard_index)`` of the dim-0 FSDP blocks.
         vllm_params: ``vllm name -> VllmParam`` from the rollout (``describe_vllm_params``).
         tp_size: the rollout's TP degree.
+        gather: optional ``(local_tensor, num_shards, shard_index) -> full_tensor`` callback that all-gathers a
+            dim-0 FSDP shard across the ``num_shards`` trainer ranks. Used only for fused parameters whose sharded
+            sources cannot be concatenated locally (``F != TP`` or replicated KV heads).
 
     Returns:
         The export. For every vLLM parameter, the virtual global tensor is the concatenation over rollout ranks r of
         rank r's local weight along its TP dim; a fused parameter's rank-r slice is ``[src0_r; src1_r; ...]`` in HF
-        layout, transposed when vLLM flipped it. A sharded source needs F == TP, so this rank's block is rollout rank
-        ``shard_index``'s slice and no exchange is needed. HF tensors vLLM has no parameter for (e.g. ``lm_head``
-        tied to the embedding) are dropped.
+        layout, transposed when vLLM flipped it. With F == TP and ``kv_replicas == 1``, a fused parameter's block is
+        a local concatenation with no communication; otherwise ``gather`` assembles one fused parameter at a time and
+        slices back to this rank's 1/F block (when ``tp_size * local_out`` is divisible by F, else keeps it full).
+        HF tensors vLLM has no parameter for (e.g. ``lm_head`` tied to the embedding) are dropped.
 
     Raises:
-        VllmLayoutError: a tensor cannot be exported without communication, or does not match vLLM's shape or dtype.
+        VllmLayoutError: a tensor cannot be exported, or does not match vLLM's shape or dtype.
     """
     weights = dict(named_weights)
     for hf_name, tensor in weights.items():
@@ -203,21 +216,43 @@ def build_vllm_layout_export(
         # vLLM's rows per rank of a fused parameter, in HF layout (its output dim; dim 1 of a flipped weight).
         local_out = param.local_shape[1] if param.flipped else param.local_shape[0]
         if fused and shard is not None:
-            # vLLM shards a fused parameter on its output dim, the dim the sources are concatenated on. With
-            # F == TP, this rank's dim-0 block of every source is rollout rank `index`'s slice, so the fused block
-            # is a local concatenation. Otherwise, or when vLLM replicates KV heads (TP > KV heads: rank r needs a
-            # whole head, more than its FSDP block), the slices live on other ranks (exchange not implemented).
-            if shard[0] != tp_size:
-                raise VllmLayoutError(
-                    f"{vllm_name}: FSDP degree {shard[0]} != rollout TP {tp_size}; exporting a fused parameter in "
-                    "vLLM's layout needs an exchange among trainer ranks (not implemented)"
+            num_shards, shard_index = shard
+            local_sum = sum(weights[n].shape[0] for n in hf_names)
+            if num_shards == tp_size and param.kv_replicas == 1 and local_sum == local_out:
+                # Fast path: F == TP and no KV head replication, so this rank's dim-0 blocks of every source are
+                # rollout rank `shard_index`'s slices and no communication is needed.
+                tensor = torch.cat([weights[n] for n in hf_names], dim=0)
+            else:
+                if gather is None:
+                    if num_shards != tp_size:
+                        raise VllmLayoutError(
+                            f"{vllm_name}: FSDP degree {num_shards} != rollout TP {tp_size}; exporting a fused "
+                            "parameter in vLLM's layout needs an exchange among trainer ranks"
+                        )
+                    raise VllmLayoutError(
+                        f"{vllm_name}: this rank's fused block has {local_sum} rows, vLLM's rank slice {local_out} "
+                        "(replicated KV heads need an exchange among trainer ranks)"
+                    )
+                # Validate global row splits before entering the collective so all ranks fail identically on bad specs.
+                _validate_rank_slices(
+                    weights[hf_names[0]].shape[0] * num_shards,
+                    [weights[n].shape[0] * num_shards for n in hf_names[1:]],
+                    tp_size,
+                    local_out,
+                    param.kv_replicas,
                 )
-            tensor = torch.cat([weights[n] for n in hf_names], dim=0)
-            if tensor.shape[0] != local_out:
-                raise VllmLayoutError(
-                    f"{vllm_name}: this rank's fused block has {tensor.shape[0]} rows, vLLM's rank slice {local_out} "
-                    "(replicated KV heads need an exchange among trainer ranks, not implemented)"
-                )
+                full_sources = [gather(weights[n], num_shards, shard_index) for n in hf_names]
+                per_rank = _rank_slices(full_sources, tp_size, local_out, param.kv_replicas)
+                full = torch.cat([s for slices in per_rank for s in slices], dim=0)
+                del full_sources, per_rank
+                total_rows = full.shape[0]
+                if total_rows % num_shards == 0:
+                    block = total_rows // num_shards
+                    tensor = full[shard_index * block : (shard_index + 1) * block].clone()
+                    del full
+                else:
+                    tensor = full
+                    shard = None
         elif fused:
             # Full sources: rank r's slice is the r-th slice of each source, in source order.
             per_rank = _rank_slices([weights[n] for n in hf_names], tp_size, local_out, param.kv_replicas)

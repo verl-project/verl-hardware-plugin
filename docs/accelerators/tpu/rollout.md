@@ -70,12 +70,20 @@ The rollout settings that matter on TPU (the recipes already set them):
 
 ### Several engines per host (TPU 7x)
 
-With `tensor_model_parallel_size` 2 or 4 on TPU 7x (one or two chips), several replicas share a host, e.g.
-16 x TP=2 or 8 x TP=4 on four `2x2x1` rollout hosts. `auto_assign_accelerator_type` spreads the replicas evenly
-over the slices the rollout replicas hold, and each engine on a host gets its own slot of the host's devices
-(`TPU_LOCAL_RANK_OFFSET`), fixed ports, its own libtpu MegaScale coordinator, and compile caches under
-`/tmp/*_tp<N>_r<replica>`. The replicas on a host must all use the same TP size. TP=8 (a whole host) and
-multi-host replicas launch as before.
+With `tensor_model_parallel_size` 2 or 4 on TPU 7x (one full chip or two full chips), several replicas share a host,
+e.g. 16 x TP=2 (4 engines/host) or 8 x TP=4 (2 engines/host) on four `2x2x1` rollout hosts. `auto_assign_accelerator_type`
+spreads the replicas evenly over the slices the rollout replicas hold, and each engine on a host gets its own slot of
+the host's devices (`TPU_LOCAL_RANK_OFFSET`), fixed ports, its own libtpu MegaScale coordinator, and compile caches under
+`/tmp/*_tp<N>_s<slot>`. The replicas on a host must all use the same TP size. TP=8 (a whole host) and multi-host
+replicas launch as before.
+
+- **No standalone TP=1 on TPU 7x:** standalone sub-chip `TP=1` (`1,1,1,1`) rollout engines are unsupported on TPU 7x
+  and rejected at launch. Each TPU 7x physical chip (2 TensorCores) is the atomic ownership unit—both TensorCores share
+  chip-level interconnect/routing, HBM access, and failure domain, and the TPU HAL rejects 4-D sub-chip slices where the
+  core axis is not `2` (see `google-pytorch/torch_tpu#7213`). Use `tensor_model_parallel_size>=2` on TPU 7x (e.g., `TP=2`
+  or `TP=4` per sub-host replica, or `TP=8` per host). `TP=1` remains supported on single-core-per-chip TPUs such as v6e
+  (including zero-copy expert-parallel weight sync via `moe_weights.py` without requiring vLLM expert parallelism at
+  `TP=1`).
 
 - **Ports:** the engines of a host use `[base, base + 460)`, with base `VERL_TPU_ROLLOUT_SUBHOST_PORT_BASE`
   (default `21000`, i.e. 21000-21459). The block must stay clear of Ray's worker ports (`ray start
@@ -86,6 +94,15 @@ multi-host replicas launch as before.
   and ports. The first engine of a host claims it for its job (a shared `flock` on
   `/tmp/verl_tpu_subhost_rollout.lock`, held while the engine runs), and an engine of another job fails at startup.
   Give each job its own rollout hosts.
+- **Serialized `StartSession` init:** co-located sub-host engines serialize `TPUWorker.init_device` (the `tpu_dist`
+  / `tpunetd` `StartSession` handshake over `vbar.sock`) on `/tmp/verl_tpu_subhost_start_session.lock` so concurrent
+  `StartSession` calls on one host do not collide (`GRPC_ERROR error message: START_SESSION failed`). Model loading
+  and XLA compilation still run in parallel across engines. Only sub-host engines (those with
+  `VERL_TPU_SUBHOST_MEGASCALE_PORT` set) install this wrapper; whole-host, multi-host, and non-sub-host replicas are
+  untouched. Serialization is fail-closed: if all workers of an engine do not reach the gate within 120 s, if rank 0
+  dies or fails before signaling `GO`, or if the 30-minute safety timeout expires while waiting for the host lock or
+  `GO`, the engine aborts and startup fails with an error instead of calling `StartSession` unserialized. Set
+  `VERL_TPU_SUBHOST_SERIALIZE_START_SESSION=0` to disable the serializer.
 
 ## Verify
 

@@ -19,8 +19,8 @@ import torch
 import torch.distributed as dist
 from tensordict import TensorDict
 
-import verl.utils.torch_functional as verl_F
-from verl.utils import tensordict_utils as tu
+import verl.utils.tensor.torch_functional as verl_F
+from verl.utils.tensor import tensordict_utils as tu
 from verl_hardware_plugin.accelerators.tpu.engines import gdn_slot_schedule, torchtitan_tpu, tpu_model_kernels
 
 
@@ -51,6 +51,12 @@ def _make_packed_mb(
     if padded_seq_len is not None:
         tu.assign_non_tensor_data(mb, "tpu_padded_seq_len", padded_seq_len)
     return mb
+
+
+@pytest.fixture(autouse=True)
+def _no_spmd_input_annotation(monkeypatch):
+    """The stub engines here have no real ``ParallelDims`` / SPMD mesh for TorchTitan's input type annotation."""
+    monkeypatch.setattr(torchtitan_tpu, "_annotate_input_spmd_types", lambda *args, **kwargs: None)
 
 
 def test_has_internal_document_resets_checks_exact_sequence_starts():

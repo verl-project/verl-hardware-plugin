@@ -34,9 +34,13 @@ import torch
 from verl.plugin.platform.platform_base import PlatformBase
 from verl.plugin.platform.platform_manager import PlatformRegistry
 from verl_hardware_plugin.accelerators.xpu.patches import (
+    fused_logprob_dispatch_patch,
+    fused_logprob_patch,
+    moe_probs_release_patch,
     numa_affinity_patch,
     ray_device_pin_patch,
     reduce_avg_allreduce_patch,
+    vtune_worker_launch_patch,
 )
 from verl_hardware_plugin.accelerators.xpu.profilers import register_vtune
 
@@ -45,7 +49,16 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 # Every monkeypatch this platform installs, applied from __init__ below. See
 # each module's own docstring for what it patches and why.
-_PATCHES = (reduce_avg_allreduce_patch, ray_device_pin_patch, register_vtune, numa_affinity_patch)
+_PATCHES = (
+    reduce_avg_allreduce_patch,
+    ray_device_pin_patch,
+    register_vtune,
+    vtune_worker_launch_patch,
+    numa_affinity_patch,
+    fused_logprob_patch,
+    fused_logprob_dispatch_patch,
+    moe_probs_release_patch,
+)
 
 
 def _ensure_torch_xpu() -> bool:
@@ -206,6 +219,14 @@ class PlatformXPU(PlatformBase):
         # Since we use the built-in "GPU" resource, use the standard num_gpus key
         return {"num_gpus": num_gpus}
 
+    def get_ray_init_kwargs(self) -> dict[str, Any]:
+        # Forward the VERL_VTUNE_* variables set in the driver through the job-level
+        # runtime_env, so the TaskRunner that creates the worker groups sees them on
+        # an already-running Ray cluster too (see vtune_worker_launch_patch). Empty,
+        # and so a no-op, when none is set.
+        env_vars = vtune_worker_launch_patch.ray_runtime_env_vars()
+        return {"runtime_env": {"env_vars": env_vars}} if env_vars else {}
+
     def ray_noset_envvars(self) -> list[str]:
         # Tell Ray NOT to auto-set ZE_AFFINITY_MASK — verl manages device
         # assignment manually to support multi-GPU-per-actor configurations
@@ -233,12 +254,17 @@ class PlatformXPU(PlatformBase):
         yield
 
     def profiler_start(self) -> None:
-        # No-op: XPU profiling is handled externally via Intel VTune/Advisor
-        pass
+        # Resume a VTune collection launched with -start-paused (ITT collection
+        # control, the counterpart of cudaProfilerStart). A no-op without a collector.
+        from verl_hardware_plugin.accelerators.xpu.profilers import itt_profile_xpu
+
+        itt_profile_xpu.collection_resume()
 
     def profiler_stop(self) -> None:
-        # No-op: see profiler_start
-        pass
+        # Pause the VTune collection again; see profiler_start.
+        from verl_hardware_plugin.accelerators.xpu.profilers import itt_profile_xpu
+
+        itt_profile_xpu.collection_pause()
 
     def profiler_markers(self):
         # Intel VTune (ITT) tracing markers. verl core asks the platform for

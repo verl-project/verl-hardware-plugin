@@ -42,8 +42,11 @@ for name, value in runtime["env_vars"].items():
 PY
 )
 mapfile -t public_overrides <<< "$runtime_overrides"
-if pgrep -x raylet >/dev/null; then
-    echo "An existing Ray cluster is running. Use an idle host; this script will not stop it." >&2
+# A multi-host run joins the cluster that `ray start` formed on every host; ray.init() reads RAY_ADDRESS.
+if [[ -n "${RAY_ADDRESS:-}" ]]; then
+    echo "Joining the Ray cluster at $RAY_ADDRESS." >&2
+elif pgrep -x raylet >/dev/null; then
+    echo "An existing Ray cluster is running. Use an idle host, or set RAY_ADDRESS to join it; this script will not stop it." >&2
     exit 1
 fi
 export RUN_DIR=${RUN_DIR:-${TMPDIR:-/tmp}/verl-neuron-$(date +%Y%m%d-%H%M%S)}

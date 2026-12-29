@@ -24,8 +24,8 @@ import torch
 import torch.distributed as dist
 from tensordict import TensorDict
 
-from verl.utils import tensordict_utils as tu
-from verl.utils.model import extract_multi_modal_inputs
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.model import extract_multi_modal_inputs
 from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (
     bucket_length,
     row_slot_permutation,

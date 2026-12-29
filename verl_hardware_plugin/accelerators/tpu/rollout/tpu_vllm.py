@@ -15,9 +15,10 @@ and its multi-node layout, and changes only what TPU needs:
 * ``enable_sleep_mode=False``: vllm-torchtpu has no sleep mode.
 * With ``checkpoint_engine.backend=tpu-sync``, vLLM's workers load the tpu-sync worker extension
   (``tpu_sync_worker_extension.py``), which receives the trainer's weights over the network.
-* On TPU 7x, TP=2 and TP=4 replicas share their host with other replicas (e.g. 16 x TP=2 on four hosts):
-  each engine takes a slot of the host's devices and its own fixed ports (see ``subhost_engine_env``), and all
-  the engines of a host must come from one controller (``claim_host_for_subhost_engines``).
+* On TPU 7x, TP=2 and TP=4 replicas share their host with other replicas (e.g. 4 x TP=2 or 2 x TP=4 per host):
+  each engine takes a slot of the host's devices and its own fixed ports (see ``subhost_engine_env``), and all the
+  engines of a host must come from one controller (``claim_host_for_subhost_engines``). Standalone sub-chip TP=1
+  engines are unsupported on TPU 7x.
 
 The same logic previously lived behind ``get_resource_name() == "TPU"`` branches in verl's
 ``vllm_async_server.py`` and ``replica.py``.
@@ -29,13 +30,14 @@ import inspect
 import logging
 import os
 import socket
+import time
 import uuid
 
 import ray
 
 from verl.single_controller.ray import RayResourcePool, ResourcePoolManager
-from verl.utils.device import get_device_name
-from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer, vLLMReplica
+from verl.utils.distributed.device import get_device_name
+from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer, vLLMReplica
 from verl_hardware_plugin.accelerators.tpu.platform_tpu import (
     TPU_V7X_DEVICES_PER_HOST,
     TPU_V7X_SUBHOST_TOPOLOGY_MAP,
@@ -44,13 +46,24 @@ from verl_hardware_plugin.accelerators.tpu.platform_tpu import (
     single_host_tpu_topology,
 )
 from verl_hardware_plugin.accelerators.tpu.profilers.tpu_vllm_timeline import vLLMServerTimelineMixin
+from verl_hardware_plugin.accelerators.tpu.rollout.keep_kv_errors import (
+    KeepKVUnsupportedError,
+    SubmissionGateTimeoutError,
+    prefix_cache_salting_enabled,
+)
 from verl_hardware_plugin.accelerators.tpu.rollout.tpu_vllm_patches import (
+    SUBHOST_ENGINE_ID_ENV,
     SUBHOST_MEGASCALE_PORT_ENV,
     patch_vllm_for_tpu,
 )
 from verl_hardware_plugin.accelerators.tpu.weight_sync.weight_sync_backends import TPU_SYNC_BACKEND, canonical_backend
 
 logger = logging.getLogger(__name__)
+
+try:  # verl's own bound for abort_all_requests' gate barrier, so both pause paths wait the same.
+    from verl.workers.rollout.vllm.vllm_async_server import _GATE_BARRIER_TIMEOUT_S
+except ImportError:  # a verl without the gate barrier; pause_generation_keep_kv refuses to run there
+    _GATE_BARRIER_TIMEOUT_S = 60.0
 
 # vLLM imports the worker extension by name in its worker processes.
 TPU_SYNC_WORKER_EXTENSION_CLS = (
@@ -213,7 +226,7 @@ def claim_host_for_subhost_engines(owner: str, path: str = SUBHOST_CLAIM_FILE) -
 def subhost_engine_env(slot: int, devices_per_engine: int, replica_rank: int) -> dict[str, str]:
     """The environment of a vLLM engine in slot ``slot`` of a host it shares with other engines.
 
-    Everything here is per engine; the per-worker part (MegaScale ports, libtpu log dir) is set in each worker by
+    Everything here is per engine; the per-worker part (MegaScale ports and libtpu log dir) is set in each worker by
     ``tpu_vllm_patches.patch_tpu_worker_subhost_env``, which ``SUBHOST_MEGASCALE_PORT_ENV`` switches on.
     """
     offset = slot * devices_per_engine
@@ -233,14 +246,30 @@ def subhost_engine_env(slot: int, devices_per_engine: int, replica_rank: int) ->
         # pod, so every engine in the container would share it.
         "MEGASCALE_COORDINATOR_ADDRESS": f"127.0.0.1:{block}",
         SUBHOST_MEGASCALE_PORT_ENV: str(block),
-        # The server actor claims the host for this controller (see claim_host_for_subhost_engines).
+        # The server actor claims the host for this controller (see claim_host_for_subhost_engines), and this
+        # per-launch engine ID groups the engine's TP workers for StartSession serialization.
         SUBHOST_OWNER_ENV: _CONTROLLER_ID,
-        # Compile caches of their own: a cache keyed by the replica alone hands one TP size's executables to another
-        # ("local device count is 0" when a TP=8 engine loaded TP=4 executables).
-        "VLLM_CACHE_ROOT": f"/tmp/vllm_cache_tp{devices_per_engine}_r{replica_rank}",
-        "TORCHINDUCTOR_CACHE_DIR": f"/tmp/inductor_cache_tp{devices_per_engine}_r{replica_rank}",
-        "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": f"/tmp/tpu_tier3_tp{devices_per_engine}_r{replica_rank}",
+        SUBHOST_ENGINE_ID_ENV: f"{_CONTROLLER_ID}:slot{slot}:r{replica_rank}:{uuid.uuid4().hex[:8]}",
+        # Compile caches of their own: key by TP size and local host slot (not global replica_rank).
+        # Keying by replica alone handed one TP size's executables to another ("local device count is 0" when a TP=8
+        # engine loaded TP=4 executables), and keying by local host slot preserves per-slot cache alignment and reuse
+        # across warm restarts for TP=2 / TP=4 engines regardless of which global replica_rank Ray schedules there.
+        "VLLM_CACHE_ROOT": f"/tmp/vllm_cache_tp{devices_per_engine}_s{slot}",
+        "TORCHINDUCTOR_CACHE_DIR": f"/tmp/inductor_cache_tp{devices_per_engine}_s{slot}",
+        "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": f"/tmp/tpu_tier3_tp{devices_per_engine}_s{slot}",
     }
+
+
+_KEEP_NEEDS_VLLM_032 = "keep_kv_across_sync needs vLLM >= 0.32, whose AsyncLLM.pause_generation takes mode='keep'"
+
+
+def _accepts_keyword(fn, name: str) -> bool:
+    """Whether ``fn`` takes keyword ``name`` (True when its signature cannot be read or it takes ``**kwargs``)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return True
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 class TPUvLLMHttpServer(vLLMServerTimelineMixin, vLLMHttpServer):
@@ -273,6 +302,101 @@ class TPUvLLMHttpServer(vLLMServerTimelineMixin, vLLMHttpServer):
             return TPU_SYNC_WORKER_EXTENSION_CLS
         return super()._get_worker_extension_cls()
 
+    async def pause_generation_keep_kv(self) -> int:
+        """Pauses generation for a weight sync, keeping the in-flight requests and their KV cache.
+
+        The tpu-sync checkpoint engine calls this instead of ``abort_all_requests`` when
+        ``engine_kwargs.tpu-sync.keep_kv_across_sync`` is set. vLLM's ``keep`` mode freezes the scheduler with the
+        requests in place, and ``clear_cache=False`` keeps their KV blocks and the prefix cache, so after
+        ``resume_generation`` the requests continue decoding with the new weights.
+
+        Like ``abort_all_requests``, this closes verl's submission gate first and waits for the admissions already
+        past it to land in the engine. Requests that arrive during the sync park at the gate until
+        ``resume_generation`` reopens it, after ``set_global_steps``, so they are salted (``prefix_cache_salt``) and
+        tagged with the weights they actually run on. If the pause fails, the gate is reopened before the error
+        propagates.
+
+        Requests admitted before the gate closed keep the salt of the version they were admitted on, including
+        those still waiting in vLLM's scheduler queue without a prefill: after the resume they prefill on the new
+        weights and may read and write blocks under that older salt. Like the running requests, they straddle the
+        sync by design, and their start version is the admission version. No request admitted after the gate
+        closes uses an older salt.
+
+        Returns:
+            The number of requests kept in flight (0 on the actors of a multi-node replica that own no engine).
+
+        Raises:
+            KeepKVUnsupportedError: vLLM's ``pause_generation`` takes no ``mode`` (vLLM older than 0.32), or this
+                verl has no submission gate. The caller may abort instead.
+            SubmissionGateTimeoutError: with prefix-cache salting enabled (``prefix_cache_salt.enable=True`` or
+                ``external_kv_cache_invalidation="salt"``), an admission did not land before the gate timeout. The
+                weight update must not proceed.
+        """
+        # Only node rank 0 owns AsyncLLM and serves generate (see vLLMHttpServer.abort_all_requests).
+        if self.node_rank != 0:
+            return 0
+        if not all(hasattr(self, name) for name in ("_submission_paused", "_resume_event", "_admitting")):
+            raise KeepKVUnsupportedError(
+                "keep_kv_across_sync needs a verl whose vLLMHttpServer has the submission gate"
+            )
+        # Checked before closing the gate, so an unsupported vLLM falls back to aborting without first waiting out
+        # the in-flight admissions.
+        if not _accepts_keyword(self.engine.pause_generation, "mode"):
+            raise KeepKVUnsupportedError(_KEEP_NEEDS_VLLM_032)
+        try:
+            await self._close_submission_gate_for_sync()
+            kept = len(self.engine.output_processor.request_states)
+            try:
+                await self.engine.pause_generation(mode="keep", clear_cache=False)
+            except TypeError as e:
+                # The signature check above normally catches an old vLLM; a TypeError raised inside pause_generation is
+                # classified the same way, which only makes the sync abort (re-closing the gate and clearing caches).
+                raise KeepKVUnsupportedError(_KEEP_NEEDS_VLLM_032) from e
+        except BaseException:
+            # Never leave the gate closed behind a failed pause: requests would park until some later resume.
+            await self._reopen_submission_gate()
+            raise
+        logger.info(f"Paused generation for a weight sync, keeping {kept} requests and their KV cache")
+        return kept
+
+    async def _reopen_submission_gate(self) -> None:
+        """Reopens verl's submission gate after a failed keep pause.
+
+        Calls verl's ``vLLMHttpServer.open_submission_gate`` directly, bypassing the timeline's wrapper (there was no
+        completed pause to record); a verl without it gets the same state set here.
+        """
+        open_gate = getattr(vLLMHttpServer, "open_submission_gate", None)
+        if open_gate is not None:
+            await open_gate(self)
+            return
+        self._rejecting = False
+        self._submission_paused = False
+        self._resume_event.set()
+
+    async def _close_submission_gate_for_sync(self) -> None:
+        """Closes verl's submission gate and waits for in-flight admissions, as ``abort_all_requests`` does.
+
+        New requests park in ``_park_until_admitted`` until ``open_submission_gate`` (run by
+        ``resume_generation``). When prefix-cache salting is enabled (``prefix_cache_salt.enable=True`` or
+        ``external_kv_cache_invalidation="salt"``), a straggler would run on the new weights under the old salt, so a
+        timeout raises; otherwise it logs and proceeds.
+        """
+        self._submission_paused = True
+        self._rejecting = False
+        self._resume_event.clear()
+        deadline = time.monotonic() + _GATE_BARRIER_TIMEOUT_S
+        while self._admitting > 0:
+            if time.monotonic() > deadline:
+                if prefix_cache_salting_enabled(self.config):
+                    raise SubmissionGateTimeoutError(
+                        f"Submission gate barrier timed out with {self._admitting} admission(s) in flight"
+                    )
+                logger.warning(
+                    "Submission gate barrier timed out with %d admission(s) in flight, proceeding", self._admitting
+                )
+                break
+            await asyncio.sleep(0.01)
+
 
 class TPUvLLMReplica(vLLMReplica):
     """vLLM rollout replica for TPU: one server actor per host, none of which holds a chip."""
@@ -280,6 +404,14 @@ class TPUvLLMReplica(vLLMReplica):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.server_class = ray.remote(TPUvLLMHttpServer)
+
+    async def pause_generation_keep_kv(self) -> int:
+        """Pauses every server for a weight sync, keeping the in-flight requests and their KV cache.
+
+        ``resume_generation`` resumes them. Returns the number of requests kept in flight.
+        """
+        kept = await asyncio.gather(*[server.pause_generation_keep_kv.remote() for server in self.servers])
+        return sum(kept)
 
     async def init_standalone(self, resource_pool: RayResourcePool | None = None):
         # verl builds a standalone replica's workers with bin_pack=False: Ray's best-effort PACK, which fills the
@@ -325,10 +457,19 @@ class TPUvLLMReplica(vLLMReplica):
             # A replica on one host (e.g. one of several replicas on a multi-host rollout slice) is its own mesh; it
             # must not inherit the slice's TORCH_TPU_TOPOLOGY. Multi-host replicas get theirs from vllm-torchtpu's
             # rendezvous. The TPU type comes from the replica's host, not from this process's environment, which
-            # may be a CPU Ray head without TPU_ACCELERATOR_TYPE. On TPU 7x a TP=2 / TP=4 replica gets the mesh of
-            # its one or two chips; sizes without a known mesh keep the inherited environment, as before.
+            # may be a CPU Ray head without TPU_ACCELERATOR_TYPE. On TPU 7x a TP=2 or TP=4 replica gets the mesh
+            # of its one chip or two chips; standalone sub-chip TP=1 is rejected explicitly, and other sizes without
+            # a known mesh keep the inherited environment, as before.
             chips_per_host = self.gpus_per_replica_node
             pod_type = ray_tpu_accelerator_name(node_ids=list(node_ids))
+            if is_tpu_v7x(pod_type) and chips_per_host == 1:
+                raise ValueError(
+                    "Standalone TP=1 (sub-chip 1,1,1,1) vLLM rollout replicas are not supported on TPU 7x. "
+                    "Each TPU 7x physical chip (2 TensorCores) is the atomic ownership unit because both TensorCores "
+                    "share chip-level interconnect/routing, HBM access, and failure domain, and the TPU HAL rejects "
+                    "4-D sub-chip slices where the core axis is not 2. Use tensor_model_parallel_size>=2 "
+                    "(e.g., TP=2 for 4 engines/host, TP=4 for 2 engines/host, or TP=8 per host)."
+                )
             topology = single_host_tpu_topology(chips_per_host, pod_type=pod_type)
             if topology:
                 env_vars["TORCH_TPU_TOPOLOGY"] = topology
