@@ -29,8 +29,8 @@ from torch.overrides import TorchFunctionMode
 from torch.utils._pytree import tree_flatten
 
 from verl.trainer.config.algorithm import RolloutCorrectionConfig
-from verl.utils import tensordict_utils as tu
 from verl.utils.dataset.dataset_utils import DatasetPadMode
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config import ActorConfig
 from verl.workers.config.actor import PolicyLossConfig
 from verl.workers.utils.losses import ppo_loss
@@ -154,6 +154,8 @@ def recorder(monkeypatch):
     monkeypatch.setattr(engine_module, "get_device_name", lambda: "cpu")
     monkeypatch.setattr(engine_module, "_record_device_event", record_device_event)
     monkeypatch.setattr(engine_module._MicroBatchFence, "_disabled", False)
+    # The decoder input SPMD annotation needs TorchTitan; the toy model takes plain tensors.
+    monkeypatch.setattr(engine_module, "_annotate_input_spmd_types", lambda *args, **kwargs: None)
 
     # One forward_step per micro-batch: count the micro-batches there.
     cls = engine_module.TorchTitanTPUEngineWithLMHead
@@ -313,7 +315,10 @@ def _assert_same_updates(reference, other):
 
 def test_the_verl_import_is_optional():
     """``verl.utils.metric.deferred`` is used when verl has it; otherwise the engine reads host scalars eagerly."""
-    has_module = importlib.util.find_spec("verl.utils.metric.deferred") is not None
+    try:
+        has_module = importlib.util.find_spec("verl.utils.metric.deferred") is not None
+    except ModuleNotFoundError:  # a verl without the verl.utils.metric package
+        has_module = False
     assert (engine_module._deferred is not None) == has_module
     t = torch.tensor([2.5])
     assert engine_module._host_scalar(t) == 2.5  # outside a training pass: t.item()
