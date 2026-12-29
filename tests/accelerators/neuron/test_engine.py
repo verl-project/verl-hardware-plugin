@@ -32,7 +32,7 @@ def test_forward_preserves_loss_autograd_and_row_boundaries(monkeypatch):
         return logits
 
     engine = SimpleNamespace(
-        engine_config=SimpleNamespace(max_seq_len=8),
+        engine_config=SimpleNamespace(max_seq_len=8, log_prob_chunk_size=0),
         trainer=SimpleNamespace(device="cpu"),
         model_forward_step=forward,
         get_data_parallel_group=lambda: None,
@@ -81,6 +81,80 @@ def test_native_overrides_restore_after_failure():
     assert qwen3.model_registry is original_registry
     assert titan_impl.Trainer.init_distributed is original_init
     assert titan_impl.CheckpointManager is original_checkpointer
+
+
+class _Container(torch.optim.Optimizer):
+    """Like TorchTitan's OptimizersContainer: empty own state, real state in the inner optimizers."""
+
+    def __init__(self, optimizer):
+        self.optimizers = [optimizer]
+        torch.optim.Optimizer.__init__(self, [p for g in optimizer.param_groups for p in g["params"]], {})
+
+    def step(self, closure=None):
+        for optimizer in self.optimizers:
+            optimizer.step()
+
+
+def _offload_engine(offload):
+    from verl_hardware_plugin.accelerators.neuron.engines.torchtitan_neuron import TorchTitanNeuronEngineWithLMHead
+
+    engine = object.__new__(TorchTitanNeuronEngineWithLMHead)
+    module = torch.nn.Linear(4, 2)
+    module(torch.ones(3, 4)).sum().backward()
+    engine.module = [module]
+    engine.optimizer = _Container(torch.optim.Adam(module.parameters()))
+    engine.engine_config = SimpleNamespace(optimizer_offload=offload, forward_only=False)
+    engine.config = SimpleNamespace(training=SimpleNamespace(max_norm=1.0))
+    engine.trainer = SimpleNamespace(device=torch.device("cpu"))
+    return engine
+
+
+@pytest.mark.parametrize("offload", [False, True])
+def test_optimizer_offload_moves_moments_only_around_the_step(monkeypatch, offload):
+    from verl.utils import fsdp_utils
+    from verl.workers.engine.torchtitan.transformer_impl import TorchTitanEngineWithLMHead
+    from verl_hardware_plugin.accelerators.neuron.engines.torchtitan_neuron import TorchTitanNeuronEngineWithLMHead
+
+    events = []
+    engine = _offload_engine(offload)
+    inner = engine.optimizer.optimizers[0]
+    step = engine.optimizer.step
+    monkeypatch.setattr(engine.optimizer, "step", lambda: (events.append("step"), step())[1])
+    monkeypatch.setattr(
+        fsdp_utils, "load_fsdp_optimizer", lambda optimizer, device: events.append(("load", optimizer is inner))
+    )
+    monkeypatch.setattr(
+        fsdp_utils,
+        "offload_fsdp_optimizer",
+        lambda optimizer: events.append(("offload", optimizer is inner, bool(optimizer.state))),
+    )
+    TorchTitanNeuronEngineWithLMHead.optimizer_step(engine)
+    assert events == ([("load", True), "step", ("offload", True, True)] if offload else ["step"])
+    assert not engine.optimizer.state and inner.state
+
+    calls = []
+    monkeypatch.setattr(TorchTitanEngineWithLMHead, "to", lambda self, **kwargs: calls.append(kwargs))
+    TorchTitanNeuronEngineWithLMHead.to(engine, "neuron", model=False, optimizer=True, grad=False)
+    assert calls == [{"device": "neuron", "model": False, "optimizer": not offload, "grad": False}]
+
+
+def test_native_overrides_select_sequence_parallel_and_unfused_qkv():
+    from torchtitan.models import qwen3
+    from torchtitan.models.common.attention import FusedQKVLinear, QKVLinear
+
+    from verl_hardware_plugin.accelerators.neuron.engines.torchtitan_neuron import titan_impl
+
+    original_layers = qwen3._build_qwen3_layers
+    hf_config = SimpleNamespace(tie_word_embeddings=False)
+    with native_config_overrides(hf_config, sequence_parallel=True, fuse_qkv=False):
+        assert titan_impl.ParallelismConfig().enable_sequence_parallel
+        layers = qwen3.model_registry("0.6B", attn_backend="sdpa").model.layers
+        assert all(isinstance(layer.attention.qkv_linear, QKVLinear.Config) for layer in layers)
+    assert qwen3._build_qwen3_layers is original_layers
+    with native_config_overrides(hf_config):
+        assert not titan_impl.ParallelismConfig().enable_sequence_parallel
+        layers = qwen3.model_registry("0.6B", attn_backend="sdpa").model.layers
+        assert all(isinstance(layer.attention.qkv_linear, FusedQKVLinear.Config) for layer in layers)
 
 
 def test_forward_does_not_gather_vocabulary_logits():
@@ -180,7 +254,7 @@ def test_nixl_bridge_refuses_cpu_fallback(monkeypatch):
 
 
 def test_weight_schedule_uses_bfloat16():
-    engine = SimpleNamespace(hf_parameters=lambda: {"model.norm.weight": torch.ones(4)})
+    engine = SimpleNamespace(lora=None, hf_parameters=lambda: {"model.norm.weight": torch.ones(4)})
     schedule = TorchTitanNeuronEngineWithLMHead.weight_sync_metadata(engine)
     assert schedule == [("model.norm.weight", (4,), "bfloat16")]
 
@@ -205,6 +279,7 @@ def test_weight_export_gathers_bfloat16_without_mutating_master_weights(cpu_thre
     # A large FP32 gather is the failure this export must avoid.
     sharded.full_tensor.side_effect = AssertionError("FP32 weight gather exceeds runtime limits")
     engine = SimpleNamespace(
+        lora=None,
         hf_parameters=lambda: {"lm_head.weight": sharded, "model.norm.weight": master},
         engine_config=SimpleNamespace(weight_sync_cpu_gather_threshold_bytes=cpu_threshold),
     )
@@ -226,3 +301,59 @@ def test_weight_export_gathers_bfloat16_without_mutating_master_weights(cpu_thre
         assert value.is_contiguous() and not value.requires_grad
     torch.testing.assert_close(master, original, rtol=0, atol=0)
     assert master.dtype == torch.float32 and master.requires_grad
+
+
+def test_lora_converter_is_scoped_to_the_actor_model_registry():
+    from torchtitan.models import qwen3
+
+    from verl_hardware_plugin.accelerators.neuron.engines.lora import LoraSpec
+
+    lora = LoraSpec(rank=4, alpha=8.0, target_modules=("wo", "wqkv"))
+    with native_config_overrides(SimpleNamespace(tie_word_embeddings=True), lora=lora):
+        model = qwen3.model_registry("debugmodel", attn_backend="sdpa").model.build()
+    trainable = sorted(name for name, parameter in model.named_parameters() if parameter.requires_grad)
+    assert trainable and all(name.endswith(("lora_a.weight", "lora_b.weight")) for name in trainable)
+    assert {name.split(".")[-3] for name in trainable} == {"wo", "wqkv"}
+    plain = qwen3.model_registry("debugmodel", attn_backend="sdpa").model.build()
+    assert all(parameter.requires_grad for parameter in plain.parameters())
+
+
+def test_lora_weight_sync_exports_only_adapters_and_disables_them_for_reference():
+    from types import MethodType
+
+    from verl_hardware_plugin.accelerators.neuron.engines.lora import AdapterGather, LoraSpec
+
+    linear = torch.nn.Linear(4, 6, bias=False)
+    linear.requires_grad_(False)
+    linear.lora_a = torch.nn.Linear(4, 2, bias=False)
+    linear.lora_b = torch.nn.Linear(2, 6, bias=False)
+    linear._lora_scaling = 2.0
+    model = torch.nn.Module()
+    model.wo = linear
+
+    def to_hf(state_dict):
+        return {key.replace("wo.", "model.o_proj."): value for key, value in state_dict.items()}
+
+    engine = SimpleNamespace(
+        lora=LoraSpec(rank=2, alpha=4.0, target_modules=("wo",)),
+        module=[model],
+        adapter_gather=AdapterGather([model], [], None, "cpu"),
+        checkpointer=SimpleNamespace(sd_adapter=SimpleNamespace(to_hf=to_hf)),
+        model_config=SimpleNamespace(hf_config=None),
+        hf_parameters=Mock(side_effect=AssertionError("LoRA sync must not export the frozen base")),
+    )
+    engine._adapter_tensors = MethodType(TorchTitanNeuronEngineWithLMHead._adapter_tensors, engine)
+    assert TorchTitanNeuronEngineWithLMHead.weight_sync_metadata(engine) == [
+        ("model.o_proj.lora_A.weight", (2, 4), "bfloat16"),
+        ("model.o_proj.lora_B.weight", (6, 2), "bfloat16"),
+    ]
+    weights, metadata = TorchTitanNeuronEngineWithLMHead.get_per_tensor_param(engine)
+    exported = dict(weights)
+    assert metadata is None
+    torch.testing.assert_close(exported["model.o_proj.lora_B.weight"], (2.0 * linear.lora_b.weight).bfloat16())
+    with TorchTitanNeuronEngineWithLMHead.disable_adapter(engine):
+        assert not linear.lora_b.weight.any()
+    assert linear.lora_b.weight.any()
+    engine.lora = None
+    with TorchTitanNeuronEngineWithLMHead.disable_adapter(engine):
+        assert linear.lora_b.weight.any()
