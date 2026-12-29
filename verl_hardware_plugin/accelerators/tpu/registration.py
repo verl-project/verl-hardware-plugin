@@ -3,7 +3,6 @@
 
 """Register Google TPU components and lazy rollout hooks when imported."""
 
-import importlib.util
 import logging
 import os
 
@@ -25,27 +24,30 @@ try:
 except Exception as exc:
     logger.debug("TPU tpu-sync checkpoint engine registration failed: %s", exc)
 
-if importlib.util.find_spec("torch_tpu") is not None:
-    # Only on hosts with torch_tpu: elsewhere verl's torch profiler stays untouched (and unimported).
-    try:
-        from verl_hardware_plugin.accelerators.tpu.profilers import torch_profiler_tpu
+try:
+    from verl_hardware_plugin.accelerators.tpu.hetero import trainer  # noqa: F401
+except Exception as exc:
+    logger.debug("hetero_sync trainer registration failed: %s", exc)
 
-        torch_profiler_tpu.apply()
-    except Exception as exc:
-        logger.debug("TPU torch-profiler (XProf) patch failed: %s", exc)
+try:
+    # engine_kwargs.tpu.precompile_train_step: the trainer worker method (see engines/train_step_precompile.py).
+    from verl_hardware_plugin.accelerators.tpu.engines import train_step_precompile
+
+    train_step_precompile.register_worker_method()
+except Exception as exc:
+    logger.debug("TPU trainer precompile worker method registration failed: %s", exc)
 
 
 def register_rollout() -> None:
     """Keep upstream vLLM and SGLang loaders on non-TPU devices without importing them eagerly."""
+    from verl.plugin.platform import get_platform
     from verl.workers.rollout.replica import RolloutReplicaRegistry
 
     if "vllm" in RolloutReplicaRegistry._registry:
         wrapped_vllm = RolloutReplicaRegistry._registry["vllm"]
 
         def _load_vllm() -> type:
-            from verl.utils.device import get_resource_name
-
-            if get_resource_name() == "TPU":
+            if get_platform().ray_resource_name() == "TPU":
                 from verl_hardware_plugin.accelerators.tpu.rollout.tpu_vllm import TPUvLLMReplica
 
                 return TPUvLLMReplica
@@ -60,9 +62,7 @@ def register_rollout() -> None:
         wrapped_sglang = RolloutReplicaRegistry._registry["sglang"]
 
         def _load_sglang() -> type:
-            from verl.utils.device import get_resource_name
-
-            if get_resource_name() == "TPU":
+            if get_platform().ray_resource_name() == "TPU":
                 # Run upstream's loader first so its mock_vllm shims are installed when vLLM is absent.
                 wrapped_sglang()
                 from verl_hardware_plugin.accelerators.tpu.rollout.tpu_sglang import TPUSGLangReplica

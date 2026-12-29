@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 from omegaconf import OmegaConf
 
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import TorchtitanEngineConfig
 from verl_hardware_plugin.accelerators.tpu import options as tpu_options
 from verl_hardware_plugin.accelerators.tpu.engines.tpu_utils import (
@@ -93,6 +93,11 @@ def test_engine_kwargs_are_parsed_and_typed():
         ({"param_dtype": "float16"}, "param_dtype must be float32 or bfloat16"),
         ({"fp32_master": True}, "fp32_master needs param_dtype=bfloat16"),
         ({"param_dtype": "float32", "fp32_master": True}, "fp32_master needs param_dtype=bfloat16"),
+        ({"context_parallel_strategy": "ring"}, "context_parallel_strategy must be one of"),
+        (
+            {"context_parallel_gdn_strategy": "all_to_all", "context_parallel_gdn_reduce_dtype": "bfloat16"},
+            "context_parallel_gdn_reduce_dtype only applies when",
+        ),
     ],
 )
 def test_bad_engine_kwargs_raise(tpu, match):
@@ -135,6 +140,88 @@ def test_loss_row_bucketing_and_static_micro_batch_num_seqs_options():
             TPUEngineOptions(static_micro_batch_num_seqs=bad_direct)  # type: ignore[arg-type]
 
 
+def test_gdn_fused_chunk_size_option():
+    assert get_tpu_engine_options(_cfg()).gdn_fused_chunk_size is None
+    assert get_tpu_engine_options(_cfg({"gdn_fused_chunk_size": 64})).gdn_fused_chunk_size == 64
+    assert get_tpu_engine_options(_cfg({"gdn_fused_chunk_size": "128"})).gdn_fused_chunk_size == 128
+    assert TPUEngineOptions(gdn_fused_chunk_size=128).gdn_fused_chunk_size == 128
+
+    for bad in (32, 256, 0, -64, "abc", "64.0", True, False):
+        with pytest.raises(ValueError, match="gdn_fused_chunk_size"):
+            get_tpu_engine_options(_cfg({"gdn_fused_chunk_size": bad}))
+
+    for bad_direct in (32, 100, True):
+        with pytest.raises(ValueError, match=r"engine_kwargs\.tpu\.gdn_fused_chunk_size must be one of \(64, 128\)"):
+            TPUEngineOptions(gdn_fused_chunk_size=bad_direct)  # type: ignore[arg-type]
+
+
+def test_splash_attention_option():
+    assert get_tpu_engine_options(_cfg()).splash_attention is None
+    splash = {"sa_use_tokamax": True, "sa_max_block": 2048, "sa_max_doc_len": 4096}
+    assert get_tpu_engine_options(_cfg({"splash_attention": splash})).splash_attention == splash
+    assert get_tpu_engine_options(_cfg({"splash_attention": OmegaConf.create(splash)})).splash_attention == splash
+
+    for bad in ("sa_use_tokamax=True", 1, ["sa_use_tokamax"]):
+        with pytest.raises(ValueError, match="splash_attention"):
+            get_tpu_engine_options(_cfg({"splash_attention": bad}))
+    with pytest.raises(ValueError, match=r"engine_kwargs\.tpu\.splash_attention must map"):
+        TPUEngineOptions(splash_attention={1: True})  # type: ignore[dict-item]
+
+
+def test_moe_override_options():
+    options = get_tpu_engine_options(_cfg())
+    assert (
+        options.moe_reuse_inverse_perm,
+        options.moe_bf16_combine,
+        options.moe_router_vpu_gather_bwd,
+        options.moe_paired_fused_dinput,
+    ) == (None, None, None, None)
+    options = get_tpu_engine_options(
+        _cfg(
+            {
+                "moe_reuse_inverse_perm": True,
+                "moe_bf16_combine": "true",
+                "moe_router_vpu_gather_bwd": "1",
+                "moe_paired_fused_dinput": False,
+            }
+        )
+    )
+    assert (
+        options.moe_reuse_inverse_perm,
+        options.moe_bf16_combine,
+        options.moe_router_vpu_gather_bwd,
+        options.moe_paired_fused_dinput,
+    ) == (True, True, True, False)
+    for name in ("moe_reuse_inverse_perm", "moe_bf16_combine", "moe_router_vpu_gather_bwd", "moe_paired_fused_dinput"):
+        with pytest.raises(ValueError, match=name):
+            get_tpu_engine_options(_cfg({name: "maybe"}))
+
+
+def test_lce_fwd_block_sizes_option():
+    assert get_tpu_engine_options(_cfg()).lce_fwd_block_sizes is None
+    for value in ([1024, 2048, 2560], (1024, 2048, 2560), "1024,2048,2560", " 1024, 2048 ,2560 "):
+        assert get_tpu_engine_options(_cfg({"lce_fwd_block_sizes": value})).lce_fwd_block_sizes == (1024, 2048, 2560)
+    listconfig = OmegaConf.create({"v": [1024, 2048, 2560]}).v
+    assert get_tpu_engine_options(_cfg({"lce_fwd_block_sizes": listconfig})).lce_fwd_block_sizes == (1024, 2048, 2560)
+    assert TPUEngineOptions(lce_fwd_block_sizes=(8, 16, 32)).lce_fwd_block_sizes == (8, 16, 32)
+
+    for bad in (
+        [1024, 2048],
+        [1024, 2048, 2560, 1],
+        [1024, 0, 2560],
+        [1024, -1, 2560],
+        [True, 2, 3],
+        "a,b,c",
+        1024,
+        {1: "a", 2: "b", 3: "c"},
+    ):
+        with pytest.raises(ValueError, match="lce_fwd_block_sizes"):
+            get_tpu_engine_options(_cfg({"lce_fwd_block_sizes": bad}))
+    for bad_direct in ((1024, 2048), (1024, 2048, 0), (1024.0, 2048, 2560)):
+        with pytest.raises(ValueError, match=r"engine_kwargs\.tpu\.lce_fwd_block_sizes must be three positive ints"):
+            TPUEngineOptions(lce_fwd_block_sizes=bad_direct)  # type: ignore[arg-type]
+
+
 def test_legacy_field_and_env_still_work_with_a_warning(monkeypatch, caplog):
     legacy = _cfg(use_torch_compile=True, use_splash_attention=None, use_simple_fsdp=False, tpu_eager_mode=None)
     with caplog.at_level(logging.WARNING, logger=tpu_options.__name__):
@@ -171,30 +258,39 @@ def test_tpu_sync_options_are_parsed_and_typed():
     assert get_tpu_sync_options(None) == TPUSyncOptions()
     assert get_tpu_sync_options({}) == TPUSyncOptions(
         parallelism=8,
+        group_size=16,
         verify_parity="off",
         release_buffers_after_sync=True,
         tie_word_embeddings=None,
         return_after_d2h=True,
         receive_into_vllm="auto",
+        direct_install_quantized_moe=True,
+        keep_kv_across_sync=False,
     )
     # Command-line overrides may arrive as strings.
     options = get_tpu_sync_options(
         {
             "parallelism": "4",
+            "group_size": "128",
             "verify_parity": "true",
             "release_buffers_after_sync": "0",
             "tie_word_embeddings": 1,
             "return_after_d2h": "false",
             "receive_into_vllm": "false",
+            "direct_install_quantized_moe": "false",
+            "keep_kv_across_sync": "true",
         }
     )
     assert options == TPUSyncOptions(
         parallelism=4,
+        group_size=128,
         verify_parity="norm",
         release_buffers_after_sync=False,
         tie_word_embeddings=True,
         return_after_d2h=False,
         receive_into_vllm="off",
+        direct_install_quantized_moe=False,
+        keep_kv_across_sync=True,
     )
 
 
@@ -235,7 +331,9 @@ def test_tpu_sync_verify_parity_modes(value, mode, norms, exact):
     assert (options.verify_parity, options.verify_norms, options.verify_exact) == (mode, norms, exact)
 
 
-@pytest.mark.parametrize("kwargs", [{"paralelism": 4}, {"parallelism": 0}, {"verify_parity": "maybe"}])
+@pytest.mark.parametrize(
+    "kwargs", [{"paralelism": 4}, {"parallelism": 0}, {"group_size": 0}, {"verify_parity": "maybe"}]
+)
 def test_tpu_sync_options_reject_unknown_keys_and_bad_values(kwargs):
     with pytest.raises(ValueError, match="engine_kwargs.tpu-sync"):
         get_tpu_sync_options(kwargs)
@@ -278,23 +376,23 @@ def test_tpu_chips_per_host_override(monkeypatch):
         tpu_chips_per_host_override()
 
 
-def test_ep_dispatcher_and_topo_mesh_options():
+def test_ep_transport_and_topo_mesh_options():
     from types import SimpleNamespace
 
     opts = tpu_options.get_tpu_engine_options(
-        SimpleNamespace(engine_kwargs={"tpu": {"ep_dispatcher": " RAGGED ", "enable_tpu_topo_mesh": True}})
+        SimpleNamespace(engine_kwargs={"tpu": {"ep_transport": " Ragged_All_To_All ", "enable_tpu_topo_mesh": True}})
     )
-    assert opts.ep_dispatcher == "ragged"
+    assert opts.ep_transport == "ragged_all_to_all"
     assert opts.enable_tpu_topo_mesh is True
 
-    opts_static = tpu_options.get_tpu_engine_options(
-        SimpleNamespace(engine_kwargs={"tpu": {"ep_dispatcher": "static", "enable_tpu_topo_mesh": False}})
+    opts_roe = tpu_options.get_tpu_engine_options(
+        SimpleNamespace(engine_kwargs={"tpu": {"ep_transport": "ring_of_experts", "enable_tpu_topo_mesh": False}})
     )
-    assert opts_static.ep_dispatcher == "static"
-    assert opts_static.enable_tpu_topo_mesh is False
+    assert opts_roe.ep_transport == "ring_of_experts"
+    assert opts_roe.enable_tpu_topo_mesh is False
 
-    with pytest.raises(ValueError, match="engine_kwargs.tpu.ep_dispatcher"):
-        tpu_options.get_tpu_engine_options(SimpleNamespace(engine_kwargs={"tpu": {"ep_dispatcher": "deepep"}}))
+    with pytest.raises(ValueError, match="engine_kwargs.tpu.ep_transport"):
+        tpu_options.get_tpu_engine_options(SimpleNamespace(engine_kwargs={"tpu": {"ep_transport": "all_to_all"}}))
 
 
 def test_ac_save_splash_and_routing_option():
@@ -308,3 +406,192 @@ def test_ac_save_splash_and_routing_option():
         SimpleNamespace(engine_kwargs={"tpu": {"ac_save_splash_and_routing": False}})
     )
     assert opts_off.ac_save_splash_and_routing is False
+
+
+def test_rollout_fp8_moe_option():
+    from types import SimpleNamespace
+
+    # Default unset: neither flag is forced.
+    opts = tpu_options.get_tpu_engine_options(SimpleNamespace(engine_kwargs={"tpu": {}}))
+    assert opts.rollout_expert_parallel is None and opts.rollout_fp8_moe is None
+
+    # rollout_fp8_moe=True implies rollout_expert_parallel=True when unset.
+    opts_on = tpu_options.get_tpu_engine_options(SimpleNamespace(engine_kwargs={"tpu": {"rollout_fp8_moe": True}}))
+    assert opts_on.rollout_fp8_moe is True and opts_on.rollout_expert_parallel is True
+
+    # Explicit rollout_fp8_moe=False leaves rollout_expert_parallel untouched.
+    opts_off = tpu_options.get_tpu_engine_options(
+        SimpleNamespace(engine_kwargs={"tpu": {"rollout_expert_parallel": True, "rollout_fp8_moe": False}})
+    )
+    assert opts_off.rollout_expert_parallel is True and opts_off.rollout_fp8_moe is False
+
+    # Conflicting rollout_fp8_moe=True + rollout_expert_parallel=False fails loudly.
+    with pytest.raises(ValueError, match="rollout_fp8_moe=True conflicts with rollout_expert_parallel=False"):
+        tpu_options.get_tpu_engine_options(
+            SimpleNamespace(engine_kwargs={"tpu": {"rollout_expert_parallel": False, "rollout_fp8_moe": True}})
+        )
+
+
+def test_context_parallel_strategy_and_gdn_option_validation():
+    opts = tpu_options.get_tpu_engine_options(
+        _cfg(
+            {
+                "context_parallel_strategy": " ALL_GATHER ",
+                "context_parallel_gdn_strategy": " ALLGATHER_REDUCESCATTER ",
+                "context_parallel_gdn_reduce_dtype": " BFLOAT16 ",
+            }
+        )
+    )
+    assert opts.context_parallel_strategy == "all_gather"
+    assert opts.context_parallel_gdn_strategy == "allgather_reducescatter"
+    assert opts.context_parallel_gdn_reduce_dtype == "bfloat16"
+
+    for tpu_dict in (
+        {"context_parallel_gdn_strategy": "all_to_all"},
+        {"context_parallel_gdn_reduce_dtype": "float32"},
+    ):
+        with pytest.raises(ValueError, match="context_parallel_size > 1"):
+            resolve_tpu_torchtitan_options(_cfg(tpu_dict, context_parallel_size=1, use_torch_compile=False))
+
+
+def test_cp_gdn_slot_and_static_logprob_options():
+    opts = tpu_options.get_tpu_engine_options(
+        SimpleNamespace(
+            engine_kwargs={
+                "tpu": {
+                    "cp_full_positions": "true",
+                    "gdn_auto_row_slot_len": "32768",
+                    "fuse_gdn_projections": True,
+                    "sort_micro_batches_by_slot": "1",
+                    "static_log_prob_micro_batch_len": 65536,
+                }
+            }
+        )
+    )
+    assert opts.cp_full_positions is True
+    assert opts.gdn_auto_row_slot_len == 32768
+    assert opts.fuse_gdn_projections is True
+    assert opts.sort_micro_batches_by_slot is True
+    assert opts.static_log_prob_micro_batch_len == 65536
+
+    with pytest.raises(ValueError, match="Invalid TPU engine option gdn_auto_row_slot_len"):
+        tpu_options.get_tpu_engine_options(SimpleNamespace(engine_kwargs={"tpu": {"gdn_auto_row_slot_len": 0}}))
+
+    with pytest.raises(ValueError, match="Invalid TPU engine option static_log_prob_micro_batch_len"):
+        tpu_options.get_tpu_engine_options(
+            SimpleNamespace(engine_kwargs={"tpu": {"static_log_prob_micro_batch_len": -4}})
+        )
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        tpu_options.get_tpu_engine_options(
+            SimpleNamespace(engine_kwargs={"tpu": {"gdn_auto_row_slot_len": 16384, "gdn_row_slot_len": 16384}})
+        )
+
+    for bad_static_cfg in (
+        {"gdn_auto_row_slot_len": 32768, "static_micro_batch_len": 16384},
+        {"gdn_auto_row_slot_len": 32768, "static_micro_batch_len": 49152},
+        {"gdn_auto_row_slot_len": 32768, "static_log_prob_micro_batch_len": 16384},
+        {"gdn_auto_row_slot_len": 32768, "static_log_prob_micro_batch_len": 40000},
+    ):
+        with pytest.raises(ValueError, match="divisible by gdn_auto_row_slot_len"):
+            tpu_options.get_tpu_engine_options(SimpleNamespace(engine_kwargs={"tpu": bad_static_cfg}))
+
+    valid_static = tpu_options.get_tpu_engine_options(
+        SimpleNamespace(
+            engine_kwargs={
+                "tpu": {
+                    "gdn_auto_row_slot_len": 32768,
+                    "static_micro_batch_len": 32768,
+                    "static_log_prob_micro_batch_len": 98304,
+                }
+            }
+        )
+    )
+    assert valid_static.static_micro_batch_len == 32768
+    assert valid_static.static_log_prob_micro_batch_len == 98304
+
+
+def test_ep_overflow_and_roe_options_and_legacy_env(monkeypatch, caplog):
+    opts = get_tpu_engine_options(
+        _cfg(
+            {
+                "ep_overflow_mode": "CHUNKED",
+                "ep_chunk_dw_fp32": False,
+                "ep_max_inflight_chunks": 2,
+                "ep_roe_reduce_block_size": 1792,
+                "ep_roe_3d_tokens": True,
+            }
+        )
+    )
+    assert opts.ep_overflow_mode == "chunked"
+    assert opts.ep_chunk_dw_fp32 is False
+    assert opts.ep_max_inflight_chunks == 2
+    assert opts.ep_roe_reduce_block_size == 1792
+    assert opts.ep_roe_3d_tokens is True
+
+    with pytest.raises(ValueError, match="ep_overflow_mode"):
+        get_tpu_engine_options(_cfg({"ep_overflow_mode": "invalid"}))
+    for k in ("ep_max_inflight_chunks", "ep_roe_reduce_block_size"):
+        with pytest.raises(ValueError, match=k):
+            get_tpu_engine_options(_cfg({k: 0}))
+
+    monkeypatch.setenv("VERL_TPU_EP_OVERFLOW_MODE", "chunked")
+    monkeypatch.setenv("VERL_TPU_EP_CHUNK_DW_FP32", "0")
+    monkeypatch.setenv("VERL_TPU_EP_MAX_INFLIGHT_CHUNKS", "3")
+    monkeypatch.setenv("VERL_TPU_EP_ROE_REDUCE_BLOCK_SIZE", "896")
+    with caplog.at_level(logging.WARNING, logger=tpu_options.__name__):
+        legacy = get_tpu_engine_options(_cfg())
+    assert legacy.ep_overflow_mode == "chunked"
+    assert legacy.ep_chunk_dw_fp32 is False
+    assert legacy.ep_max_inflight_chunks == 3
+    assert legacy.ep_roe_reduce_block_size == 896
+    assert "VERL_TPU_EP_OVERFLOW_MODE='chunked'" in caplog.text
+    assert "is deprecated" in caplog.text
+
+
+def test_graph_trainer_shape_buckets_parsing_and_validation() -> None:
+    parsed_str = tpu_options.get_tpu_engine_options(
+        SimpleNamespace(engine_kwargs={"tpu": {"graph_trainer_shape_buckets": "8192,4096,8192"}})
+    )
+    assert parsed_str.graph_trainer_shape_buckets == (4096, 8192)
+
+    parsed_list = tpu_options.get_tpu_engine_options(
+        SimpleNamespace(engine_kwargs={"tpu": {"graph_trainer_shape_buckets": [6144, 4096]}})
+    )
+    assert parsed_list.graph_trainer_shape_buckets == (4096, 6144)
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        tpu_options.get_tpu_engine_options(
+            SimpleNamespace(
+                engine_kwargs={
+                    "tpu": {
+                        "static_micro_batch_len": 4096,
+                        "graph_trainer_shape_buckets": "4096,8192",
+                    }
+                }
+            )
+        )
+
+    with pytest.raises(ValueError, match="divisible by gdn_auto_row_slot_len"):
+        tpu_options.get_tpu_engine_options(
+            SimpleNamespace(
+                engine_kwargs={
+                    "tpu": {
+                        "gdn_auto_row_slot_len": 256,
+                        "graph_trainer_shape_buckets": "512,700",
+                    }
+                }
+            )
+        )
+
+    valid_gdn = tpu_options.get_tpu_engine_options(
+        SimpleNamespace(
+            engine_kwargs={
+                "tpu": {
+                    "gdn_auto_row_slot_len": 256,
+                    "graph_trainer_shape_buckets": "512,1024",
+                }
+            }
+        )
+    )
+    assert valid_gdn.graph_trainer_shape_buckets == (512, 1024)
