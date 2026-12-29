@@ -144,22 +144,29 @@ def apply() -> None:
         return
     if not _xpu_available():
         return
-    mod = sys.modules.get(_DISPATCHER_MODULE)
-    if mod is None:
-        hook = _PatchAfterImport()
-        sys.meta_path.insert(0, hook)
-        # An import that finished between the lookup above and the insert never saw the hook: look again.
+    # A second pass is needed only when the import we waited for failed (importlib then drops the module
+    # from sys.modules) or was replaced: start over, so a later import is patched or caught by the hook.
+    for _ in range(2):
         mod = sys.modules.get(_DISPATCHER_MODULE)
         if mod is None:
-            _applied = True
-            return
-        try:  # the hook may already have run and removed itself if the import went through it
-            sys.meta_path.remove(hook)
-        except ValueError:
-            pass
-    _wait_for_import(_DISPATCHER_MODULE)
-    if _still_importing(mod):  # a reentrant import from inside the module, or a concurrent one not waited for
-        logger.info("moe_probs_release_patch: %s is not fully imported yet, skipped", _DISPATCHER_MODULE)
+            hook = _PatchAfterImport()
+            sys.meta_path.insert(0, hook)
+            # An import that finished between the lookup above and the insert never saw the hook: look again.
+            mod = sys.modules.get(_DISPATCHER_MODULE)
+            if mod is None:
+                _applied = True
+                return
+            try:  # the hook may already have run and removed itself if the import went through it
+                sys.meta_path.remove(hook)
+            except ValueError:
+                pass
+        _wait_for_import(_DISPATCHER_MODULE)
+        if sys.modules.get(_DISPATCHER_MODULE) is not mod:
+            continue
+        if _still_importing(mod):  # a reentrant import from inside the module, or a concurrent one not waited for
+            break
+        _patch_dispatcher_module(mod)  # skips each dispatcher class this Megatron does not have
+        _applied = True
         return
-    _patch_dispatcher_module(mod)  # skips each dispatcher class this Megatron does not have
-    _applied = True
+    # Not patched and nothing installed: leave _applied unset so a later apply() tries again.
+    logger.info("moe_probs_release_patch: %s is not fully imported yet, skipped", _DISPATCHER_MODULE)

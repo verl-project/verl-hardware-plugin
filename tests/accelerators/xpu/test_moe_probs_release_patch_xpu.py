@@ -131,6 +131,27 @@ def test_module_still_importing_is_skipped_then_patched(monkeypatch):
     assert getattr(mod.MoEAlltoAllTokenDispatcher.combine_postprocess, patch_mod._MARK, False)
 
 
+def test_failed_concurrent_import_leaves_the_hook_for_the_retry(monkeypatch):
+    stale = _fake_dispatcher_module()
+    original = stale.MoEAlltoAllTokenDispatcher.combine_postprocess
+    # The import being waited for fails: importlib removes the module from sys.modules.
+    monkeypatch.setattr(patch_mod, "_wait_for_import", lambda name: sys.modules.pop(name, None))
+    n = len(sys.meta_path)
+    _apply_to_loaded(monkeypatch, stale)
+    assert stale.MoEAlltoAllTokenDispatcher.combine_postprocess is original
+    assert isinstance(sys.meta_path[0], patch_mod._PatchAfterImport) and len(sys.meta_path) == n + 1
+    assert patch_mod._applied is True
+
+
+def test_module_replaced_while_waiting_patches_the_new_one(monkeypatch):
+    stale, fresh = _fake_dispatcher_module(), _fake_dispatcher_module()
+    original = stale.MoEAlltoAllTokenDispatcher.combine_postprocess
+    monkeypatch.setattr(patch_mod, "_wait_for_import", lambda name: sys.modules.__setitem__(name, fresh))
+    _apply_to_loaded(monkeypatch, stale)
+    assert stale.MoEAlltoAllTokenDispatcher.combine_postprocess is original
+    assert getattr(fresh.MoEAlltoAllTokenDispatcher.combine_postprocess, patch_mod._MARK, False)
+
+
 def test_import_hook_installed_when_module_not_loaded(monkeypatch):
     monkeypatch.setattr(patch_mod, "_xpu_available", lambda: True)
     n = len(sys.meta_path)
