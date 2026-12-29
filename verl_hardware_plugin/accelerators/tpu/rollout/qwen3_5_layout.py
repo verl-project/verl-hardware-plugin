@@ -209,6 +209,11 @@ class DirectInstallPlan:
     # Per-block validated FP8 ``shared_expert`` (+ optional ``fused_moe_decode`` ``_fmd_*`` buffers) plans, keyed by
     # trainer block prefix (e.g. ``model.layers.0``).
     shared_experts: dict[str, Fp8SharedExpertPlan] = field(default_factory=dict)
+    ep_size: int = 0
+    ep_rank: int = 0
+
+    def effective_ep_size(self) -> int:
+        return self.ep_size if self.ep_size > 0 else self.tp_size
 
 
 def make_tpu_sync_local_layout(
@@ -324,6 +329,8 @@ def plan_direct_install(
     worker_rank: int,
     allow_quantized_moe: bool = True,
     global_dtypes: Optional[Mapping[str, str]] = None,
+    ep_size: Optional[int] = None,
+    ep_rank: Optional[int] = None,
 ) -> tuple[Optional[DirectInstallPlan], str]:
     """``(plan, "")`` if this module can install into ``vllm_model`` directly, else ``(None, reason)``.
 
@@ -420,6 +427,8 @@ def plan_direct_install(
     expert_parallel = False
     moe_requant = None
     planned_shared_experts: dict[str, Fp8SharedExpertPlan] = {}
+    eff_ep_size = ep_size if ep_size and ep_size > 0 else tp_size
+    eff_ep_rank = ep_rank if ep_rank is not None else tp_rank
     if expert_blocks:
         non_3d = sorted(
             name for name, shape in global_shapes.items() if name.endswith(expert_suffixes) and len(shape) != 3
@@ -451,8 +460,8 @@ def plan_direct_install(
                 expert_blocks,
                 num_experts,
                 dims.moe_intermediate_size,
-                tp_size,
-                tp_rank,
+                eff_ep_size,
+                eff_ep_rank,
                 allow_quantized=allow_quantized_moe,
                 global_dtypes=global_dtypes,
                 validated_fmd_moe_ids=validated_fmd_moe_ids,
@@ -519,6 +528,8 @@ def plan_direct_install(
             expert_parallel=expert_parallel,
             moe_requant=moe_requant,
             shared_experts=planned_shared_experts,
+            ep_size=eff_ep_size,
+            ep_rank=eff_ep_rank,
         ),
         "",
     )
@@ -537,7 +548,7 @@ def zero_copy_targets(
     receive buffers: no HBM staging copy of the experts, and nothing to install after the transfer.
     """
     return ep_zero_copy_targets(
-        plan.moe_layout, plan.tp_size, plan.expert_keys, model_sd, find_model_key, global_shapes
+        plan.moe_layout, plan.effective_ep_size(), plan.expert_keys, model_sd, find_model_key, global_shapes
     )
 
 
@@ -548,19 +559,27 @@ def sampler_sharding_rule(
     if any(name.endswith(s) for s in REPLICATED_SUFFIXES):
         return [""] * len(global_shape), list(global_shape)
     tp_dim = None
+    is_ep_tensor = False
     if any(name.endswith(s) for s in ROW_PARALLEL_SUFFIXES):
         tp_dim = 1
     for suffix, dim in SPLIT_TP_DIMS.items():
         if name.endswith(suffix):
-            tp_dim = 0 if (plan is not None and plan.expert_parallel and suffix in EXPERT_BLOCK_SUFFIXES) else dim
+            if suffix in EP_EXPERT_BLOCK_SUFFIXES + EP_FP8_SCALE_SUFFIXES or (
+                plan is not None and plan.expert_parallel and suffix in EXPERT_BLOCK_SUFFIXES
+            ):
+                tp_dim = 0
+                is_ep_tensor = True
+            else:
+                tp_dim = dim
     if tp_dim is None:
         return None
-    if global_shape[tp_dim] % tp_size:
-        raise RuntimeError(f"{_ERROR_PREFIX}: {name} {global_shape} dim {tp_dim} does not split over {tp_size}")
+    shard_size = plan.effective_ep_size() if (is_ep_tensor and plan is not None) else tp_size
+    if global_shape[tp_dim] % shard_size:
+        raise RuntimeError(f"{_ERROR_PREFIX}: {name} {global_shape} dim {tp_dim} does not split over {shard_size}")
     spec = [""] * len(global_shape)
     local = list(global_shape)
-    spec[tp_dim] = "tp"
-    local[tp_dim] = global_shape[tp_dim] // tp_size
+    spec[tp_dim] = "ep" if (is_ep_tensor and shard_size != tp_size) else "tp"
+    local[tp_dim] = global_shape[tp_dim] // shard_size
     return spec, local
 
 

@@ -103,15 +103,19 @@ def select_layout(
     layouts: Optional[tuple[DirectInstallLayout, ...]] = None,
     allow_quantized_moe: bool = True,
     global_dtypes: Optional[Mapping[str, str]] = None,
+    ep_size: Optional[int] = None,
+    ep_rank: Optional[int] = None,
 ) -> LayoutSelection:
     """The first of ``layouts`` (default ``direct_install_layouts()``) that can install into ``vllm_model``."""
     reasons: list[str] = []
     for layout in direct_install_layouts() if layouts is None else layouts:
-        extra = (
-            {"global_dtypes": global_dtypes}
-            if global_dtypes is not None and _accepts_kwarg(layout.plan, "global_dtypes")
-            else {}
-        )
+        extra: dict[str, Any] = {}
+        if global_dtypes is not None and _accepts_kwarg(layout.plan, "global_dtypes"):
+            extra["global_dtypes"] = global_dtypes
+        if ep_size is not None and _accepts_kwarg(layout.plan, "ep_size"):
+            extra["ep_size"] = ep_size
+        if ep_rank is not None and _accepts_kwarg(layout.plan, "ep_rank"):
+            extra["ep_rank"] = ep_rank
         plan, reason = layout.plan(
             vllm_model,
             global_shapes,

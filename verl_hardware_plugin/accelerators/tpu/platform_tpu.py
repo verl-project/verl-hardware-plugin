@@ -157,6 +157,9 @@ TPU_V7X_TOPOLOGY_MAP = {
     64: "2,4,4,2",
     128: "4,4,4,2",
     256: "4,4,8,2",
+    512: "4,8,8,2",
+    1024: "8,8,8,2",
+    2048: "8,8,16,2",
 }
 # The mesh of a rollout engine on part of one TPU 7x host, one process per TensorCore: TP=2 is one full chip
 # (``1,1,1,2``) and TP=4 is two full chips (``1,2,1,2``). Validated on ``2x2x1`` hosts running four TP=2 or two TP=4
@@ -1172,14 +1175,29 @@ class PlatformTPU(PlatformBase):
             env_vars["XLA_FLAGS"] = f"{base_xla} {trainer_xla}".strip()
         for var in self.ray_noset_envvars():
             env_vars[var] = "1"
-        pgs = resource_pool.get_placement_groups(device_name=device_name)
-        tpu_env = self.get_tpu_env_vars(
-            rank=rank,
-            world_size=world_size,
-            local_rank=local_rank,
-            local_world_size=local_world_size,
-            name_prefix=name_prefix,
-            pgs=pgs,
+        # Everything but LOCAL_RANK is the same for every worker of a pool, and computing it costs one ray.nodes() plus
+        # one GCS placement_group_table lookup per placement group (128 for a 512-chip trainer pool): ~131K RPCs and
+        # 15-40 minutes of sequential actor creation for 1,024 workers. Cache it on the pool object, so it is computed
+        # once per pool and cannot leak to another pool.
+        pool_cache = (
+            vars(resource_pool).setdefault("_verl_tpu_pool_env_cache", {}) if hasattr(resource_pool, "__dict__") else {}
         )
+        cache_key = (world_size, local_world_size, name_prefix, device_name)
+        cached = pool_cache.get(cache_key)
+        if cached is not None:
+            tpu_env = {**cached, "LOCAL_RANK": str(local_rank)}
+        else:
+            pgs = resource_pool.get_placement_groups(device_name=device_name)
+            tpu_env = self.get_tpu_env_vars(
+                rank=rank,
+                world_size=world_size,
+                local_rank=local_rank,
+                local_world_size=local_world_size,
+                name_prefix=name_prefix,
+                pgs=pgs,
+            )
+            addresses = tpu_env.get("TORCH_TPU_SLICEBUILDER_ADDRESSES", "")
+            if addresses and len(addresses.split(",")) == world_size:  # every bundle resolved to a host
+                pool_cache[cache_key] = {k: v for k, v in tpu_env.items() if k != "LOCAL_RANK"}
         env_vars.update(tpu_env)
         return env_vars
