@@ -225,7 +225,8 @@ class TPUEngineOptions:
         seq_bucket_size: Packed sequence length bucket in tokens (default: ``pad_to_length_bucket`` when
             ``pad_to_length`` is set, else 256).
         model_kernels: Optional torchtitan TPU kernels of the model (``engines.tpu_model_kernels``): ``auto``
-            (default: what the installed torchtitan provides), ``none``, ``all``, or a comma-separated subset.
+            (default: what the installed torchtitan provides, without ``moe`` for a dense flavor), ``none``,
+            ``all``, or a comma-separated subset.
         ep_capacity_factor: With ``expert_parallel_size > 1``, cap each EP rank's expert rows at this multiple of its
             balanced routed rows (torchtitan's ``TpuAllToAllTokenDispatcher``; routes past the cap are dropped).
             Default: unset, dropless buffers, which matches the dropless vLLM rollout.
