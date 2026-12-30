@@ -395,6 +395,10 @@ class TPUEngineOptions:
             background; ``"async_with_pinned_mem"`` (zero-overhead) overlaps both staging and disk writes with the next
             training step, waiting for staging before ``optimizer_step`` and before any CPU offload. When unset, falls
             back to ``VERL_TORCHTITAN_ASYNC_CHECKPOINT`` and ``checkpoint.async_save``.
+        tie_embeddings: Train with one weight shared by the input embedding and the LM head, as in checkpoints with
+            ``tie_word_embeddings=true``, also for models whose torchtitan config trains a separate LM head (e.g.
+            Qwen3.5-0.8B; see ``engines/tied_embeddings.py``). Unset or ``False`` (default) keeps the torchtitan
+            config's own choice.
     """
 
     use_splash_attention: Optional[bool] = None
@@ -456,6 +460,7 @@ class TPUEngineOptions:
     kda_document_budget: Optional[int] = None
     precompile_train_step: Optional[bool] = None
     checkpoint_async_mode: Optional[str] = None
+    tie_embeddings: Optional[bool] = None
 
     def __post_init__(self) -> None:
         if self.static_micro_batch_num_seqs is not None and (
@@ -551,6 +556,7 @@ _ENGINE_KINDS: dict[str, Any] = {
     "kda_document_budget": int,
     "precompile_train_step": bool,
     "checkpoint_async_mode": str,
+    "tie_embeddings": bool,
 }
 assert set(_ENGINE_KINDS) == {f.name for f in dataclasses.fields(TPUEngineOptions)}
 

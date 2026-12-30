@@ -595,3 +595,11 @@ def test_graph_trainer_shape_buckets_parsing_and_validation() -> None:
         )
     )
     assert valid_gdn.graph_trainer_shape_buckets == (512, 1024)
+
+
+def test_tie_embeddings_option():
+    assert get_tpu_engine_options(_cfg()).tie_embeddings is None  # off: the torchtitan model config decides
+    assert get_tpu_engine_options(_cfg({"tie_embeddings": "true"})).tie_embeddings is True
+    assert get_tpu_engine_options(_cfg({"tie_embeddings": False})).tie_embeddings is False
+    with pytest.raises(ValueError, match="Invalid TPU engine option tie_embeddings"):
+        get_tpu_engine_options(_cfg({"tie_embeddings": "maybe"}))
