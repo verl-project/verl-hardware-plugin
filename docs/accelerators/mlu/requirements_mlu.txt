@@ -22,11 +22,10 @@ tensorboard
 TransferQueue==0.1.11
 
 accelerate==1.14.0
-click==8.2.1
 datasets==4.0.0
 mathruler
 qwen_vl_utils
-transformers==5.15.0 # support Qwen3.5
+transformers==5.19.0
 peft==0.18.0
 
 # emerging-optimizers # for Muon in py3.12
