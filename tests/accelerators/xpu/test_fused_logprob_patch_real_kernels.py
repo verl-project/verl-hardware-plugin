@@ -35,13 +35,14 @@ def lce(monkeypatch):
     monkeypatch.setattr("triton.set_allocator", lambda fn: None)
     monkeypatch.setattr(lce_cuda, "SUPPORT_CUDA_TMA", False)
     kernels = [getattr(lce_cuda, name) for name in patch_mod._TILED_KERNELS]
-    saved = [(kernel.configs, dict(kernel.cache)) for kernel in kernels]
+    # The XPU platform may have patched these kernels already: restore that state, including its `run` wrapper.
+    saved = [(dict(vars(kernel)), dict(kernel.cache)) for kernel in kernels]
     yield lce_cuda
-    for kernel, (configs, cache) in zip(kernels, saved, strict=True):
-        kernel.configs = configs
+    for kernel, (attributes, cache) in zip(kernels, saved, strict=True):
+        vars(kernel).clear()
+        vars(kernel).update(attributes)
         kernel.cache.clear()
         kernel.cache.update(cache)
-        kernel.__dict__.pop("run", None)
 
 
 @pytest.fixture
