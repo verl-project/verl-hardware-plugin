@@ -1,3 +1,6 @@
+# Copyright (c) 2026 BAAI. All rights reserved.
+# Licensed under the Apache License, Version 2.0.
+
 """Pipeline parallelism for the TorchTitan >= 0.4 XPU engine.
 
 TorchTitan splits the model into one stage per pipeline rank (``model.pipeline``), shards and loads each stage, and
@@ -23,7 +26,7 @@ group, one tensor at a time, in stage order.
 
 import logging
 import os
-from typing import Iterator, Optional
+from typing import Any, Iterator, Optional
 
 import torch
 import torch.distributed as dist
@@ -83,7 +86,7 @@ def run_schedule(pp: "PipelineComm", n: int, forward, backward, forward_only: bo
         return
     # 1F1B (see the module docstring for the order)
     warmup = min(pp.size - pp.rank - 1, n)
-    pending = []
+    pending: list[tuple[int, Any, Any]] = []
     for idx in range(warmup):
         item = fwd(idx)
         send_activation(item[2])
@@ -145,8 +148,8 @@ class PipelineComm:
         self.device = device
         self.is_first = self.rank == 0
         self.is_last = self.rank == self.size - 1
-        self._headers = {}  # (send, forward) -> int64 header buffer
-        self._staging = {}  # (send, forward) or "stream" -> uint8 payload buffer
+        self._headers: dict[Any, Any] = {}  # (send, forward) -> int64 header buffer
+        self._staging: dict[Any, Any] = {}  # (send, forward) or "stream" -> uint8 payload buffer
         self._use_staging = os.getenv("VERL_XPU_TORCHTITAN_PP_STAGING", "1") != "0"
 
     def _peer(self, forward: bool) -> int:
@@ -254,7 +257,8 @@ class PipelineComm:
             src = self.ranks[stage]
             mine = stage == self.rank
             while True:
-                item, meta = None, [None]
+                item: Any = None
+                meta: list[Any] = [None]
                 if mine:
                     item = next(local, None)
                     if item is not None:
@@ -302,7 +306,7 @@ class TiedLastStageAdapter:
 def tied_embedding_group(pp: PipelineComm) -> Optional[dist.ProcessGroup]:
     """The {first stage, last stage} group of this rank's pipeline (collective: every rank creates every pair)."""
     mine = list(pp.ranks)
-    groups = [None] * dist.get_world_size()
+    groups: list[Any] = [None] * dist.get_world_size()
     dist.all_gather_object(groups, mine)
     pairs = sorted({(g[0], g[-1]) for g in groups})
     me = dist.get_rank()

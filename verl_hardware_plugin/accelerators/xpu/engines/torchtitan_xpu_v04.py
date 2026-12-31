@@ -156,7 +156,7 @@ def _match_flavor(name: str, hf_config) -> Optional[str]:
 
 
 def _torchtitan_name(hf_config) -> str:
-    model_type = getattr(hf_config, "model_type", None)
+    model_type: Any = getattr(hf_config, "model_type", None)
     name = _HF_MODEL_TYPE_TO_TORCHTITAN_NAME.get(model_type)
     if name is None:
         raise ValueError(
@@ -185,7 +185,7 @@ def _qwen3_config_from_sizes(hf_config, *, parallelism, seq_len: int, attn_type:
     flavors = importlib.import_module("torchtitan.models.qwen3.flavors")
     is_moe = hf_config.model_type == "qwen3_moe"
     rope = getattr(hf_config, "rope_parameters", None) or getattr(hf_config, "rope_scaling", None) or {}
-    theta = rope.get("rope_theta") or getattr(hf_config, "rope_theta", None)
+    theta: Any = rope.get("rope_theta") or getattr(hf_config, "rope_theta", None)
 
     # what the builders hardcode; anything else would load and silently compute something different
     unsupported = {
@@ -494,8 +494,8 @@ def _training_engine_kwargs() -> dict:
 class TorchTitanXPUV04Engine(BaseEngine):
     """verl engine on TorchTitan >= 0.4 ``TrainingEngine`` (FSDP2, HSDP, TP, CP, PP, LoRA; flex attention)."""
 
-    _lora: Optional[dict] = None  # torchtitan_xpu_v04_lora.lora_settings, None without LoRA
-    _pp: Optional[pp_utils.PipelineComm] = None  # set by initialize() under pipeline parallelism
+    _lora: Any = None  # dict from torchtitan_xpu_v04_lora.lora_settings, None without LoRA
+    _pp: Any = None  # pp_utils.PipelineComm, set by initialize() under pipeline parallelism
     _pp_tied: bool = False
     _tied_group = None
     _lora_hf: dict = {}  # TorchTitan base weight key -> (weight, lora_a, lora_b), refreshed on every export
