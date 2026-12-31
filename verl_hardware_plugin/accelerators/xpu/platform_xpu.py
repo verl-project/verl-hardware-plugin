@@ -58,11 +58,8 @@ _PATCHES = (
     numa_affinity_patch,
     fused_logprob_patch,
     fused_logprob_dispatch_patch,
-<<<<<<< HEAD
     moe_probs_release_patch,
-=======
     shm_weight_copy_patch,
->>>>>>> 0b08c165 ([XPU] fix: work around DEVICE_LOST when verl copies weights into shared memory)
 )
 
 
