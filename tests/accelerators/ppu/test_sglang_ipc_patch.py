@@ -5,7 +5,7 @@
 
 Exercise lazy adapter registration, version guards and TP synchronization.
 The transfer tests check cleanup ordering, failure handling and idempotence
-when a vendor image already includes a barrier or final cleanup."""
+when SGLang already includes a barrier or final cleanup."""
 
 import asyncio
 import sys
@@ -25,7 +25,7 @@ from verl_hardware_plugin.accelerators.ppu.patches import sglang_ipc_patch
 @pytest.fixture(autouse=True)
 def stock_torch_metadata(monkeypatch):
     platform_ppu._torch_distribution_is_ppu.cache_clear()
-    monkeypatch.setattr(platform_ppu, "version", lambda _: "2.10.0+cu130")
+    monkeypatch.setattr(platform_ppu, "version", lambda _: "2.11.0+cu130")
     yield
     platform_ppu._torch_distribution_is_ppu.cache_clear()
 
@@ -50,10 +50,10 @@ def test_installed_verl_rollout_registry(monkeypatch):
 @pytest.mark.parametrize(
     ("platform", "version", "register"),
     [
-        ("ppu", "2.10.0+ppu2.1.0.cu130", True),
-        ("nvidia", "2.10.0+ppu2.1.0.cu130", False),
-        (None, "2.10.0+ppu2.1.0.cu130", False),
-        ("ppu", "2.10.0", False),
+        ("ppu", "2.11.0+v0.2.0.ppu2.2.0", True),
+        ("nvidia", "2.11.0+v0.2.0.ppu2.2.0", False),
+        (None, "2.11.0+v0.2.0.ppu2.2.0", False),
+        ("ppu", "2.11.0", False),
     ],
 )
 def test_rollout_registration_is_ppu_only(monkeypatch, platform, version, register):
@@ -94,9 +94,9 @@ def test_rollout_registration_preserves_non_stock_entry(monkeypatch, existing):
     ("verl_version", "sglang_version"),
     [
         ("0.10.0", "0.5.12"),
-        ("0.9.1.dev0", "0.5.12+ppu2.1.0.cu130"),
+        ("0.9.1.dev0", "0.5.12+v0.2.0.ppu2.2.0"),
         ("0.9.0", "0.5.12"),
-        ("0.9.1", "0.5.12rc1+ppu2.1.0.cu130"),
+        ("0.9.1", "0.5.12rc1+v0.2.0.ppu2.2.0"),
         ("0.9.1", "0.5.13"),
     ],
 )
@@ -145,7 +145,7 @@ def test_sglang_adapter_accepts_validated_versions(monkeypatch, rollout, verl_ve
     monkeypatch.setattr(platform_ppu, "is_ppu_runtime", lambda: True)
     monkeypatch.setitem(_ROLLOUT_REGISTRY, ("sglang", "async"), f"{registration.UPSTREAM_SGLANG_MODULE}.ServerAdapter")
     monkeypatch.setattr(
-        sglang_ipc_patch, "version", {"verl": verl_version, "sglang": "0.5.12+ppu2.1.0.cu130"}.__getitem__
+        sglang_ipc_patch, "version", {"verl": verl_version, "sglang": "0.5.12+v0.2.0.ppu2.2.0"}.__getitem__
     )
     monkeypatch.setitem(sys.modules, registration.UPSTREAM_SGLANG_MODULE, rollout)
     adapter = rollout.ServerAdapter

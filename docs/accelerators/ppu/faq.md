@@ -42,19 +42,25 @@ for that documented configuration.
 
 ## Why does the SGLang adapter reject my runtime, or stall during weight sync?
 
-The adapter checks verl `0.9.1` and SGLang `0.5.12` (the vendor local build suffix
-is allowed). Verify the actual imports and the pinned vendor builds in the
-[installation guide](install_guidance.md). In the normal named-tensor sync path,
-all inference TP ranks must wait after each IPC bucket. The final `ipc_collect()`
-runs after the last bucket and before cache flush. Use the worker logs to check
-where the transfer stops and verify that all TP ranks joined the same group.
+The adapter checks verl `0.9.1` and SGLang `0.5.12`. Vendor local build suffixes
+such as `0.5.12+v0.2.0.ppu2.2.0` are accepted, while dev and pre-release versions
+are rejected. Verify the installed versions and the pinned packages in the
+[installation guide](install_guidance.md).
 
-On the stock vendor helper the plugin reports `Installed PPU SGLang per-bucket
-IPC barrier` and `Installed PPU SGLang final IPC cleanup` at INFO level. The
-Docker image already has the bucket barrier, so only the final cleanup hook
-needs to be installed there. Do not stack another copy of the IPC patch. If
-Docker rejects the helper checksum, check for a `PYTHONPATH` overlay or a
-mismatched vendor build rather than bypassing the check.
+The image installs SGLang unmodified. When verl resolves the registered SGLang
+rollout adapter on a PPU runtime, the plugin wraps two helpers at runtime. The
+`get_named_tensor_buckets` wrapper yields the named-tensor IPC buckets and calls
+`torch.cuda.ipc_collect()` after normal exhaustion of the final bucket, before
+the generation cache is flushed. The `sgl_update_weights` wrapper synchronizes
+the inference tensor-parallel group after every bucket. All inference TP ranks
+must join the same group.
+
+The plugin logs `Installed PPU SGLang per-bucket IPC barrier` and `Installed PPU
+SGLang final IPC cleanup` at INFO level. If a helper already contains the
+corresponding `barrier` or `ipc_collect` call, the plugin leaves it unchanged
+instead of stacking wrappers. Use the worker logs to check where the transfer
+stops and confirm that `VERL_PLATFORM=ppu` and
+`VERL_USE_EXTERNAL_MODULES=verl_hardware_plugin` are set in every process.
 
 ## Does a zero reward or gradient mean that weight sync is broken?
 

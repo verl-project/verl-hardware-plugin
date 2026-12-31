@@ -1,8 +1,8 @@
 # Qwen3-0.6B GRPO on eight PPUs
 
 Follow the [installation guide](install_guidance.md) and allocate devices 0–7 on
-one PPU-ZW810E host. Run the commands from the plugin root (`/opt/verl-ppu/plugin`
-in the image).
+one PPU-ZW810E host. Run the commands below from the plugin root. In the image,
+run `cd /opt/verl-ppu/plugin` first.
 
 ## Prepare the model and dataset
 

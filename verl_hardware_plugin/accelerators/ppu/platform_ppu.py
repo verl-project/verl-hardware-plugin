@@ -20,8 +20,8 @@ def _has_ppu_suffix(version_string: str) -> bool:
 
 @cache
 def _torch_distribution_is_ppu() -> bool:
-    # SDK 2.1 exposes a plain torch.__version__ and no torch.version.sail;
-    # the PPU build tag is in the installed distribution metadata.
+    # Vendor PyTorch builds may expose a plain torch.__version__ and no
+    # torch.version.sail; the PPU build tag is then in distribution metadata.
     try:
         return _has_ppu_suffix(version("torch"))
     except PackageNotFoundError:

@@ -1,0 +1,337 @@
+# syntax=docker/dockerfile:1
+# Copyright (c) 2026 BAAI. All rights reserved.
+# Licensed under the Apache License, Version 2.0.
+
+# VERL v0.9.1 PPU Docker image (Megatron/FSDP actor + SGLang 0.5.12 rollout)
+#
+# Base image and package versions follow the official flytiger-eco/verl-for-sail
+# v0.9.1-SAIL docker/Dockerfile.sglang.ppu:
+# https://github.com/flytiger-eco/verl-for-sail/blob/v0.9.1-SAIL/docker/Dockerfile.sglang.ppu
+#
+# Base image ships torch==2.11.0, torchvision==0.26.0, torchaudio==2.11.0, torchao,
+# torchcodec==0.11.1, torchdata==0.11.0, triton, numpy==2.2.6, flash-attn==2.7.4.post1,
+# flash-attn-3, flash_mla, flashinfer-python==0.6.15.post1, deep_ep, deep_gemm,
+# transformer_engine==2.5.0, torch_memory_saver==0.0.9, xgrammar==0.2.1, tilelang,
+# sglang-kernel and other PPU native wheels.
+# The image comes with sglang 0.5.17 and sglang-kernel 0.4.5; verl 0.9.1 pins
+# sglang==0.5.12, so install the matching Flytiger PPU 2.2.0 pair in Step 8.
+# TransformerEngine is upgraded from 2.5.0 to 2.16+v0.1.0.ppu2.2.0 right after the
+# constraints file (see the addendum to Step 1).
+# The base image's flash-attn-4 distribution is removed in Step 8b so TransformerEngine
+# uses the PPU-built FlashAttention 2 kernels instead of unsupported CuTe-DSL kernels.
+#
+# Unlike the vendor fork, this repository installs pristine verl v0.9.1 and does not
+# patch verl or SGLang source files. The PPU SGLang IPC fix (per-bucket IPC barrier
+# plus final ipc_collect) is applied at runtime by the external verl-hardware-plugin
+# package installed in Step 8c.
+#
+# Build (build context is the repository root):
+#   docker build -f scripts/accelerators/ppu/docker/Dockerfile.sglang.ppu \
+#       -t verl-ppu-sglang:v0.9.1 .
+
+ARG PPU_BASE_IMAGE=pkg.flytiger-eco.com/docker_release/llm:sdk2.2.0-pytorch2.11.0-ubuntu24.04-cuda13.0-sglang0.5.17-py312-20261001
+FROM ${PPU_BASE_IMAGE}
+
+ARG VERL_GIT_URL=https://github.com/verl-project/verl.git
+ARG VERL_VERSION=v0.9.1
+ARG VERL_COMMIT=1876b06d0a3e4e71e06230be10af14492ca8a75b
+ARG MEGATRON_COMMIT=ba7b5ebce12af60627a80985792a1449ce45f46c
+ARG MEGATRON_BRIDGE_COMMIT=f83545d981f32310d96c3614008a99389d7ccc71
+ARG MBRIDGE_COMMIT=641a5a01de71080b2200d10e369090e40c9a351c
+ARG FLA_VERSION=0.5.2
+ARG SGLANG_VERSION=0.5.12+v0.2.0.ppu2.2.0
+ARG SGLANG_KERNEL_VERSION=0.4.2.post2+v0.2.0.ppu2.2.0
+
+WORKDIR /opt/verl-ppu
+
+# Ignore notebook startup profiles and older checkouts inherited from the base.
+ENV BASH_ENV="" \
+    PYTHONPATH="" \
+    VERL_SOURCE=/opt/verl-ppu/verl \
+    PIP_INDEX_URL="https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple" \
+    CUDA_HOME=/usr/local/PPU_SDK/CUDA_SDK \
+    NVTE_CUDA_INCLUDE_DIR=/usr/local/PPU_SDK/CUDA_SDK/include \
+    SGLANG_SAIL_FLA_CUDA=0 \
+    VEOMNI_VERBOSITY=ERROR \
+    VERL_PLATFORM=ppu \
+    VERL_USE_EXTERNAL_MODULES=verl_hardware_plugin \
+    VERL_USE_EXTERNAL_PLUGINS=none \
+    VERL_USE_UV=0
+
+# =====================================================================
+# Step 1: Environment configuration
+# =====================================================================
+
+RUN git config --global http.postBuffer 524288000 && \
+    git config --global http.version HTTP/1.1
+
+# Constraints to protect PPU native wheels from transitive dependency upgrades
+COPY <<'EOF' /tmp/verl091-ppu-constraints.txt
+torch==2.11.0
+torchvision==0.26.0
+torchaudio==2.11.0
+torchao==0.17.0+v0.1.0.ppu2.2.0
+torchcodec==0.11.1
+torchdata==0.11.0
+triton==3.6.0+v0.3.0.ppu2.2.0
+numpy==2.2.6
+cupy==13.6.0+v0.1.0.ppu2.2.0
+protobuf==6.33.6
+flash-attn==2.7.4.post1+v0.2.0.ppu2.2.0
+flash-attn-3==2.8.2+v0.2.0.ppu2.2.0
+flash_mla==2.0.0+v0.2.0.ppu2.2.0
+flashinfer-python==0.6.15.post1+v0.1.0.ppu2.2.0
+sglang-kernel==0.4.2.post2+v0.2.0.ppu2.2.0
+deep_ep==2.2.0+v0.1.0.ppu2.2.0
+deep_gemm==1.1.0+v0.1.0.ppu2.2.0
+transformer_engine==2.16+v0.1.0.ppu2.2.0
+torch_memory_saver==0.0.9+v0.1.0.ppu2.2.0
+tokenspeed-mla==0.1.8
+tokenspeed-triton==3.8.10.post20260920
+xgrammar==0.2.1
+tilelang==0.1.11+v0.1.0.ppu2.2.0
+cuda-python==13.4.1
+cuda-bindings==13.0.0+v0.1.0.ppu2.2.0
+EOF
+ENV PIP_CONSTRAINT=/tmp/verl091-ppu-constraints.txt
+
+# Addendum to Step 1: upgrade TransformerEngine from the base image's 2.5 to 2.16,
+# before any other pip step so later resolution keeps it pinned by the constraints.
+# The index only publishes a ~7KB meta sdist here: its setup.py resolves the matching
+# prebuilt PPU wheel from the artifactory pypi_generic strategy at build time, so no
+# compilation happens. 2.16 imports onnx_export unconditionally in
+# transformer_engine/pytorch/__init__.py, therefore onnx and onnxscript are required
+# runtime deps and --no-deps must NOT be used.
+RUN pip install "transformer_engine==2.16+v0.1.0.ppu2.2.0"
+
+# =====================================================================
+# Step 2: Install pristine verl v0.9.1 (deps in Step 3)
+# =====================================================================
+# Base image already provides key PPU wheels; install verl with --no-deps to keep them.
+# Unlike the vendor fork, verl stays pristine: PPU registration and the SGLang IPC fix
+# come from the external plugin installed in Step 8c, not from patched verl sources.
+RUN git clone --depth 1 --branch "$VERL_VERSION" "$VERL_GIT_URL" "$VERL_SOURCE" \
+    && test "$(git -C "$VERL_SOURCE" rev-parse HEAD)" = "$VERL_COMMIT" \
+    && pip install -e "$VERL_SOURCE" --no-deps
+
+# =====================================================================
+# Step 3: verl dependencies missing from the base image
+# =====================================================================
+# Constraints file prevents transitive upgrades from replacing PPU wheels
+
+RUN pip install datasets==4.0.0 torchdata==0.11.0 scipy==1.15.3 scikit-learn==1.6.1 apex==24.4.1 \
+        cupy==13.6.0+v0.1.0.ppu2.2.0 codetiming==1.4.0 hydra-core==1.3.5 pylatexenc==2.11 \
+        tensordict==0.10.0 wandb==0.28.2 latex2sympy2_extended==1.11.0 \
+        math-verify==0.9.0 mathruler==0.1.0 qwen-vl-utils==0.0.14 \
+        liger-kernel==0.8.2 TransferQueue==0.1.9 peft==0.20.0 \
+        pre-commit==4.6.2
+
+# Trainer validation / logging dependencies
+RUN pip install matplotlib==3.11.2 mlflow==3.15.1 databricks-sdk==0.67.0 \
+        tensorboard==2.19.0
+
+# protoc native binary needed for SGLang gRPC build (Python wrapper fails in PEP 517)
+RUN pip install protoc-wheel-0==30.2
+
+# =====================================================================
+# Step 4: Training framework packages
+# =====================================================================
+# trl uses --no-deps to avoid replacing PPU torch/transformers wheels
+
+RUN pip install transformers==5.9.0 && \
+    pip install trl==0.27.0 --no-deps && \
+    pip install nvidia-modelopt==0.44.0 && \
+    (pip uninstall -y ray || true) && \
+    pip install 'ray[default]==2.55.1'
+
+# veomni deps would overwrite torch ecosystem versions; install body only
+RUN pip install --no-deps veomni==0.1.11
+
+# =====================================================================
+# Step 5: Megatron-LM, Megatron-Bridge, and mbridge (git sources)
+# =====================================================================
+# Replace incomplete base megatron_core with pinned commits.
+# Base image sets PIP_NO_BUILD_ISOLATION=0 which actually disables isolation;
+# unset it in the same RUN so pyproject build dependencies are resolved correctly
+
+RUN unset PIP_NO_BUILD_ISOLATION && \
+    pip install --no-deps git+https://github.com/NVIDIA/Megatron-LM.git@${MEGATRON_COMMIT} && \
+    pip install --no-deps git+https://github.com/NVIDIA-NeMo/Megatron-Bridge.git@${MEGATRON_BRIDGE_COMMIT} && \
+    pip install --no-deps git+https://github.com/ISEEKYAN/mbridge.git@${MBRIDGE_COMMIT}
+
+# New base TransformerEngine keeps the PyTorch frontend lazy; Megatron expects
+# importing transformer_engine to expose the .pytorch attribute eagerly.
+RUN python3 -c "from pathlib import Path; p=Path('/usr/local/lib/python3.12/site-packages/megatron/core/extensions/transformer_engine.py'); s=p.read_text(); n='    import transformer_engine as te\\n'; assert n in s; p.write_text(s.replace(n, n + '    import transformer_engine.pytorch\\n', 1))"
+
+# =====================================================================
+# Step 6: FlashAttention 3 interface fixup
+# =====================================================================
+# Internal PPU wheel installs flash_attn_interface.py at site-packages top level;
+# copy it into the flash_attn_3 package so TransformerEngine and Megatron can import it.
+# TE 2.16 already normalizes the flash-attn local version (PkgVersion(...).public), so
+# the old 2.5-era in-place patch is replaced by an assertion that catches version drift.
+RUN pip install flash-attn-3==2.8.2+v0.2.0.ppu2.2.0 --no-deps && \
+    SP="$(python3 -c 'import site; print(site.getsitepackages()[0])')" && \
+    if [ -f "$SP/flash_attn_interface.py" ] && [ ! -f "$SP/flash_attn_3/flash_attn_interface.py" ]; then \
+        cp "$SP/flash_attn_interface.py" "$SP/flash_attn_3/flash_attn_interface.py"; \
+    fi && \
+    python3 -c "from pathlib import Path; p=Path('/usr/local/lib/python3.12/site-packages/transformer_engine/pytorch/attention/dot_product_attention/backends.py'); s=p.read_text(); a='PkgVersion(PkgVersion(get_pkg_version(\"flash-attn\")).public)'; assert a in s, 'unexpected flash-attn version handling in TE backends.py'; print('TE flash-attn local-version normalization verified')" && \
+    python3 -c "from megatron.core import ModelParallelConfig; import megatron.core.transformer; from megatron.core.package_info import __version__ as v; print(f'megatron-core {v} verified')"
+
+# =====================================================================
+# Step 7: fla SAIL forwarder (PPU fla + flash-linear-attention coexistence)
+# =====================================================================
+# Preserve PPU fla as sail_fla, install standard fla, and lazy-forward SAIL kernels
+RUN pip uninstall -y fla && \
+    pip install "flash-linear-attention==${FLA_VERSION}" "fla-core==${FLA_VERSION}" \
+        -i https://mirrors.aliyun.com/pypi/simple/ --no-deps && \
+    pip install "pla==1.0.0+v0.1.0.ppu2.2.0" \
+        --index-url https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple && \
+    python -c "import importlib.metadata as m; assert m.version('fla-core') == m.version('flash-linear-attention')" && \
+    python -c "import fla.ops.gated_delta_rule; from fla.modules import FusedRMSNormGated, ShortConvolution" && \
+    python -c "from pla.decode import fused_sigmoid_gating_delta_rule_forward_k_last, fused_sigmoid_gating_delta_rule_forward_k_last_packed"
+
+# =====================================================================
+# Step 8: SGLang 0.5.12 PPU packages from Flytiger
+# =====================================================================
+# The base image kernel 0.4.5 targets SGLang 0.5.17 and lacks APIs imported by
+# SGLang 0.5.12. Install the matching PPU 2.2.0 package pair together.
+# SGLang is installed unpatched; the external plugin wraps verl's SGLang weight-sync
+# helpers at runtime to add the per-bucket IPC barrier on the inference TP group and
+# run ipc_collect() after the final bucket.
+RUN pip install --force-reinstall --no-deps \
+        "sglang==${SGLANG_VERSION}" "sglang-kernel==${SGLANG_KERNEL_VERSION}" \
+        --index-url https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple && \
+    python3 -c "import sgl_kernel, sglang; import sglang.srt.entrypoints.engine; assert hasattr(sgl_kernel, 'fp8_blockwise_scaled_mm'); assert hasattr(sgl_kernel, 'moe_fused_gate'); print(f'sglang {sglang.__version__} PPU import verified')"
+
+# =====================================================================
+# Step 8b: Drop the flash-attn-4 distribution shipped by the base image
+# =====================================================================
+# TE 2.16 selects the FA4 code path whenever the flash-attn-4 distribution is
+# importable (get_attention_backend keys off that package version), routing
+# Megatron's default attention_backend=flash into flash_attn.cute CuTe-DSL
+# kernels that cannot be code-generated for PPU (MLIRError in pack_gqa.py).
+# flash-attn-4 owns only flash_attn/cute/* (zero overlap with the 117 files of
+# flash-attn 2.7.4), so removing it makes TE fall back to the PPU-built FA2
+# kernels. Runs after the SGLang install so no earlier pip step pulls it back.
+RUN pip uninstall -y flash-attn-4 && \
+    python3 -c "\
+import pathlib, site; \
+sp = pathlib.Path(site.getsitepackages()[0]); \
+assert not (sp / 'flash_attn' / 'cute').exists(), 'flash_attn/cute still present'; \
+assert not list(sp.glob('flash_attn_4-*.dist-info')), 'flash-attn-4 dist-info still present'; \
+print('flash-attn-4 removed; Megatron flash attention resolves to FA2')"
+
+# =====================================================================
+# Step 8c: Install the external plugin and runtime launcher
+# =====================================================================
+# Build from the plugin repository root; do not bake the model, data, or source
+# checkout into the plugin package.
+COPY pyproject.toml README.md /opt/verl-ppu/plugin/
+COPY verl_hardware_plugin/ /opt/verl-ppu/plugin/verl_hardware_plugin/
+RUN pip install --no-deps -e /opt/verl-ppu/plugin \
+    && test -z "$(git -C "$VERL_SOURCE" status --porcelain -- verl/)"
+
+COPY scripts/accelerators/ppu/run_qwen3_0_6b_grpo.sh /opt/verl-ppu/plugin/scripts/accelerators/ppu/
+ENV PYTHONPATH=/opt/verl-ppu/verl:/opt/verl-ppu/plugin
+WORKDIR /opt/verl-ppu/verl
+
+# =====================================================================
+# Step 9: PPU runtime environment
+# =====================================================================
+# Disable SAIL FLA CUDA path by default (triton fallback is stable on PPU);
+# override at docker run time with SGLANG_SAIL_FLA_CUDA=1 if needed.
+ENV SGLANG_SAIL_FLA_CUDA=0
+
+# =====================================================================
+# Final guard: verify key versions survived every later pip install and that the
+# external PPU plugin is installed and able to wrap the pinned SGLang/v0.9.1 API.
+# =====================================================================
+RUN python3 - <<'PY'
+import importlib.metadata as m
+import pathlib
+import site
+import subprocess
+
+expect = {
+    "verl": "0.9.1",
+    "datasets": "4.0.0",
+    "transformers": "5.9.0",
+    "trl": "0.27.0",
+    "sglang": "0.5.12+v0.2.0.ppu2.2.0",
+    "sglang-kernel": "0.4.2.post2+v0.2.0.ppu2.2.0",
+    "peft": "0.20.0",
+    "ray": "2.55.1",
+    "tensordict": "0.10.0",
+    "hydra-core": "1.3.5",
+    "nvidia-modelopt": "0.44.0",
+    "flash-linear-attention": "0.5.2",
+    "fla-core": "0.5.2",
+    "cupy": "13.6.0+v0.1.0.ppu2.2.0",
+    "flash-attn": "2.7.4.post1+v0.2.0.ppu2.2.0",
+    "flash-attn-3": "2.8.2+v0.2.0.ppu2.2.0",
+    "torch": "2.11.0",
+    "mlflow": "3.15.1",
+    "tensorboard": "2.19.0",
+    "transformer_engine": "2.16",
+}
+for pkg, ver in expect.items():
+    got = m.version(pkg)
+    assert (got if "+" in ver else got.split("+")[0]) == ver, f"FAIL: {pkg} {got} != {ver}"
+
+for pkg in ("apex", "torch", "sglang", "sglang-kernel", "transformer_engine", "megatron-core", "megatron-bridge", "mbridge"):
+    print(f"  {pkg}: {m.version(pkg)}")
+
+# The Megatron stack is pinned by Git commit, not just by release version.
+import json
+from importlib.metadata import distribution
+pinned_vcs = {
+    "megatron-core": "ba7b5ebce12af60627a80985792a1449ce45f46c",
+    "megatron-bridge": "f83545d981f32310d96c3614008a99389d7ccc71",
+    "mbridge": "641a5a01de71080b2200d10e369090e40c9a351c",
+}
+for pkg, commit in pinned_vcs.items():
+    origin = json.loads(distribution(pkg).read_text("direct_url.json") or "{}")
+    assert origin.get("vcs_info", {}).get("commit_id") == commit, f"FAIL: {pkg} is not at pinned commit {commit}"
+
+# Imports used by the pinned training stack.
+from megatron.core import ModelParallelConfig
+from verl.models.mcore.bridge import AutoBridge
+import fla.ops.gated_delta_rule
+from fla.modules import FusedRMSNormGated, ShortConvolution
+from pla.decode import fused_sigmoid_gating_delta_rule_forward_k_last, fused_sigmoid_gating_delta_rule_forward_k_last_packed
+
+# The penalized FA4 path must stay unavailable.
+sp = pathlib.Path(site.getsitepackages()[0])
+assert not (sp / "flash_attn" / "cute").exists(), "FAIL: flash_attn/cute still present (FA4 would be selected)"
+assert not list(sp.glob("flash_attn_4-*.dist-info")), "FAIL: flash-attn-4 dist-info still present"
+
+# The upstream checkout and SGLang helpers must remain unmodified sources of truth.
+head = subprocess.check_output(["git", "-C", "/opt/verl-ppu/verl", "rev-parse", "HEAD"], text=True).strip()
+assert head == "1876b06d0a3e4e71e06230be10af14492ca8a75b", f"FAIL: verl checkout {head}"
+assert not subprocess.check_output(["git", "-C", "/opt/verl-ppu/verl", "status", "--porcelain", "--", "verl/"], text=True), "FAIL: verl source modified"
+
+# Importing the plugin registers PlatformPPU and redirects the stock SGLang adapter.
+from verl.plugin.platform.platform_manager import PlatformRegistry
+from verl_hardware_plugin.accelerators.ppu import platform_ppu
+from verl_hardware_plugin.accelerators.ppu.patches import sglang_ipc_patch
+from verl.workers.rollout.base import _ROLLOUT_REGISTRY
+from verl.workers.rollout.sglang_rollout import sglang_rollout
+
+assert PlatformRegistry.get("ppu") is platform_ppu.PlatformPPU
+assert platform_ppu.is_ppu_runtime(), "FAIL: PPU torch build not detected from distribution metadata"
+assert _ROLLOUT_REGISTRY.get(("sglang", "async")) == f"{sglang_ipc_patch.__name__}.ServerAdapter", (
+    f"FAIL: unexpected SGLang adapter entry {_ROLLOUT_REGISTRY.get(('sglang', 'async'))}"
+)
+
+def has_name(fn, name):
+    return name in getattr(getattr(fn, "__code__", None), "co_names", ())
+
+sglang_ipc_patch.apply(sglang_rollout)
+assert has_name(sglang_rollout.sgl_update_weights, "barrier"), "FAIL: SGLang IPC barrier not installed"
+assert has_name(sglang_rollout.get_named_tensor_buckets, "ipc_collect") or has_name(
+    sglang_rollout.ServerAdapter.update_weights, "ipc_collect"
+), "FAIL: SGLang final ipc_collect not installed"
+
+print("Final guard: verl 0.9.1 PPU sglang plugin image verified OK")
+PY

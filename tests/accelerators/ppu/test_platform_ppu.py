@@ -42,6 +42,26 @@ def test_ppu_availability_requires_runtime_and_device(monkeypatch, runtime, visi
     check.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("torch_version", "metadata_version", "expected"),
+    [
+        ("2.11.0+v0.2.0.ppu2.2.0", "2.11.0+cu130", True),
+        ("2.11.0", "2.11.0+v0.2.0.ppu2.2.0", True),
+        ("2.11.0+cu130", "2.11.0+cu130", False),
+    ],
+)
+def test_ppu_runtime_detection_accepts_official_local_version(monkeypatch, torch_version, metadata_version, expected):
+    """Recognize the SDK 2.2.0 vendor tag in torch.__version__ or distribution metadata."""
+    platform_ppu._torch_distribution_is_ppu.cache_clear()
+    monkeypatch.setattr(torch, "__version__", torch_version)
+    monkeypatch.setattr(torch.version, "sail", None, raising=False)
+    monkeypatch.setattr(platform_ppu, "version", lambda _: metadata_version)
+    try:
+        assert platform_ppu.is_ppu_runtime() is expected
+    finally:
+        platform_ppu._torch_distribution_is_ppu.cache_clear()
+
+
 def test_ppu_uses_cuda_profiling(monkeypatch):
     """Forward profiling and NVTX ranges to torch.cuda without vendor-specific hooks."""
     platform = platform_ppu.PlatformPPU()
