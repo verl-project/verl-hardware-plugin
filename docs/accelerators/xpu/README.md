@@ -104,6 +104,14 @@ The engine reads the configuration layout of whichever TorchTitan is installed (
 dependencies (`spmd_types`, `torch_remat`, `torch_checkpointing`; see its `pyproject.toml`) and targets a torch
 nightly; on torch 2.15 the engine supplies the one pipeline-schedule method main calls that torch 2.15 lacks.
 
+Requirements for the 0.4 engine:
+
+- a verl that has the `verl.utils.distributed` package (verl PR #8978, merged 2026-12-03). With an older verl the engine
+  cannot be imported; the plugin logs a warning with the import error and `model_engine=torchtitan` ends with
+  `Unknown backend: torchtitan`;
+- `dpctl` in the image. Without it Ray does not count Intel GPUs as `GPU` and verl stops with
+  `Total available GPU 0 is less than total desired GPU`.
+
 Settings to use on XPU (for both `actor_rollout_ref.actor.torchtitan` and `actor_rollout_ref.ref.torchtitan`):
 
 | Setting | Why |
