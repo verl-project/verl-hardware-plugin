@@ -13,6 +13,13 @@ import pytest
 from verl_hardware_plugin.accelerators.xpu.patches import fused_logprob_dispatch_patch as patch_mod
 
 
+def _fake_linear_cross_entropy():
+    def forward(ctx, hidden, weight, *args):
+        return hidden, weight, args
+
+    return type("LinearCrossEntropy", (), {"forward": staticmethod(forward)})
+
+
 def _fake_dispatch_module(accepts_xpu=False):
     mod = types.ModuleType(patch_mod._DISPATCH_MODULE)
 
@@ -26,6 +33,7 @@ def _fake_dispatch_module(accepts_xpu=False):
         raise ValueError(f"Unsupported device type: {device_type}")
 
     setattr(mod, patch_mod._DISPATCH_FUNCTION, get_backend_kernels)
+    mod.LinearCrossEntropy = _fake_linear_cross_entropy()
     return mod
 
 
@@ -89,6 +97,26 @@ def test_idempotent(monkeypatch):
     assert getattr(mod, patch_mod._DISPATCH_FUNCTION) is first
 
 
+class _FakeTensor:
+    """An XPU tensor stand-in with a chosen address."""
+
+    def __init__(self, address, element_size=2, device="xpu"):
+        self.device = types.SimpleNamespace(type=device)
+        self.data_ptr, self.element_size, self.clone = lambda: address, lambda: element_size, lambda: "COPY"
+
+
+@pytest.mark.parametrize("accepts_xpu", [False, True])
+def test_only_misaligned_16bit_xpu_inputs_are_copied(monkeypatch, accepts_xpu):
+    mod = _fake_dispatch_module(accepts_xpu)
+    _load(monkeypatch, mod)
+    forward = mod.LinearCrossEntropy.forward
+    aligned, misaligned = _FakeTensor(64), _FakeTensor(66)
+    assert forward(None, aligned, misaligned, "labels", 1.0) == (aligned, "COPY", ("labels", 1.0))
+    assert forward(None, misaligned, aligned) == ("COPY", aligned, ())
+    for untouched in (_FakeTensor(66, device="cuda"), _FakeTensor(66, element_size=1)):
+        assert forward(None, untouched, untouched) == (untouched, untouched, ())
+
+
 def _fake_kernels(libdevice_name):
     kernels = types.ModuleType("fake_lce_cuda")
     kernels.libdevice = types.ModuleType(libdevice_name)
@@ -104,6 +132,7 @@ def _dispatch_module_returning(kernels, accepts_xpu=False):
         raise ValueError(f"Unsupported device type: {device_type}")
 
     setattr(mod, patch_mod._DISPATCH_FUNCTION, get_backend_kernels)
+    mod.LinearCrossEntropy = _fake_linear_cross_entropy()
     return mod
 
 
