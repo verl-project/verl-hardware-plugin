@@ -42,7 +42,7 @@ import os
 import re
 import shutil
 import tempfile
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Any, Callable, Optional
 
 import torch
@@ -475,6 +475,34 @@ def _training_engine_kwargs() -> dict:
     from torchtitan.config import PrecisionConfig
 
     return {"precision": PrecisionConfig()}
+
+
+@contextmanager
+def _optimizer_load_on_older_torch(optimizers):
+    """Let TorchTitan main load optimizer state on a torch without ``torch.optim.preserve_state_dtype_on_load``.
+
+    TorchTitan main wraps the load in that context manager, which torch 2.15 does not have. Without it torch casts each
+    state tensor to its parameter's dtype. That changes nothing while the two dtypes are equal, which is checked here
+    (AdamW creates its moments in the parameter's dtype). Delete when the minimum torch has the function.
+    """
+    if hasattr(torch.optim, "preserve_state_dtype_on_load"):
+        yield
+        return
+    states = ((param, state) for optimizer in optimizers for param, state in optimizer.state.items())
+    for param, state in states:
+        for name, value in state.items():
+            if name == "step" or not torch.is_tensor(value) or not value.is_floating_point():
+                continue
+            if value.dtype != param.dtype:
+                raise RuntimeError(
+                    f"this torch would cast optimizer state {name!r} from {value.dtype} to {param.dtype} on load; "
+                    "it needs torch.optim.preserve_state_dtype_on_load"
+                )
+    torch.optim.preserve_state_dtype_on_load = nullcontext
+    try:
+        yield
+    finally:
+        del torch.optim.preserve_state_dtype_on_load
 
 
 class TorchTitanV04Engine(BaseEngine):
@@ -1095,7 +1123,8 @@ class TorchTitanV04Engine(BaseEngine):
         )
         self.checkpointer.folder = os.path.dirname(local_path)
         match = re.search(r"global_step_(\d+)", local_path)
-        self.checkpointer.load(step=int(match.group(1)) if match else -1)
+        with _optimizer_load_on_older_torch([] if self.optimizer is None else self.optimizer.optimizers):
+            self.checkpointer.load(step=int(match.group(1)) if match else -1)
         torch.distributed.barrier()
         self.to(
             device="cpu",

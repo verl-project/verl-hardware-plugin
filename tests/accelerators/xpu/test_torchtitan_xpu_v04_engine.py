@@ -614,6 +614,7 @@ def _shard_export_worker(rank, world, init_file, out_queue):
         for flavor in ("debugmodel", "debugmodel_moe"):
             torch.manual_seed(0)
             cfg = module.build_model_config(flavor, parallelism=ParallelismConfig(), attn_backend="flex")
+            cfg.layers = cfg.layers[:2]  # every rank gathers all values and indices: 8 MoE layers need > 96 GB
             with torch.device("meta"):
                 model = cfg.build()
             model.to_empty(device="cpu")
@@ -1202,6 +1203,28 @@ def test_metadata_cleanup_noop_only_where_torch_lacks_it(monkeypatch):
     calls = []
     assert getattr(base, name)(object(), lambda: calls.append(1)) is None and not calls
     assert pp_mod.allow_schedule_without_metadata_cleanup() is False  # added once
+
+
+def test_optimizer_load_on_older_torch(monkeypatch):
+    name = "preserve_state_dtype_on_load"
+    param = torch.nn.Parameter(torch.ones(2))
+    optimizer = torch.optim.AdamW([param])
+    param.sum().backward()
+    optimizer.step()
+    monkeypatch.setattr(torch.optim, name, None, raising=False)
+    monkeypatch.delattr(torch.optim, name)  # an older torch, restored after the test
+    with engine_mod._optimizer_load_on_older_torch([optimizer]):
+        with torch.optim.preserve_state_dtype_on_load():
+            pass
+    assert not hasattr(torch.optim, name)  # nothing left behind
+    optimizer.state[param]["exp_avg"] = optimizer.state[param]["exp_avg"].to(torch.bfloat16)
+    with pytest.raises(RuntimeError, match="exp_avg"):
+        with engine_mod._optimizer_load_on_older_torch([optimizer]):
+            pass
+    marker = object()
+    monkeypatch.setattr(torch.optim, name, marker, raising=False)
+    with engine_mod._optimizer_load_on_older_torch([optimizer]):  # a newer torch: left alone
+        assert torch.optim.preserve_state_dtype_on_load is marker
 
 
 def test_pipeline_schedule_forward_only_and_unknown_name(monkeypatch):

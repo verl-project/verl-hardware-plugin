@@ -1,6 +1,6 @@
 # Intel XPU User Guide
 
-Last updated: 12/28/2026.
+Last updated: 12/31/2026.
 
 ## Introduction
 
@@ -104,7 +104,8 @@ Tested on B60 with TorchTitan `v0.4.0` and with TorchTitan `main` at `e57a7673` 
 The engine reads the configuration layout of whichever TorchTitan is installed (main moved the FSDP options into
 `parallelism.storage_sharding` and the dtypes into `PrecisionConfig`). TorchTitan `main` also needs its own
 dependencies (`spmd_types`, `torch_remat`, `torch_checkpointing`; see its `pyproject.toml`) and targets a torch
-nightly; on torch 2.15 the engine supplies the one pipeline-schedule method main calls that torch 2.15 lacks.
+nightly; on torch 2.15 the engine supplies the two functions main calls that torch 2.15 lacks (one for building the
+pipeline schedule, one for resuming from a checkpoint).
 
 Requirements for the 0.4 engine:
 
@@ -177,8 +178,7 @@ is fixed.
 | The tied embedding gradient is summed point-to-point (`VERL_XPU_TORCHTITAN_PP_TIED_SUM`) | a oneCCL all-reduce sometimes left one stage with a wrong sum | oneCCL | the all-reduce is fixed |
 | `CCL_BUFFER_CACHE=0` for expert parallelism | oneCCL's buffer cache grows without bound on uneven all-to-all | oneCCL | the cache is bounded |
 
-MoE rollout also needs the vLLM weight-reload fix (`vllm_moe_reload_patch`, a separate change; see
-PTF1-173 and VLLMZ-4167).
+MoE rollout also needs the vLLM weight-reload fix (`vllm_moe_reload_patch`, a separate change).
 
 ## Docker
 

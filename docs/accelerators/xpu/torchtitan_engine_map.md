@@ -28,8 +28,9 @@ torchtitan_xpu_v04_workarounds.py   one function or class per bug in another pro
 Override points of `TorchTitanV04Engine`: `pipeline_comm_cls`, `_before_build`, `_after_parallelize`,
 `_enable_gradient_division`. All have a working default.
 
-One item in the shared part depends on the torch version, not on the device: `allow_schedule_without_metadata_cleanup`
-adds a method that TorchTitan main calls and torch 2.15 lacks. Delete it when the minimum torch has the method.
+Two items in the shared part depend on the torch version, not on the device: TorchTitan main calls two functions that
+torch 2.15 lacks. `allow_schedule_without_metadata_cleanup` covers building the pipeline schedule and
+`_optimizer_load_on_older_torch` covers resuming from a checkpoint. Delete them when the minimum torch has the functions.
 
 ## Intel only: `engines/torchtitan_xpu_v04.py`
 
