@@ -40,6 +40,7 @@ from verl_hardware_plugin.accelerators.xpu.patches import (
     numa_affinity_patch,
     ray_device_pin_patch,
     reduce_avg_allreduce_patch,
+    shm_weight_copy_patch,
     vtune_worker_launch_patch,
 )
 from verl_hardware_plugin.accelerators.xpu.profilers import register_vtune
@@ -58,6 +59,7 @@ _PATCHES = (
     fused_logprob_patch,
     fused_logprob_dispatch_patch,
     moe_probs_release_patch,
+    shm_weight_copy_patch,
 )
 
 
