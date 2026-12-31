@@ -19,6 +19,9 @@ class _FakeKernel:
         self.configs = [cfg]
         self.cache = {"stale": 1}
 
+    def run(self, *args, **kwargs):
+        return kwargs
+
 
 def _fake_kernels_module():
     mod = types.ModuleType(patch_mod._KERNELS_MODULE)
@@ -88,6 +91,19 @@ def test_patches_loaded_module_on_b60(monkeypatch):
         assert k.configs[0].kwargs["GROUP"] == 16  # untouched keys survive
         assert k.configs[0].num_warps == 16 and k.configs[0].num_stages == 2
         assert k.cache == {}
+
+
+def test_each_tile_size_is_set_only_where_verl_has_it(monkeypatch):
+    """verl moves tile sizes between the autotune config and the call; setting one in both is a TypeError."""
+    pytest.importorskip("triton")
+    _patch_env(monkeypatch)
+    mod = _fake_kernels_module()
+    kernel = getattr(mod, patch_mod._TILED_KERNELS[0])
+    del kernel.configs[0].kwargs["BLOCK_SIZE_K"]
+    _apply_to_loaded(monkeypatch, mod)
+    assert "BLOCK_SIZE_K" not in kernel.configs[0].kwargs
+    assert kernel.run(BLOCK_SIZE_K=64, other=1) == {"BLOCK_SIZE_K": 32, "other": 1}
+    assert kernel.run(other=1) == {"other": 1}
 
 
 def test_b70_gets_the_b60_tile(monkeypatch):

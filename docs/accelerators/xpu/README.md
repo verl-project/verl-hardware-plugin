@@ -72,6 +72,10 @@ on B60. It applies only when all of these hold; otherwise verl's kernels run unc
 
 `VERL_XPU_FUSED_LOGPROB_TILE="BM,BN,BK,num_warps,num_stages"` overrides the tile, for example to try an unlisted device.
 
+verl sets some tile sizes in the kernel's autotune config and passes others in the kernel call, and this changes between
+releases. The patch replaces each size wherever verl has it. `test_fused_logprob_patch_real_kernels.py` runs verl's real
+forward and backward code without a GPU to catch a verl change that the patch does not handle.
+
 verl's dispatcher for this backend (`_get_backend_kernels` in `verl/workers/kernel/linear_cross_entropy/triton/lce_kernel.py`)
 lists only `cuda` and `npu` and raises `Unsupported device type: xpu` otherwise. The patch `fused_logprob_dispatch_patch`
 makes `xpu` use the same kernels as `cuda`. It does nothing if verl already accepts `xpu`; switch it off with

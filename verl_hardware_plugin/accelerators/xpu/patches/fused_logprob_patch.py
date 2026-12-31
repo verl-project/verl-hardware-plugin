@@ -18,6 +18,8 @@ What this patch changes in `verl.workers.kernel.linear_cross_entropy.triton.lce_
   sets it at import time for CUDA;
 - the one hard-coded autotune tile of the two matmul kernels (forward main loop and
   `d_logits_split_N`), which is tuned for NVIDIA and takes 485-707 ms on B60 instead of ~120 ms.
+  verl keeps some tile sizes in the autotune config and passes others in the kernel call, and moves them between
+  the two from release to release; each size is replaced wherever verl has it (see `_use_tile`).
 
 The tile comes from a per-device table. Only devices with a measured tile are touched; any other
 XPU keeps verl's original behaviour. Add a row after measuring a device, do not copy a row.
@@ -105,6 +107,31 @@ def _wait_for_import(name: str) -> None:
         pass
 
 
+def _use_tile(kernel, tile) -> None:
+    """Make an autotuned kernel run with `tile`, wherever verl sets the tile sizes.
+
+    A tile size that is in verl's autotune config is replaced there. One that verl passes in the kernel call
+    is replaced in the call. Setting it in both places makes Triton raise `TypeError: ... got multiple values for
+    keyword argument 'BLOCK_SIZE_K'`; setting only the config would leave verl's NVIDIA value in use.
+    """
+    import triton
+
+    bm, bn, bk, warps, stages = tile
+    sizes = {"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": bn, "BLOCK_SIZE_K": bk}
+    base = dict(kernel.configs[0].kwargs)
+    base.update({k: v for k, v in sizes.items() if k in base})
+    kernel.configs = [triton.Config(base, num_warps=warps, num_stages=stages)]
+    kernel.cache.clear()
+
+    original_run = kernel.run  # what `kernel[grid](...)` calls
+
+    def run(*args, **kwargs):
+        kwargs.update({k: v for k, v in sizes.items() if k in kwargs})
+        return original_run(*args, **kwargs)
+
+    kernel.run = run
+
+
 def _patch_kernels_module(mod, tile) -> None:
     import torch
     import triton
@@ -124,13 +151,8 @@ def _patch_kernels_module(mod, tile) -> None:
         pass
     triton.set_allocator(alloc_fn)
 
-    bm, bn, bk, warps, stages = tile
     for name in _TILED_KERNELS:
-        kernel = getattr(mod, name)
-        base = dict(kernel.configs[0].kwargs)
-        base.update(BLOCK_SIZE_M=bm, BLOCK_SIZE_N=bn, BLOCK_SIZE_K=bk)
-        kernel.configs = [triton.Config(base, num_warps=warps, num_stages=stages)]
-        kernel.cache.clear()
+        _use_tile(getattr(mod, name), tile)
     mod.SUPPORT_CUDA_TMA = hasattr(tl, "make_tensor_descriptor")
     logger.info("fused_logprob_patch: tensor-descriptor path on, tile %s", tile)
 
