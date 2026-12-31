@@ -15,6 +15,7 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, Place
 from verl.single_controller.ray.base import RayResourcePool
 from verl.workers.rollout.replica import RolloutMode
 
+from ..profilers import install_rollout_profiler, rollout_profiler_config, wants_neuron
 from ..runtime import CoreLease
 from .adapter_merge import adapter_bases
 
@@ -30,6 +31,9 @@ vLLMReplica: TypeAlias = vllm_async_server.vLLMReplica
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+install_rollout_profiler(vllm_async_server)
 
 
 def serving_environment():
@@ -188,6 +192,14 @@ class NeuronVLLMHttpServer(vLLMHttpServer):
 
     def _preprocess_engine_kwargs(self, engine_kwargs):
         super()._preprocess_engine_kwargs(engine_kwargs)
+        controller = getattr(self, "profiler_controller", None)
+        contents = getattr(getattr(controller, "tool_config", None), "contents", None)
+        if controller is not None and wants_neuron(contents) and self._should_profile():
+            from verl.utils.profiler.config import rollout_trace_dir
+
+            engine_kwargs.setdefault("additional_config", {})["neuron_profiler"] = rollout_profiler_config(
+                controller.tool_config, rollout_trace_dir(controller.config, self.replica_rank)
+            )
         visible = os.environ.pop("NEURON_RT_VISIBLE_CORES", None)
         if visible:
             os.environ["NEURON_VISIBLE_DEVICES"] = visible

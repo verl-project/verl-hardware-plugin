@@ -324,3 +324,23 @@ def test_host_sampling_option_check_refuses_a_changed_validate_request(neuron_vl
     with pytest.raises(RuntimeError, match="Incompatible native vLLM hook validate_request"):
         neuron_vllm.reject_unsupported_sampling_options(Platform)
     assert Platform.validate_request == original
+
+
+@pytest.mark.parametrize("contents, profiled", [(["neuron"], True), (["neuron"], False), (["cpu"], True)])
+def test_profiled_replica_selects_the_nrt_profiler(monkeypatch, neuron_vllm, contents, profiled):
+    from verl.workers.config.rollout import RolloutConfig
+
+    monkeypatch.delenv("NEURON_RT_VISIBLE_CORES", raising=False)
+    instance = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
+    instance.config = RolloutConfig(name="vllm")
+    instance.replica_rank = 2
+    instance.profiler_controller = SimpleNamespace(
+        tool_config=SimpleNamespace(contents=contents), config=SimpleNamespace(save_path="/profile")
+    )
+    instance._should_profile = lambda: profiled
+    kwargs = {}
+    instance._preprocess_engine_kwargs(kwargs)
+    expected = {"activities": ["system_profile"], "output_dir": "/profile/agent_loop_rollout_replica_2"}
+    if not profiled or contents != ["neuron"]:
+        expected = None
+    assert kwargs["additional_config"].get("neuron_profiler") == expected
