@@ -1,2 +1,68 @@
 # These users will be automatically requested for review on all PRs.
+# Later rules take precedence over earlier ones.
 * @heavyrain-lzy @physics31415926
+
+# Google TPU
+/verl_hardware_plugin/accelerators/tpu/ @jialei777 @wuxibin89
+/docs/accelerators/tpu/ @jialei777 @wuxibin89
+/scripts/accelerators/tpu/ @jialei777 @wuxibin89
+/tests/accelerators/tpu/ @jialei777 @wuxibin89
+
+# AWS Trainium (Neuron)
+/verl_hardware_plugin/accelerators/neuron/ @czkkkkkk @wuxibin89
+/docs/accelerators/neuron/ @czkkkkkk @wuxibin89
+/scripts/accelerators/neuron/ @czkkkkkk @wuxibin89
+/tests/accelerators/neuron/ @czkkkkkk @wuxibin89
+/compat/neuron.json @czkkkkkk @wuxibin89
+
+# Intel XPU
+/verl_hardware_plugin/accelerators/xpu/ @kahlun @wuxibin89
+/docs/accelerators/xpu/ @kahlun @wuxibin89
+/scripts/accelerators/xpu/ @kahlun @wuxibin89
+/tests/accelerators/xpu/ @kahlun @wuxibin89
+
+# AMD ROCm
+/verl_hardware_plugin/accelerators/rocm/ @wuxibin89
+/docs/accelerators/rocm/ @wuxibin89
+/scripts/accelerators/rocm/ @wuxibin89
+/tests/accelerators/rocm/ @wuxibin89
+
+# Enflame GCU
+/verl_hardware_plugin/accelerators/enflame/ @heavyrain-lzy @physics31415926
+/docs/accelerators/enflame/ @heavyrain-lzy @physics31415926
+/scripts/accelerators/enflame/ @heavyrain-lzy @physics31415926
+/tests/accelerators/enflame/ @heavyrain-lzy @physics31415926
+
+# Iluvatar
+/verl_hardware_plugin/accelerators/iluvatar/ @heavyrain-lzy @physics31415926
+/docs/accelerators/iluvatar/ @heavyrain-lzy @physics31415926
+/scripts/accelerators/iluvatar/ @heavyrain-lzy @physics31415926
+/tests/accelerators/iluvatar/ @heavyrain-lzy @physics31415926
+
+# MetaX
+/verl_hardware_plugin/accelerators/metax/ @heavyrain-lzy @physics31415926
+/docs/accelerators/metax/ @heavyrain-lzy @physics31415926
+/scripts/accelerators/metax/ @heavyrain-lzy @physics31415926
+/tests/accelerators/metax/ @heavyrain-lzy @physics31415926
+
+# Cambricon MLU
+/verl_hardware_plugin/accelerators/mlu/ @heavyrain-lzy @physics31415926
+/docs/accelerators/mlu/ @heavyrain-lzy @physics31415926
+/scripts/accelerators/mlu/ @heavyrain-lzy @physics31415926
+/tests/accelerators/mlu/ @heavyrain-lzy @physics31415926
+
+# Moore Threads MUSA
+/verl_hardware_plugin/accelerators/musa/ @heavyrain-lzy @physics31415926
+/docs/accelerators/musa/ @heavyrain-lzy @physics31415926
+/scripts/accelerators/musa/ @heavyrain-lzy @physics31415926
+/tests/accelerators/musa/ @heavyrain-lzy @physics31415926
+
+# Biren SUPA
+/verl_hardware_plugin/accelerators/supa/ @heavyrain-lzy @physics31415926
+/docs/accelerators/supa/ @heavyrain-lzy @physics31415926
+/scripts/accelerators/supa/ @heavyrain-lzy @physics31415926
+/tests/accelerators/supa/ @heavyrain-lzy @physics31415926
+
+# FlagOS integration
+/verl_hardware_plugin/integrations/flagos/ @heavyrain-lzy @physics31415926
+/docs/integrations/flagos/ @heavyrain-lzy @physics31415926
