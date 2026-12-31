@@ -7,12 +7,12 @@ Everything here exists only because of a problem outside this plugin; each funct
 The verl to TorchTitan glue is in ``torchtitan_xpu_v04`` and the pipeline-parallel workarounds are in
 ``torchtitan_xpu_v04_pp``. See ``docs/accelerators/xpu/torchtitan_engine_map.md`` for the full map.
 
-| Function                                  | Bug                                          | Owner         | Delete when                  |
-|-------------------------------------------|----------------------------------------------|---------------|------------------------------|
-| ``_force_sum_reduction_on_all_fsdp_modules`` | oneCCL aborts on ``ReduceOp.AVG``          | oneCCL        | oneCCL supports AVG          |
-| ``_single_divide_on_singleton_groups``    | FSDP2 divides a one-rank group twice (SUM)   | PyTorch FSDP2 | torch has pytorch#203693     |
-| ``_register_qkv_dtype_hooks``             | q/k dtype differs from v in flex attention   | not investigated | not investigated          |
-| ``_maybe_disable_flex_autotune``          | max-autotune makes the first step very slow  | not investigated | not investigated          |
+- ``_force_sum_reduction_on_all_fsdp_modules``: oneCCL aborts on ``ReduceOp.AVG``. Delete when oneCCL supports AVG.
+- ``_single_divide_on_singleton_groups``: FSDP2 divides a one-rank group's gradient twice when SUM is forced. Delete
+  when torch has pytorch#203693.
+- ``_register_qkv_dtype_hooks``: casts q/k to v's dtype for flex attention. Needed by the 0.3 engine (autocast leaves
+  Qwen3 q/k in fp32); with TorchTitan main q/k/v already arrive in bf16, so here it is only a safeguard.
+- ``_maybe_disable_flex_autotune``: max-autotune makes the first step take many minutes. Cause not investigated.
 """
 
 import logging

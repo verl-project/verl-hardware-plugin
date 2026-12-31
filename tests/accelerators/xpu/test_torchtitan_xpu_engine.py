@@ -11,7 +11,6 @@ pytest.importorskip("verl")
 
 from verl.workers.engine.base import EngineRegistry  # noqa: E402
 from verl.workers.engine.torchtitan.transformer_impl import TorchTitanEngineWithLMHead  # noqa: E402
-
 from verl_hardware_plugin.accelerators.xpu.engines import torchtitan_xpu  # noqa: E402
 
 
