@@ -1,7 +1,7 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 # Licensed under the Apache License, Version 2.0.
 
-"""LoRA for the TorchTitan >= 0.4 XPU engine, built on TorchTitan's own ``LoRATransform``.
+"""LoRA for the TorchTitan >= 0.4 engine, built on TorchTitan's own ``LoRATransform``.
 
 TorchTitan rewrites the targeted projection configs into LoRA projections (``lora_a`` [r, in], ``lora_b`` [out, r],
 output ``base + alpha / r * B(A(x))``) and freezes every other parameter, so its optimizer only sees the adapters.

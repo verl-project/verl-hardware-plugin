@@ -17,7 +17,9 @@ verl_hardware_plugin/accelerators/xpu/
 ├── engines/fsdp_xpu.py              # FSDP/FSDP2 actor + critic engines
 ├── engines/megatron_xpu.py          # Megatron engine registration (Work in Progress — not yet validated end-to-end)
 ├── engines/torchtitan_xpu.py        # TorchTitan 0.3.x engine
-├── engines/torchtitan_xpu_v04.py    # TorchTitan >= 0.4 engine (+ _lora.py, _pp.py helpers)
+├── engines/torchtitan_v04/          # TorchTitan >= 0.4 engine, shared part: names no device (engine, pipeline, lora)
+├── engines/torchtitan_xpu_v04.py    # ... its XPU layer: registration and hooks
+├── engines/torchtitan_xpu_v04_workarounds.py  # ... workarounds for oneCCL / PyTorch bugs, each with "delete when"
 ├── patches/reduce_avg_allreduce_patch.py  # xccl ReduceOp.AVG workaround
 ├── patches/ray_device_pin_patch.py        # pins each Ray worker to its assigned device (otherwise every rank lands on xpu:0)
 ├── patches/fused_logprob_patch.py         # switches verl's fused Triton log-prob kernels to the tensor-descriptor path (Triton >= 3.9)
@@ -126,30 +128,40 @@ Parallel layouts: `data_parallel_shard_size` (FSDP2), `tensor_parallel_size`, `c
 `LoRATransform`). Pipeline parallelism combines with FSDP2, tensor parallelism and expert parallelism (tested
 PP2×TP2 and PP2×EP2 on 4 cards); TP=8 was tested on 8 cards.
 
-Engine-specific environment variables:
+Engine-specific environment variables (`VERL_XPU_*` exist only in the XPU layer, `VERL_TORCHTITAN_*` in the shared engine):
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `VERL_XPU_TORCHTITAN_FLEX_AUTOTUNE` | `1` | `0` compiles the flex kernel without max-autotune |
-| `VERL_XPU_TORCHTITAN_PP_SCHEDULE` | `1f1b` | `gpipe` runs all forwards before all backwards; it keeps every micro-batch's activations and needs far more memory |
+| `VERL_TORCHTITAN_PP_SCHEDULE` | `1f1b` | `gpipe` runs all forwards before all backwards; it keeps every micro-batch's activations and needs far more memory |
 | `VERL_XPU_TORCHTITAN_PP_STAGING` | `1` | stage send/recv through persistent buffers; `0` sends fresh tensors, which makes oneCCL's IPC imports grow device memory every step |
 | `VERL_XPU_TORCHTITAN_PP_TIED_SUM` | `p2p` | how the first and last stage add their tied embedding gradients; `allreduce` uses a oneCCL all-reduce, which sometimes left one stage with a wrong sum |
-| `VERL_XPU_TORCHTITAN_PP_TIED_CHECK` | `1` | after every tied-gradient sum and optimizer step, compare the two stages' copies (three norms) and warn if they differ; `0` turns it off |
-| `VERL_XPU_TORCHTITAN_CP_LOAD_BALANCER` | contiguous | `headtail` or `ptrr` picks a TorchTitan context-parallel load balancer |
-| `VERL_XPU_TORCHTITAN_MEMLOG` | off | `1` prints per-phase device memory, including memory outside PyTorch's allocator |
+| `VERL_TORCHTITAN_PP_TIED_CHECK` | `1` | after every tied-gradient sum and optimizer step, compare the two stages' copies (three norms) and warn if they differ; `0` turns it off |
+| `VERL_TORCHTITAN_CP_LOAD_BALANCER` | contiguous | `headtail` or `ptrr` picks a TorchTitan context-parallel load balancer |
+| `VERL_TORCHTITAN_MEMLOG` | off | `1` prints per-phase device memory, including memory outside PyTorch's allocator |
 
-### What the engine adds for verl
+### What is reusable and what is Intel only
 
-verl's stock `torchtitan` engine imports modules TorchTitan 0.4 removed, so it cannot start on XPU. This engine lets
-`model_engine=torchtitan` run TorchTitan's parallelism (FSDP2, TP, CP, PP, EP) for the actor and the
-reference model on Intel GPUs, with verl keeping its own micro-batch loop, loss and weight sync to the rollout. Most
-of the code is not Intel specific: building the model from a Hugging Face config, packed-sequence micro-batches,
-sliced log-probs, sharded and delta weight export, LoRA, and a pipeline schedule that copes with micro-batches whose
-length changes every step.
+verl's stock `torchtitan` engine imports modules TorchTitan 0.4 removed, so it cannot start with TorchTitan 0.4 on any
+device. The code that fixes this is device neutral and kept apart from the Intel code:
+
+| Part | Where | Lines (about) |
+|------|-------|-------|
+| Shared engine: verl on TorchTitan's `TrainingEngine` with FSDP2, TP, CP, PP, EP, LoRA and weight export | `engines/torchtitan_v04/` | 1,860 |
+| XPU layer: registration and three hooks | `engines/torchtitan_xpu_v04.py` | 50 |
+| Workarounds for oneCCL and PyTorch bugs | `engines/torchtitan_xpu_v04_workarounds.py` | 220 |
+
+The shared part never imports the other two, and a unit test checks that it names no accelerator. Another device needs a
+subclass and a registration; `torchtitan_v04/register_cuda.py` does that for NVIDIA GPUs and is opt-in:
+
+```bash
+export VERL_USE_EXTERNAL_MODULES=verl_hardware_plugin.accelerators.xpu.engines.torchtitan_v04.register_cuda
+python -m verl.trainer.main_ppo model_engine=torchtitan ...
+```
+
+See [torchtitan_engine_map.md](./torchtitan_engine_map.md) for what each file does.
 
 ### Workarounds, and what makes each one go away
-
-The full per-function map (generic, Intel setup, workaround) is in [torchtitan_engine_map.md](./torchtitan_engine_map.md).
 
 The engine also carries workarounds for bugs in other projects. Each one is small and can be deleted once its cause
 is fixed.
@@ -162,7 +174,6 @@ is fixed.
 | `VERL_XPU_TORCHTITAN_FLEX_AUTOTUNE=0` | the flex kernel compiles with max-autotune and the first step takes many minutes | not investigated | not investigated |
 | `attn_type=flex` instead of `varlen` | no XPU varlen kernel in torch 2.15 | PyTorch XPU | torch 2.17 nightly has it (varlen then works) |
 | Pipeline stages send and receive through persistent buffers (`VERL_XPU_TORCHTITAN_PP_STAGING`) | fresh tensors make oneCCL IPC imports grow device memory every step | oneCCL | the IPC cache growth is fixed |
-| Pipeline stages receive the oldest gradient before sending the next activation | blocking XCCL send/recv deadlocks the textbook 1F1B order | XCCL point-to-point semantics | send/recv no longer blocks |
 | The tied embedding gradient is summed point-to-point (`VERL_XPU_TORCHTITAN_PP_TIED_SUM`) | a oneCCL all-reduce sometimes left one stage with a wrong sum | oneCCL | the all-reduce is fixed |
 | `CCL_BUFFER_CACHE=0` for expert parallelism | oneCCL's buffer cache grows without bound on uneven all-to-all | oneCCL | the cache is bounded |
 

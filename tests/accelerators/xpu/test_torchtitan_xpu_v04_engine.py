@@ -1,12 +1,13 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 # Licensed under the Apache License, Version 2.0.
 
-"""The XPU engine for TorchTitan 0.4 (TrainingEngine API): registration and the pieces that do not need a device."""
+"""The shared TorchTitan >= 0.4 engine and its XPU layer: registration and the pieces that do not need a device."""
 
 import dataclasses
 import functools
 import importlib
 import os
+import sys
 import tempfile
 from types import SimpleNamespace
 
@@ -19,14 +20,67 @@ pytest.importorskip("verl")
 from torchtitan.config.parallelism import ParallelismConfig  # noqa: E402
 
 from verl.workers.engine.base import EngineRegistry  # noqa: E402
-from verl_hardware_plugin.accelerators.xpu.engines import torchtitan_xpu_v04 as engine_mod  # noqa: E402
+from verl_hardware_plugin.accelerators.xpu.engines import torchtitan_xpu_v04 as xpu_mod  # noqa: E402
+from verl_hardware_plugin.accelerators.xpu.engines import torchtitan_xpu_v04_workarounds as workarounds  # noqa: E402
+from verl_hardware_plugin.accelerators.xpu.engines.torchtitan_v04 import engine as engine_mod  # noqa: E402
 
 
 def test_registered_for_xpu_intel(monkeypatch):
     monkeypatch.setenv("VERL_ENGINE_DEVICE", "xpu")
     monkeypatch.setenv("VERL_ENGINE_VENDOR", "intel")
     cls = EngineRegistry.get_engine_cls("language_model", "torchtitan")
-    assert cls is engine_mod.TorchTitanXPUV04EngineWithLMHead
+    assert cls is xpu_mod.TorchTitanXPUV04EngineWithLMHead
+
+
+def test_shared_engine_is_device_neutral():
+    """The reusable package names no accelerator (``register_cuda`` aside) and imports nothing from the XPU layer."""
+    import re
+    from pathlib import Path
+
+    package = Path(engine_mod.__file__).parent
+    for path in package.glob("*.py"):
+        if path.name in ("__init__.py", "register_cuda.py"):
+            continue
+        found = re.findall(r"(?i)xpu|xccl|oneccl|intel|torch\.cuda", path.read_text())
+        assert not found, (path.name, found)
+
+
+def test_register_cuda_adds_the_shared_engine_unchanged(monkeypatch):
+    monkeypatch.setattr(EngineRegistry, "_engines", {})
+    name = "verl_hardware_plugin.accelerators.xpu.engines.torchtitan_v04.register_cuda"
+    sys.modules.pop(name, None)
+    cuda_mod = importlib.import_module(name)
+    cls = cuda_mod.TorchTitanCUDAV04EngineWithLMHead
+    assert issubclass(cls, engine_mod.TorchTitanV04Engine)
+    assert not issubclass(cls, xpu_mod.TorchTitanXPUV04EngineWithLMHead)
+    assert {k for k in vars(cls) if not k.startswith("__")} == set()  # no override
+    assert cls.pipeline_comm_cls is pp_mod.PipelineComm
+
+
+def test_xpu_layer_calls_every_workaround(monkeypatch):
+    calls = []
+    for name in (
+        "disable_per_edge_p2p",
+        "maybe_disable_flex_autotune",
+        "force_sum_reduction_on_all_fsdp_modules",
+        "register_qkv_dtype_hooks",
+        "single_divide_on_all_fsdp_modules",
+    ):
+        monkeypatch.setattr(workarounds, name, lambda *a, _name=name: calls.append(_name) or 0)
+    engine = object.__new__(xpu_mod.TorchTitanXPUV04EngineWithLMHead)
+    engine.engine_config = SimpleNamespace(
+        attn_type="flex", pipeline_parallel_size=2, data_parallel_shard_size=2, data_parallel_replicate_size=1
+    )
+    engine._before_build()
+    assert calls == ["disable_per_edge_p2p", "maybe_disable_flex_autotune"]
+    engine._after_parallelize([])
+    engine._enable_gradient_division([])
+    assert calls[2:] == [
+        "force_sum_reduction_on_all_fsdp_modules",
+        "register_qkv_dtype_hooks",
+        "single_divide_on_all_fsdp_modules",
+    ]
+    assert engine.pipeline_comm_cls is workarounds.XPUPipelineComm
 
 
 def test_derive_model_from_hf_config():
@@ -50,7 +104,7 @@ def _pad_size(length, *, cp=1, tp=1, bucket=None):
         engine_config=SimpleNamespace(pad_to_length=bucket is not None, pad_to_length_bucket=bucket),
         parallelism_context=SimpleNamespace(cp_enabled=cp > 1, cp=cp, sp_enabled=tp > 1, tp=tp),
     )
-    return engine_mod.TorchTitanXPUV04Engine._get_packed_pad_size(fake, length)
+    return engine_mod.TorchTitanV04Engine._get_packed_pad_size(fake, length)
 
 
 def test_pad_size_is_zero_without_parallelism():
@@ -217,7 +271,7 @@ def test_eval_reshard_covers_nested_fsdp_modules(monkeypatch):
 def test_position_beyond_rope_cache_is_rejected():
     from tensordict import TensorDict
 
-    engine = object.__new__(engine_mod.TorchTitanXPUV04Engine)
+    engine = object.__new__(engine_mod.TorchTitanV04Engine)
     engine._seq_len = 4
     ids = torch.nested.nested_tensor([torch.arange(6)], layout=torch.jagged)
     batch = TensorDict({"input_ids": ids, "position_ids": ids}, batch_size=[1])
@@ -288,7 +342,7 @@ def test_moe_aux_loss_is_disabled():
 
 def test_prune_keeps_only_the_newest_checkpoints(tmp_path, monkeypatch):
     monkeypatch.setattr(torch.distributed, "get_rank", lambda *a, **k: 0)
-    engine = object.__new__(engine_mod.TorchTitanXPUV04Engine)
+    engine = object.__new__(engine_mod.TorchTitanV04Engine)
     engine._saved_checkpoints = []
     paths = [tmp_path / f"global_step_{i}" / f"step-{i}" for i in (1, 2, 3)]
     for path in paths:
@@ -298,7 +352,7 @@ def test_prune_keeps_only_the_newest_checkpoints(tmp_path, monkeypatch):
 
 
 def test_save_raises_when_nothing_was_written():
-    engine = object.__new__(engine_mod.TorchTitanXPUV04Engine)
+    engine = object.__new__(engine_mod.TorchTitanV04Engine)
     engine._is_offload_param = engine._is_offload_optimizer = False
     engine.to = lambda **kwargs: None
     engine.checkpointer = SimpleNamespace(folder=None, save=lambda curr_step: False)
@@ -426,15 +480,15 @@ def test_config_the_builders_cannot_express_is_rejected(sizes, reason):
 
 @pytest.mark.parametrize("name", [None, "headtail", "ptrr"])
 def test_cp_load_balancer_env(monkeypatch, name):
-    monkeypatch.delenv("VERL_XPU_TORCHTITAN_CP_LOAD_BALANCER", raising=False)
+    monkeypatch.delenv("VERL_TORCHTITAN_CP_LOAD_BALANCER", raising=False)
     if name:
-        monkeypatch.setenv("VERL_XPU_TORCHTITAN_CP_LOAD_BALANCER", name)
+        monkeypatch.setenv("VERL_TORCHTITAN_CP_LOAD_BALANCER", name)
     config = engine_mod._cp_load_balancer_config()
     assert (config is None) if name is None else (config is not None)
 
 
 def test_cp_load_balancer_env_rejects_unknown_name(monkeypatch):
-    monkeypatch.setenv("VERL_XPU_TORCHTITAN_CP_LOAD_BALANCER", "round_robin")
+    monkeypatch.setenv("VERL_TORCHTITAN_CP_LOAD_BALANCER", "round_robin")
     with pytest.raises(ValueError, match="expected one of"):
         engine_mod._cp_load_balancer_config()
 
@@ -490,7 +544,7 @@ def _cp_worker(rank, world, init_file, out_queue):
         length = 512
         parallelism = ParallelismConfig()
         cfg = module.build_model_config("debugmodel", parallelism=parallelism, seq_len=length, attn_backend="flex")
-        cfg = engine_mod.TorchTitanXPUV04Engine._apply_context_parallel(cfg)
+        cfg = engine_mod.TorchTitanV04Engine._apply_context_parallel(cfg)
         parallelism.context_parallel_degree = world
         context = pc_module.ParallelismContext(
             dp_replicate=1, dp_shard=1, cp=world, tp=1, pp=1, ep=1, world_size=world, enable_sequence_parallel=False
@@ -503,9 +557,9 @@ def _cp_worker(rank, world, init_file, out_queue):
         positions = torch.cat([torch.arange(n) for n in lengths])
         results = {}
         for name in ("headtail", "ptrr"):
-            os.environ["VERL_XPU_TORCHTITAN_CP_LOAD_BALANCER"] = name
+            os.environ["VERL_TORCHTITAN_CP_LOAD_BALANCER"] = name
             parallelism.context_parallel_load_balancer = engine_mod._cp_load_balancer_config()
-            engine = object.__new__(engine_mod.TorchTitanXPUV04Engine)
+            engine = object.__new__(engine_mod.TorchTitanV04Engine)
             engine._seq_len = length
             engine.engine_config = SimpleNamespace(pad_to_length=False, pad_to_length_bucket=None)
             engine.parallelism_context = context
@@ -575,7 +629,7 @@ def _shard_export_worker(rank, world, init_file, out_queue):
                 fully_shard(layer, mesh=mesh, shard_placement_fn=linear_param_shard_placements(layer).get)
             fully_shard(model, mesh=mesh)
 
-            engine = object.__new__(engine_mod.TorchTitanXPUV04Engine)
+            engine = object.__new__(engine_mod.TorchTitanV04Engine)
             adapter = type(model).state_dict_adapter_cls(cfg, None)
             engine.engine = SimpleNamespace(state_dict_adapter=adapter, model_parts=[model])
             engine._is_offload_param = False
@@ -673,7 +727,7 @@ def _tp_export_worker(rank, world, init_file, out_queue):
                 full = torch.randn(p.shape, dtype=p.dtype) * 0.02
                 p.to_local().copy_(distribute_tensor(full, p.device_mesh, p.placements, src_data_rank=None).to_local())
 
-        engine = object.__new__(engine_mod.TorchTitanXPUV04Engine)
+        engine = object.__new__(engine_mod.TorchTitanV04Engine)
         adapter = type(model).state_dict_adapter_cls(cfg, None)
         engine.engine = SimpleNamespace(state_dict_adapter=adapter, model_parts=[model])
         engine._is_offload_param = False
@@ -706,7 +760,7 @@ def test_shard_export_under_tensor_parallel_uses_only_plain_shards(world):
 
 
 # ---- LoRA ----------------------------------------------------------------------------------------------------
-from verl_hardware_plugin.accelerators.xpu.engines import torchtitan_xpu_v04_lora as lora_mod  # noqa: E402
+from verl_hardware_plugin.accelerators.xpu.engines.torchtitan_v04 import lora as lora_mod  # noqa: E402
 
 
 def _lora_model_config(**kw):
@@ -837,7 +891,7 @@ def _lora_export_worker(rank, world, init_file, out_queue):
                     distribute_tensor(full[name], p.device_mesh, p.placements, src_data_rank=None).to_local()
                 )
 
-        engine = object.__new__(engine_mod.TorchTitanXPUV04Engine)
+        engine = object.__new__(engine_mod.TorchTitanV04Engine)
         adapter = type(model).state_dict_adapter_cls(cfg, None)
         engine.engine = SimpleNamespace(state_dict_adapter=adapter, model_parts=[model])
         engine._is_offload_param = False
@@ -917,7 +971,7 @@ def test_lora_export_merged_base_and_adapter(world):
 
 # ---- pipeline parallelism
 
-from verl_hardware_plugin.accelerators.xpu.engines import torchtitan_xpu_v04_pp as pp_mod  # noqa: E402
+from verl_hardware_plugin.accelerators.xpu.engines.torchtitan_v04 import pipeline as pp_mod  # noqa: E402
 
 
 class _FakeAdapter:
@@ -938,7 +992,7 @@ def test_tied_last_stage_adapter_names_the_head_as_the_embedding():
     assert adapter.other == "kept"
 
 
-def _pp_comm_worker(rank, world, init_file, out_queue):
+def _pp_comm_worker(rank, world, init_file, out_queue, xpu=False):
     """dp=2 x pp=2 on gloo: shape-carrying send/recv both ways, stage-ordered stream, tied grad sums."""
     import torch.distributed as dist
     from torch.distributed.device_mesh import init_device_mesh
@@ -947,7 +1001,8 @@ def _pp_comm_worker(rank, world, init_file, out_queue):
     dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world)
     try:
         mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("dp", "pp"))
-        pp = pp_mod.PipelineComm(mesh["pp"], torch.device("cpu"))
+        comm_cls = workarounds.XPUPipelineComm if xpu else pp_mod.PipelineComm
+        pp = comm_cls(mesh["pp"], torch.device("cpu"))
         out = {"first": pp.is_first, "last": pp.is_last, "ranks": pp.ranks}
 
         # forward: first -> last with a length only the sender knows; then the gradient back
@@ -960,17 +1015,20 @@ def _pp_comm_worker(rank, world, init_file, out_queue):
             out["got"] = (tuple(got.shape), got.dtype)
             pp.send(torch.full((5, 1, 2), 2.0), forward=False)
 
-        # two more messages each way, of other lengths and dtypes: one staging buffer per direction, and every
-        # received tensor is its own (not a view of the reused buffer)
+        # two more messages each way, of other lengths and dtypes: every received tensor is its
+        # own; the XPU class keeps one staging buffer per direction and does not hand out views of it
         if pp.is_first:
             ptrs = []
             for k in (5, 3):
                 pp.send(torch.full((k, 2), float(k)), forward=True)
-                ptrs.append(pp._staging[(True, True)].data_ptr())
-            out["send_buffer_reused"] = ptrs[0] == ptrs[1]
+                if xpu:
+                    ptrs.append(pp._staging[(True, True)].data_ptr())
+            out["send_buffer_reused"] = len(set(ptrs)) == 1 if xpu else True
         else:
             a, b = pp.recv(forward=True), pp.recv(forward=True)
-            out["two"] = (a.tolist(), b.tolist(), a.data_ptr() != pp._staging[(False, True)].data_ptr())
+            out["two"] = (a.tolist(), b.tolist(), a.data_ptr() != b.data_ptr())
+            if xpu:
+                assert a.data_ptr() != pp._staging[(False, True)].data_ptr()
 
         local = iter([(f"s{pp.rank}.a", torch.full((2,), float(pp.rank))), (f"s{pp.rank}.b", torch.tensor([7]))])
         out["stream"] = [(n, t.tolist()) for n, t in pp.stream(local)]
@@ -988,18 +1046,19 @@ def _pp_comm_worker(rank, world, init_file, out_queue):
         out["tied_grad"] = pp_mod.tied_weight(part, pp).grad.unique().tolist()
         out["check"] = (pp_mod.check_tied(part, pp, "gradient"), pp_mod.check_tied(part, pp, "weight"))
 
-        # the swap in several messages (3 floats each, the last one shorter) and through two kept buffers;
-        # a non-contiguous gradient is summed in place too
-        pp._CHUNK = 12
-        mine = torch.arange(7, dtype=torch.float32) * (pp.rank + 1) + 0.25
-        pp.sum_with_peer_stage(mine)
-        out["swap"] = mine.tolist()
-        out["swap_buffers"] = (pp._staging["tied_send"].data_ptr(), pp._staging["tied_recv"].data_ptr())
-        pp.sum_with_peer_stage(torch.zeros(5))
-        out["swap_buffers_kept"] = out["swap_buffers"] == (
-            pp._staging["tied_send"].data_ptr(),
-            pp._staging["tied_recv"].data_ptr(),
-        )
+        if xpu:
+            # the swap in several messages (3 floats each, the last one shorter) and through two kept buffers;
+            # a non-contiguous gradient is summed in place too
+            pp._CHUNK = 12
+            mine = torch.arange(7, dtype=torch.float32) * (pp.rank + 1) + 0.25
+            pp.sum_with_peer_stage(mine)
+            out["swap"] = mine.tolist()
+            out["swap_buffers"] = (pp._staging["tied_send"].data_ptr(), pp._staging["tied_recv"].data_ptr())
+            pp.sum_with_peer_stage(torch.zeros(5))
+            out["swap_buffers_kept"] = out["swap_buffers"] == (
+                pp._staging["tied_send"].data_ptr(),
+                pp._staging["tied_recv"].data_ptr(),
+            )
         strided = torch.nn.Module()
         weight = torch.zeros(2, 3)
         weight.grad = torch.full((3, 2), float(pp.rank + 1)).t()  # not contiguous
@@ -1011,8 +1070,9 @@ def _pp_comm_worker(rank, world, init_file, out_queue):
         dist.destroy_process_group()
 
 
-def test_pipeline_comm_send_recv_stream_and_tied_grads():
-    results = _spawn(_pp_comm_worker, world=4)
+@pytest.mark.parametrize("xpu", [False, True], ids=["shared", "xpu"])
+def test_pipeline_comm_send_recv_stream_and_tied_grads(xpu):
+    results = _spawn(functools.partial(_pp_comm_worker, xpu=xpu), world=4)
     for rank, r in results.items():
         assert r["ranks"] == ([0, 1] if rank < 2 else [2, 3])
         assert r["first"] == (rank % 2 == 0) and r["last"] == (rank % 2 == 1)
@@ -1025,8 +1085,9 @@ def test_pipeline_comm_send_recv_stream_and_tied_grads():
         assert r["stream"] == [("s0.a", [0.0, 0.0]), ("s0.b", [7]), ("s1.a", [1.0, 1.0]), ("s1.b", [7])]
         assert r["tied_grad"] == [4.0]
         assert r["check"] == (True, False)  # summed gradients match; the two random initial weights do not
-        assert r["swap"] == [3.0 * i + 0.5 for i in range(7)]
-        assert r["swap_buffers_kept"]
+        if xpu:
+            assert r["swap"] == [3.0 * i + 0.5 for i in range(7)]
+            assert r["swap_buffers_kept"]
         assert r["strided"] == [3.0]
 
 
@@ -1065,7 +1126,7 @@ def _drive_schedule(size, n, schedule_name, monkeypatch, forward_only=False):
     import queue as _queue
     import threading
 
-    monkeypatch.setenv("VERL_XPU_TORCHTITAN_PP_SCHEDULE", schedule_name)
+    monkeypatch.setenv("VERL_TORCHTITAN_PP_SCHEDULE", schedule_name)
     channels = {}
     for s in range(size - 1):
         for key in ((s, s + 1), (s + 1, s)):
@@ -1146,7 +1207,7 @@ def test_metadata_cleanup_noop_only_where_torch_lacks_it(monkeypatch):
 def test_pipeline_schedule_forward_only_and_unknown_name(monkeypatch):
     logs = _drive_schedule(4, 3, "1f1b", monkeypatch, forward_only=True)
     assert all([k for k, _, _ in log] == ["F"] * 3 for log in logs.values())
-    monkeypatch.setenv("VERL_XPU_TORCHTITAN_PP_SCHEDULE", "zero-bubble")
+    monkeypatch.setenv("VERL_TORCHTITAN_PP_SCHEDULE", "zero-bubble")
     with pytest.raises(ValueError, match="expected one of"):
         pp_mod.schedule()
 
@@ -1171,7 +1232,7 @@ def _singleton_divide_worker(rank, world, init_file, out_queue):
             lin.set_force_sum_reduction_for_comms(True)
             lin.set_gradient_divide_factor(2.0)
             if fix:
-                out["fixed_groups"] = engine_mod._single_divide_on_singleton_groups(lin)
+                out["fixed_groups"] = workarounds.single_divide_on_all_fsdp_modules([lin])
             lin(x).sum().backward()
             out[fix] = (lin.weight.grad.full_tensor() / ref.grad).mean().item()
         out_queue.put((rank, out))

@@ -1,17 +1,17 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 # Licensed under the Apache License, Version 2.0.
 
-"""Pipeline parallelism for the TorchTitan >= 0.4 XPU engine.
+"""Pipeline parallelism for the TorchTitan >= 0.4 engine. Device neutral.
 
 TorchTitan splits the model into one stage per pipeline rank (``model.pipeline``), shards and loads each stage, and
 owns the optimizer over the local stage. Its pipeline schedules are not used: they size their send/receive buffers
 once, for TorchTitan's fixed-length micro-batches, while verl's packed micro-batches change length every time. This
 engine runs its own schedule with blocking point-to-point sends that carry the shape first
-(``VERL_XPU_TORCHTITAN_PP_SCHEDULE``):
+(``VERL_TORCHTITAN_PP_SCHEDULE``):
 
 - ``1f1b`` (default): stage ``s`` of ``P`` runs ``P - s - 1`` warm-up forwards, then alternates one forward and one
   backward, so at most ``P - s`` micro-batches hold activations instead of all of them. The textbook order (send the
-  new activation, then receive the oldest gradient) deadlocks with blocking XCCL send/recv: the next stage is sending
+  new activation, then receive the oldest gradient) deadlocks when send/recv block: the next stage is sending
   that gradient before it receives the activation. Here each stage receives the oldest gradient first, then sends
   the new activation; every link then sees its sends and receives in the same order, so nothing waits on a cycle.
 - ``gpipe``: every micro-batch forward, then every backward. Same gradients, more activation memory.
@@ -43,9 +43,9 @@ _SCHEDULES = ("1f1b", "gpipe")
 
 
 def schedule() -> str:
-    name = os.getenv("VERL_XPU_TORCHTITAN_PP_SCHEDULE", "1f1b").lower()
+    name = os.getenv("VERL_TORCHTITAN_PP_SCHEDULE", "1f1b").lower()
     if name not in _SCHEDULES:
-        raise ValueError(f"VERL_XPU_TORCHTITAN_PP_SCHEDULE={name!r}: expected one of {_SCHEDULES}")
+        raise ValueError(f"VERL_TORCHTITAN_PP_SCHEDULE={name!r}: expected one of {_SCHEDULES}")
     return name
 
 
@@ -102,16 +102,6 @@ def run_schedule(pp: "PipelineComm", n: int, forward, backward, forward_only: bo
         bwd(*item, recv_grad())
 
 
-def disable_per_edge_p2p() -> None:
-    """XCCL cannot split per-edge pipeline groups (TorchTitan #5750 gates this on main)."""
-    try:
-        from torch.distributed.distributed_c10d import _config as dist_config
-    except ImportError:
-        return
-    if getattr(dist_config, "pipeline_per_edge_p2p", False):
-        dist_config.pipeline_per_edge_p2p = False
-
-
 def allow_schedule_without_metadata_cleanup() -> bool:
     """Let TorchTitan main build its pipeline schedule on a torch without ``register_post_metadata_inference_cleanup``.
 
@@ -132,13 +122,9 @@ def allow_schedule_without_metadata_cleanup() -> bool:
 class PipelineComm:
     """This rank's place in its pipeline group and blocking shape-carrying send/recv to the neighbours.
 
-    Every send and receive goes through a staging buffer that this object keeps per direction, so oneCCL only ever
-    sees a few addresses. oneCCL imports a peer's buffer through a Level-Zero IPC handle and caches the import; with a
-    fresh activation tensor on every call, those imports keep memory PyTorch has already freed mapped on the device,
-    outside PyTorch's allocator, until a later allocation (vLLM waking up) fails.
+    A device whose collectives need something else (a kept buffer, another way to add two tensors) subclasses this and
+    overrides ``_send_payload``, ``_recv_payload``, ``_broadcast_payload`` or ``sum_tied``.
     """
-
-    _GROW = 32 << 20  # staging buffers grow in 32 MiB steps, so a slightly longer micro-batch does not reallocate
 
     def __init__(self, pp_mesh, device: torch.device):
         self.group = pp_mesh.get_group()
@@ -149,8 +135,6 @@ class PipelineComm:
         self.is_first = self.rank == 0
         self.is_last = self.rank == self.size - 1
         self._headers: dict[Any, Any] = {}  # (send, forward) -> int64 header buffer
-        self._staging: dict[Any, Any] = {}  # (send, forward) or "stream" -> uint8 payload buffer
-        self._use_staging = os.getenv("VERL_XPU_TORCHTITAN_PP_STAGING", "1") != "0"
 
     def _peer(self, forward: bool) -> int:
         return self.ranks[self.rank + (1 if forward else -1)]
@@ -161,13 +145,6 @@ class PipelineComm:
             self._headers[key] = torch.zeros(2 + _MAX_DIMS, dtype=torch.int64, device=self.device)
         return self._headers[key]
 
-    def _buffer(self, key, nbytes: int) -> torch.Tensor:
-        buf = self._staging.get(key)
-        if buf is None or buf.numel() < nbytes:
-            size = max(self._GROW, -(-nbytes // self._GROW) * self._GROW)
-            buf = self._staging[key] = torch.empty(size, dtype=torch.uint8, device=self.device)
-        return buf[:nbytes]
-
     def send(self, tensor: torch.Tensor, forward: bool) -> None:
         if isinstance(tensor, DTensor):
             raise NotImplementedError("DTensor activations (tensor parallelism) cannot cross a pipeline stage yet")
@@ -177,13 +154,9 @@ class PipelineComm:
         values = [tensor.dim(), _DTYPES.index(tensor.dtype)] + list(tensor.shape) + [0] * (_MAX_DIMS - tensor.dim())
         header = self._header(send=True, forward=forward)
         header.copy_(torch.tensor(values, dtype=torch.int64))
-        payload = tensor
-        if self._use_staging:
-            payload = self._buffer((True, forward), tensor.numel() * tensor.element_size())
-            payload.copy_(tensor.reshape(-1).view(torch.uint8))
         peer = self._peer(forward)
         dist.send(header, dst=peer, group=self.group)
-        dist.send(payload, dst=peer, group=self.group)
+        self._send_payload(tensor, peer, forward)
 
     def recv(self, forward: bool) -> torch.Tensor:
         """Receive from the previous stage (``forward``) or the next one (a gradient), as a tensor of its own."""
@@ -192,47 +165,21 @@ class PipelineComm:
         dist.recv(header, src=peer, group=self.group)
         h = header.tolist()
         tensor = torch.empty(h[2 : 2 + h[0]], dtype=_DTYPES[h[1]], device=self.device)
-        if not self._use_staging:
-            dist.recv(tensor, src=peer, group=self.group)
-            return tensor
-        payload = self._buffer((False, forward), tensor.numel() * tensor.element_size())
-        dist.recv(payload, src=peer, group=self.group)
-        tensor.reshape(-1).view(torch.uint8).copy_(payload)
+        self._recv_payload(tensor, peer, forward)
         return tensor
 
-    _CHUNK = 32 << 20  # the tied-gradient swap moves this many bytes per message
+    def _send_payload(self, tensor: torch.Tensor, peer: int, forward: bool) -> None:
+        dist.send(tensor, dst=peer, group=self.group)
 
-    def sum_with_peer_stage(self, tensor: torch.Tensor) -> None:
-        """In place: add the same-shaped ``tensor`` of the other end of this pipeline (first <-> last stage).
+    def _recv_payload(self, tensor: torch.Tensor, peer: int, forward: bool) -> None:
+        dist.recv(tensor, src=peer, group=self.group)
 
-        The swap goes in chunks through two staging buffers that are kept, like ``send``/``recv`` (gradients are
-        reallocated every step). Each end adds the other's chunk to its own; float addition is commutative, so both
-        ends hold bit-identical sums.
-        """
-        if self.size < 2 or not (self.is_first or self.is_last):
-            raise ValueError("only the first and the last stage of a pipeline of two or more hold the tied weight")
-        peer = self.ranks[-1] if self.is_first else self.ranks[0]
-        flat = tensor.view(-1)
-        step = max(1, self._CHUNK // flat.element_size())
-        nbytes = min(step, flat.numel()) * flat.element_size()
-        out_buf = self._buffer("tied_send", nbytes).view(flat.dtype)
-        in_buf = self._buffer("tied_recv", nbytes).view(flat.dtype)
-        for start in range(0, flat.numel(), step):
-            piece = flat[start : start + step]
-            out, inbound = out_buf[: piece.numel()], in_buf[: piece.numel()]
-            # Blocking point to point: the first stage sends first, the last stage receives first. A send can finish
-            # before the peer has read the buffer, so a stage refills its send buffer only once the peer's next chunk
-            # has arrived (the peer sends it after it received the previous one). The first stage gets that from the
-            # receive that ends each round; the last stage must receive BEFORE refilling.
-            if self.is_first:
-                out.copy_(piece)
-                dist.send(out, dst=peer, group=self.group)
-                dist.recv(inbound, src=peer, group=self.group)
-            else:
-                dist.recv(inbound, src=peer, group=self.group)
-                out.copy_(piece)
-                dist.send(out, dst=peer, group=self.group)
-            piece.add_(inbound)
+    def _broadcast_payload(self, tensor: torch.Tensor, src: int) -> None:
+        dist.broadcast(tensor, src=src, group=self.group)
+
+    def sum_tied(self, tensor: torch.Tensor, group) -> None:
+        """In place: sum the contiguous ``tensor`` over the first and the last stage (``group`` holds those two)."""
+        dist.all_reduce(tensor, group=group)
 
     def same_on_peer_stage(self, tensor: torch.Tensor) -> tuple[bool, list, list]:
         """Whether ``tensor`` matches the other end's copy (first <-> last stage), by three norms of each.
@@ -268,14 +215,10 @@ class PipelineComm:
                     break
                 name, shape, dtype = meta[0]
                 tensor = torch.empty(shape, dtype=_DTYPES[dtype], device=self.device)
-                payload = self._buffer("stream", tensor.numel() * tensor.element_size())
                 if mine:
-                    payload.copy_(item[1].contiguous().reshape(-1).view(torch.uint8))
-                dist.broadcast(payload, src=src, group=self.group)
-                tensor.reshape(-1).view(torch.uint8).copy_(payload)  # a tensor of its own: the buffer is reused
+                    tensor.copy_(item[1])
+                self._broadcast_payload(tensor, src)
                 yield name, tensor
-        # weight-sized: give it back to the caching allocator, which usually returns the same block next time
-        self._staging.pop("stream", None)
 
 
 class TiedLastStageAdapter:
@@ -333,13 +276,7 @@ def check_tied_shards(part, pp: PipelineComm, group) -> None:
 
 @torch.no_grad()
 def sum_tied_grads(part, pp: PipelineComm, group) -> None:
-    """Add the tied embedding's gradient of the first and the last stage, on both, so the two copies stay equal.
-
-    By default the two stages swap their gradients point to point (``PipelineComm.sum_with_peer_stage``). A oneCCL
-    all-reduce over the two ranks sometimes left one of them with a wrong sum (seen on the first sum in a fresh pod,
-    the other rank correct), and the copies then drift apart for the rest of training.
-    ``VERL_XPU_TORCHTITAN_PP_TIED_SUM=allreduce`` brings the all-reduce back for comparison.
-    """
+    """Add the tied embedding's gradient of the first and the last stage, on both, so the two copies stay equal."""
     grad = tied_weight(part, pp).grad
     if grad is None:
         return
@@ -347,18 +284,12 @@ def sum_tied_grads(part, pp: PipelineComm, group) -> None:
     if local.device.type != "cpu":
         # the gradient can still be in flight on another stream when the backward returns: without this, on
         # TorchTitan main, the swap read a gradient that was not final and GRPO stopped learning after one step
-        torch.xpu.synchronize()
-    if os.getenv("VERL_XPU_TORCHTITAN_PP_TIED_SUM", "p2p") == "allreduce":
-        if local.device.type != "cpu":
-            dist.barrier(group=group)
-        dist.all_reduce(local, group=group)
-        check_tied(part, pp, "gradient")
-        return
+        getattr(torch, local.device.type).synchronize()
     if local.is_contiguous():
-        pp.sum_with_peer_stage(local)
+        pp.sum_tied(local, group)
     else:
         flat = local.contiguous()
-        pp.sum_with_peer_stage(flat)
+        pp.sum_tied(flat, group)
         local.copy_(flat)
     check_tied(part, pp, "gradient")
 
@@ -366,10 +297,10 @@ def sum_tied_grads(part, pp: PipelineComm, group) -> None:
 def check_tied(part, pp: PipelineComm, what: str) -> bool:
     """Warn when the first and last stage's copies of the tied weight (or its gradient) differ.
 
-    Cheap (three norms and a 12-byte message each way), so on by default; ``VERL_XPU_TORCHTITAN_PP_TIED_CHECK=0``
+    Cheap (three norms and a 12-byte message each way), so on by default; ``VERL_TORCHTITAN_PP_TIED_CHECK=0``
     turns it off. Both stages must call it together.
     """
-    if os.getenv("VERL_XPU_TORCHTITAN_PP_TIED_CHECK", "1") == "0":
+    if os.getenv("VERL_TORCHTITAN_PP_TIED_CHECK", "1") == "0":
         return True
     weight = tied_weight(part, pp)
     tensor = weight.grad if what == "gradient" else weight
