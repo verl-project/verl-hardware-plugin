@@ -77,10 +77,27 @@ class WorkerMetadata:
 
 
 def _broadcast(pg: dist.ProcessGroup, tensor: torch.Tensor) -> None:
-    """Broadcast `tensor` from group rank 0."""
+    """Broadcast `tensor` from group rank 0.
+
+    ``wait()`` only makes the current stream of ``tensor``'s device wait for the collective; the host returns as soon
+    as the collective is enqueued.
+    """
     opts = BroadcastOptions()
     opts.rootRank = 0
     pg.broadcast([tensor], opts).wait()
+
+
+def _sync_stream(tensor: torch.Tensor) -> None:
+    """Block the host until the work queued so far on the current stream of ``tensor``'s device is done.
+
+    This is the only kind of wait the engine does during a transfer. ``torch.xpu.synchronize()`` (and
+    ``torch.xpu.empty_cache()``, which synchronizes the device too) waits for every queue on the device, including the
+    queues oneCCL keeps for its own work. A collective there only completes once every peer has joined it, so a rank
+    that waits for the whole device while a peer is not there yet blocks itself, and with it the peer: the weight sync
+    hangs after a few rounds. Waiting on the stream that the copies and the collective's completion were queued on
+    gives the same ordering guarantees for the buffers without depending on oneCCL's internal queues.
+    """
+    torch.xpu.current_stream(tensor.device).synchronize()
 
 
 # Offsets inside a bucket are rounded up to this many bytes. The receiver rebuilds a weight with
@@ -177,12 +194,14 @@ class BroadcastOperation:
             assert self.metadata is not None
             self.bucket = self.bucket[: self.metadata["length"]]
 
-        # broadcast tensor via XCCL
+        # broadcast tensor via XCCL, then wait on this thread's stream until the broadcast is done, so
+        # wait_for_complete() means the bucket can be read (receiver) or refilled (sender).
         _broadcast(self.pg, self.bucket)
+        _sync_stream(self.bucket)
 
     async def wait_for_complete(self) -> dict[str, TensorMeta]:
         """Wait for the broadcast operation to complete.
-        (This does not guarantee that the XCCL kernel has finished, only that it has been enqueued.)
+        (The XCCL broadcast has finished on this rank when this returns: the bucket can be read or refilled.)
 
         Returns:
             dict[str, TensorMeta]: The bucket meta after broadcast.
@@ -285,9 +304,12 @@ class XCCLCheckpointEngine(CheckpointEngine):
             self.rank = -1
             self.world_size = -1
 
+        # Give the buckets back to the device: verl restores vLLM's KV cache, in another process on the same card,
+        # right after finalize(), and two retained buckets may be the memory it needs. empty_cache() waits for the
+        # whole device, which is safe only here: verl calls finalize() after every rank has finished its transfer, so
+        # no collective is still waiting for a peer (see _sync_stream).
         self.send_buf = None
         self.recv_buf = None
-
         torch.xpu.empty_cache()
 
     @staticmethod
@@ -508,8 +530,8 @@ class XCCLCheckpointEngine(CheckpointEngine):
 
         # In the case of multi senders, the broadcast and all-gather kernels must
         # be queued in a deterministic order, otherwise the XCCL kernel may deadlock.
-        # Moreover the wait_for_complete() function only waits for the XCCL kernel to be enqueued,
-        # not for the kernel to finish.
+        # wait_for_complete() returns once the broadcast has finished on this rank (a wait on this rank's stream,
+        # never on the whole device), so a bucket is only refilled after XCCL has read it.
         pipelined = self.num_senders == 1
 
         start_time = time.time()
@@ -519,7 +541,8 @@ class XCCLCheckpointEngine(CheckpointEngine):
             # fill the tensor bucket
             start, flush = _place(offset, tensor_meta.chunk_size, self.bucket_size)
             if flush:
-                torch.xpu.synchronize()
+                # the chunk copies into send_buf are queued on this thread's stream
+                _sync_stream(send_buf)
 
                 # wait previous broadcast op finish
                 if pipelined and broadcast_op is not None:
@@ -552,7 +575,7 @@ class XCCLCheckpointEngine(CheckpointEngine):
                 await broadcast_op.wait_for_complete()
 
         # broadcast last bucket
-        torch.xpu.synchronize()
+        _sync_stream(send_buf)
         if pipelined and broadcast_op is not None:
             await broadcast_op.wait_for_complete()
 
@@ -564,12 +587,9 @@ class XCCLCheckpointEngine(CheckpointEngine):
             socket=self.socket,
             topic=self.topic,
         )
+        # wait_for_complete() returns once the broadcast has finished, so finalize() cannot free a buffer the
+        # kernel still reads. The previous bucket was awaited above (pipelined) or after every chunk (multi sender).
         await broadcast_op.wait_for_complete()
-
-        # the wait_for_complete() function just waits for the XCCL kernel to be enqueued,
-        # not for the kernel to finish, hence we need to synchronize to make sure the
-        # buffer does not get freed before the kernel finishes.
-        torch.xpu.synchronize()
 
         logger.info(f"Rank {self.rank} send weights done, time cost: {time.time() - start_time:.2f}s")
 
@@ -598,7 +618,7 @@ class XCCLCheckpointEngine(CheckpointEngine):
         _broadcast(self.pg, self.recv_buf[:offset])
 
         # wait for the enqueued XCCL kernels, so finalize() cannot free the buffer under them
-        torch.xpu.synchronize()
+        _sync_stream(self.recv_buf)
 
         logger.info(f"Rank {self.rank} relay weights done, time cost: {time.time() - start_time:.2f}s")
 
@@ -636,14 +656,10 @@ class XCCLCheckpointEngine(CheckpointEngine):
             socket=self.socket,
             topic=self.topic,
         )
+        # returns once the broadcast into recv_buf has finished, so the tensors can be yielded
         metadata = await broadcast_op.wait_for_complete()
         total_bytes += metadata["length"]
         total_params += len(metadata["bucket_meta"])
-
-        # wait for the XCCL broadcast kernel to finish before we yield the tensors
-        # otherwise if the buffer is clone using a non-blocking copy, it may
-        # lead to data corruption
-        torch.xpu.synchronize()
 
         # swap send_buf and recv_buf
         send_buf, recv_buf = recv_buf, send_buf
@@ -668,8 +684,9 @@ class XCCLCheckpointEngine(CheckpointEngine):
             total_bytes += metadata["length"]
             total_params += len(metadata["bucket_meta"])
 
-            # 4. swap send_buf and recv_buf
-            torch.xpu.synchronize()  # sync non-blocking copy
+            # 4. swap send_buf and recv_buf: the consumer may have copied out of send_buf with non_blocking=True on
+            # this thread's stream, and send_buf is the next broadcast's target
+            _sync_stream(send_buf)
             send_buf, recv_buf = recv_buf, send_buf
 
         # yield tensor from send_buf
