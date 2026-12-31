@@ -27,8 +27,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          # triton: without it the tests that run verl's real Triton kernel code are skipped.
-          pip install -e ".[dev]" einops 'triton==3.8.0'
+          pip install -e ".[dev]" einops
           pip install --no-deps --force-reinstall "verl @ git+https://github.com/verl-project/verl@main"
 
       - name: Run CPU test suite

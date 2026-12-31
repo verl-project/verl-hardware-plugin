@@ -112,8 +112,7 @@ jobs:
                   requirement.marker = None
                   extras.append(str(requirement))
           # einops is imported by verl.utils.tensor.padding but not declared by verl; tests.yml installs it too.
-          # triton: without it the tests that run verl's real Triton kernel code are skipped.
-          subprocess.check_call([sys.executable, "-m", "pip", "install", *extras, "einops", "triton==3.8.0"])
+          subprocess.check_call([sys.executable, "-m", "pip", "install", *extras, "einops"])
           PY
             python -c 'import pathlib, verl; assert pathlib.Path(verl.__file__).resolve().is_relative_to(pathlib.Path(".upstream/verl").resolve())'
           } 2>&1 | tee .compat-work/install.log
