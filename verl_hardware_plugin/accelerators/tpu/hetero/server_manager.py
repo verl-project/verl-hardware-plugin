@@ -41,9 +41,13 @@ def hetero_sampler_config(config: DictConfig) -> HeteroSamplerConfig:
 
 
 def ensure_rollout_nnodes(config: DictConfig) -> None:
-    """verl asserts ``rollout.nnodes > 0`` for a standalone rollout; each sampler kind sets its own size."""
+    """verl asserts ``rollout.nnodes > 0`` (and ``n_gpus_per_node > 0`` in ``separate_async``) for a standalone
+    rollout; each sampler kind sets its own size."""
     with open_dict(config):
         config.actor_rollout_ref.rollout.nnodes = max(1, config.actor_rollout_ref.rollout.get("nnodes", 0) or 0)
+        config.actor_rollout_ref.rollout.n_gpus_per_node = max(
+            1, config.actor_rollout_ref.rollout.get("n_gpus_per_node", 0) or 0
+        )
 
 
 def sampler_rollout_config(rollout_config: DictConfig, spec: SamplerSpec) -> DictConfig:
@@ -62,7 +66,7 @@ def sampler_rollout_config(rollout_config: DictConfig, spec: SamplerSpec) -> Dic
 class HeteroLLMServerManager(LLMServerManager):
     def __init__(self, config: DictConfig, samplers: HeteroSamplerConfig, **kwargs):
         if samplers.tpu.num_replicas + samplers.gpu.num_replicas <= 0:
-            raise ValueError("hetero_sync needs at least one sampler: set hetero.tpu.num_replicas or hetero.gpu.*")
+            raise ValueError("hetero mode needs at least one sampler: set hetero.tpu.num_replicas or hetero.gpu.*")
         self.samplers = samplers
         # Replica classes are chosen per kind in _initialize_llm_servers.
         self.rollout_replica_class = None
@@ -99,7 +103,7 @@ class HeteroLLMServerManager(LLMServerManager):
         self.server_addresses = [address for address, _ in endpoints]
         self.server_handles = [handle for _, handle in endpoints]
         if self.rollout_config.get("prometheus", {}).get("enable", False):
-            logger.warning("hetero_sync does not register its rollout servers with Prometheus")
+            logger.warning("hetero mode does not register its rollout servers with Prometheus")
         logger.info(
             "hetero rollout servers: %s",
             [(r.sampler_kind, r.replica_rank) for r in replicas] + [("addresses", self.server_addresses)],

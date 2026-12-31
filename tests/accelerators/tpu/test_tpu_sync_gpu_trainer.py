@@ -79,7 +79,9 @@ def test_cuda_trainer_syncs_over_host_staging(cuda_trainer, worker_ext, caplog, 
         return dict(weights["current"])
 
     events: list[str] = []
-    manager, _ = _make_manager(engines, weights_for_rank, samplers, events, verify_parity=True, receive_into_vllm=False)
+    manager, _ = _make_manager(
+        engines, weights_for_rank, samplers, events, verify_parity=True, receive_into_vllm=False, return_after_d2h=False
+    )
 
     for step in (1, 2):
         weights["current"] = _trainer_weights(seed=step)
@@ -102,6 +104,43 @@ def test_cuda_trainer_syncs_over_host_staging(cuda_trainer, worker_ext, caplog, 
     for rank in range(trainer_ranks):
         assert TpuSyncId("trainer", str(rank), "weights") in cuda_trainer.registrations
     assert "release_sync_buffers" not in events
+
+
+def test_cuda_trainer_returns_after_d2h_and_pipelines_in_background(cuda_trainer, worker_ext, caplog):  # noqa: F811
+    trainer_ranks = tp = 2
+    weights = {"current": _trainer_weights(seed=0)}
+    engines = [_trainer_engine(rank, verify_parity=True, receive_into_vllm=False) for rank in range(trainer_ranks)]
+    models = [_FakeVllmModel(tp) for _ in range(tp)]
+    samplers = [_make_sampler(worker_ext, rank, tp, model) for rank, model in enumerate(models)]
+    events: list[str] = []
+    manager, _ = _make_manager(
+        engines,
+        lambda rank: _LocalShardWeights(weights["current"], rank, trainer_ranks),
+        samplers,
+        events,
+        verify_parity=True,
+        receive_into_vllm=False,
+    )
+
+    # Step 0 blocks until the first transfer caches the plan.
+    m0 = asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=0))
+    assert "tpu-sync/returned_after_d2h" not in m0
+    assert "timing_s/tpu-sync/total_sync" in m0
+    for rank, model in enumerate(models):
+        _assert_state(model, _expected_vllm_state(weights["current"], rank, tp))
+
+    # Step 1+ returns immediately after CUDA D2H staging and finishes H2H + install in the background.
+    weights["current"] = _trainer_weights(seed=1)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=tpu_sync_engine.__name__):
+        m1 = asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=1))
+        assert m1["tpu-sync/returned_after_d2h"] == 1.0
+        assert "timing_s/tpu-sync/trainer_d2h" in m1
+        bg_metrics = asyncio.run(tpu_sync_engine.wait_for_tpu_sync_update(manager))
+    assert "timing_s/tpu-sync/total_sync" in bg_metrics
+    assert f"TPU-SYNC PARITY VERIFIED | Step 1" in caplog.text
+    for rank, model in enumerate(models):
+        _assert_state(model, _expected_vllm_state(weights["current"], rank, tp))
 
 
 def test_cuda_trainer_and_tpu_trainer_ranks_cannot_mix(cuda_trainer, worker_ext, monkeypatch):  # noqa: F811

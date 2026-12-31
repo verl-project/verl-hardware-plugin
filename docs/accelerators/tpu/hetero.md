@@ -1,10 +1,12 @@
 # GPU Trainer with TPU (and GPU) Samplers
 
-`trainer.v1.trainer_mode=hetero_sync` runs on-policy PPO / GRPO with a GPU (CUDA, FSDP2) trainer and dedicated
-rollout samplers on TPU, optionally next to GPU samplers. Every step the samplers generate, the trainer updates, and a
-blocking weight sync installs the new weights on every sampler. The code is in
-`verl_hardware_plugin/accelerators/tpu/hetero/`, plus the CUDA trainer side of `tpu-sync` in
-`weight_sync/gpu_trainer.py`.
+`trainer.v1.trainer_mode=hetero_sync` (on-policy sync) and `trainer.v1.trainer_mode=hetero_async` (async, overlapping
+GPU training steps with TPU/GPU rollout generation via `trainer.v1.separate_async.parameter_sync_step`) run PPO / GRPO
+with a GPU (CUDA, FSDP2) trainer and dedicated rollout samplers on TPU, optionally next to GPU samplers. With
+`hetero_async` and `tpu-sync` (`return_after_d2h=True`, the default), step 1+ weight syncs return as soon as the CUDA
+trainer stages its weights into pinned host memory, overlapping the H2H transfer and TPU rollout install with the next
+GPU training step. The code is in `verl_hardware_plugin/accelerators/tpu/hetero/`, plus the CUDA trainer side of
+`tpu-sync` in `weight_sync/gpu_trainer.py`.
 
 | Samplers | Weight sync (`actor_rollout_ref.rollout.checkpoint_engine.backend`) |
 |---|---|
@@ -58,10 +60,11 @@ ray start --address=<head-ip>:6379 --num-cpus=0
 
 Recipes for Qwen3-0.6B GRPO on GSM8K (`scripts/accelerators/tpu/`; the header of each has its `ray job submit` line):
 
-| Recipe | Samplers | Weight sync |
-|---|---|---|
-| `run_qwen3_0p6b_gsm8k_gpu_trainer_tpu_sampler.sh` | 2 TPU replicas | `tpu-sync` |
-| `run_qwen3_0p6b_gsm8k_gpu_trainer_tpu_gpu_samplers.sh` | 1 TPU + 1 GPU replica (`TPU_REPLICAS=0 GPU_REPLICAS=2`: GPU-only baseline) | `ray-plasma-store` |
+| Recipe | Mode | Samplers | Weight sync |
+|---|---|---|---|
+| `run_qwen3_0p6b_gsm8k_gpu_trainer_tpu_sampler.sh` | `hetero_sync` | 2 TPU replicas | `tpu-sync` |
+| `run_qwen3_0p6b_gsm8k_gpu_trainer_tpu_gpu_samplers.sh` | `hetero_sync` | 1 TPU + 1 GPU replica (`TPU_REPLICAS=0 GPU_REPLICAS=2`: GPU-only baseline) | `ray-plasma-store` |
+| `run_qwen3_0p6b_gsm8k_hetero_async.sh` | `hetero_async` | 2 TPU replicas (or mixed TPU + GPU) | `tpu-sync` (non-blocking `return_after_d2h`) or `ray-plasma-store` |
 
 In general, submit from the head, with the plugin enabled and the CUDA platform:
 
