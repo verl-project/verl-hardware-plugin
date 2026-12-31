@@ -23,6 +23,9 @@ Also on the XPU path, the backward accumulates dHidden in fp32 across vocabulary
 gates that on `hidden.is_cuda`; see `_accumulate_dhidden_in_fp32`). It logs WARNING if verl's code changed so that
 this can no longer be applied. Switch only this part off with `VERL_XPU_FUSED_LOGPROB_FP32_DHIDDEN=0`.
 
+Also on the XPU path, bf16/fp16 `hidden` and `weight` whose address is not 4-byte aligned are copied before the
+kernels run (see `_align_inputs`).
+
 Gates (all must hold, otherwise this is a no-op):
 - `VERL_XPU_FUSED_LOGPROB_DISPATCH_PATCH` is not "0";
 - torch.xpu is available.
@@ -191,7 +194,37 @@ def _prepare_xpu_kernels(kernels) -> None:
     _accumulate_dhidden_in_fp32(kernels)
 
 
+def _aligned(tensor):
+    """`tensor`, or a copy of it if it is 16-bit XPU data at an address that is not 4-byte aligned."""
+    if tensor.device.type == "xpu" and tensor.element_size() == 2 and tensor.data_ptr() % 4:
+        return tensor.clone()
+    return tensor
+
+
+def _align_inputs(mod) -> None:
+    """Give verl's fused forward and backward 4-byte aligned `hidden` and `weight`.
+
+    A bf16/fp16 view at an odd element offset is not 4-byte aligned. Intel 2D block loads (the tensor-descriptor path)
+    and PyTorch's XPU matmul (used by the backward) then return wrong values without an error: seen on a B60 with
+    torch 2.15 and Triton 3.9. The forward saves the tensors it uses for the backward, so one copy covers both.
+    """
+    function = getattr(mod, "LinearCrossEntropy", None)
+    if function is None:
+        logger.warning(
+            "fused_logprob_dispatch_patch: verl's LinearCrossEntropy not found; bf16/fp16 inputs that are not 4-byte "
+            "aligned may give wrong results on XPU"
+        )
+        return
+    original = function.forward
+
+    def forward(ctx, hidden, weight, *args, **kwargs):
+        return original(ctx, _aligned(hidden), _aligned(weight), *args, **kwargs)
+
+    function.forward = staticmethod(forward)
+
+
 def _patch_dispatcher(mod) -> None:
+    _align_inputs(mod)
     original = getattr(mod, _DISPATCH_FUNCTION)
     try:
         _prepare_xpu_kernels(original("xpu"))

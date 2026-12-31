@@ -5,9 +5,9 @@
 
 Why this is needed: verl's `triton` fused-kernel backend (`verl.workers.kernel.linear_cross_entropy.triton.lce_cuda`)
 loads its matrix tiles with plain pointer arithmetic. Intel's Triton does not lower that style to 2D block
-loads, so on a B60 the stock kernel runs about 1.3-1.5 s for 4096 tokens forward + backward
-against about 0.12 s for a chunked vendor-GEMM version. The same kernel file already contains a
-second code path built on tensor descriptors (`USE_TMA`), but it is enabled only for CUDA
+loads, so on a B60 the stock kernel takes about 0.44 s for 4096 tokens forward + backward (verl main of 2026-12-31;
+1.3-1.5 s before verl#9416) against about 0.12 s for a chunked vendor-GEMM version. The same kernel file already
+contains a second code path built on tensor descriptors (`USE_TMA`), but it is enabled only for CUDA
 devices of compute capability >= 9. With Triton >= 3.9 the Intel backend compiles tensor
 descriptors to 2D block loads and reaches vendor-GEMM speed (93.7 vs 93.0 TFLOPS on B60).
 On Triton 3.8 the same path is about 13x slower than block pointers, so it must stay off there.

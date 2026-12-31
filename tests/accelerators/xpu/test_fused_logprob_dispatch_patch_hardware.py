@@ -9,7 +9,8 @@
 - softcap kernels load and are accurate (they fail with `ZE_RESULT_ERROR_INVALID_MODULE_UNLINKED` without the
   libdevice swap);
 - dHidden accumulated across several `_Split_Dlogits_N` vocabulary chunks is as accurate as dW, which has no
-  cross-chunk accumulation, and more accurate than verl's unpatched backward.
+  cross-chunk accumulation, and more accurate than verl's unpatched backward;
+- results do not depend on the address of `hidden` and `weight`.
 
 Skipped unless an XPU and verl's fused kernels are present, so the CPU CI run is unaffected.
 """
@@ -98,3 +99,18 @@ def test_multi_chunk_dhidden_is_as_accurate_as_dweight(kernels, monkeypatch):
     monkeypatch.setattr(kernels, "efficient_entropy_backward", original)
     _, dh_unpatched, _ = _run(*inputs)
     assert dh_err < _rel(dh_unpatched, dh_ref), "the patched backward should beat verl's per-chunk bf16 rounding"
+
+
+@pytest.mark.parametrize("hidden_offset, weight_offset", [(1, 0), (0, 1), (1, 1), (2, 2)])
+def test_result_does_not_depend_on_input_alignment(kernels, hidden_offset, weight_offset):
+    """An odd element offset gives a bf16 address that is not 4-byte aligned; Intel block loads misread it."""
+
+    def at_offset(tensor, offset):
+        buffer = torch.empty(tensor.numel() + offset, device="xpu", dtype=tensor.dtype)
+        return buffer[offset:].view_as(tensor).copy_(tensor)
+
+    hidden, weight, *rest = _inputs(seed=2)
+    expected = _run(hidden, weight, *rest)
+    actual = _run(at_offset(hidden, hidden_offset), at_offset(weight, weight_offset), *rest)
+    for name, got, want in zip(("log-prob", "dHidden", "dWeight"), actual, expected, strict=True):
+        assert _rel(got, want) < 1e-3, f"{name} changes with the input address"

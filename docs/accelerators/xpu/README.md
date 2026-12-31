@@ -61,9 +61,9 @@ docs/accelerators/xpu/
 ## Fused log-prob kernels (`actor_rollout_ref.model.use_fused_kernels`, `impl_backend: triton`)
 
 verl's fused Triton lm_head + log-prob/entropy kernel loads tiles with pointer arithmetic, which Intel's Triton does not
-lower to 2D block loads. On a B60 the stock kernel needs about 1.3-1.5 s for 4096 tokens (forward + backward); the plugin
-patch `fused_logprob_patch` brings it to about 0.12 s by enabling verl's own tensor-descriptor path and a tile measured
-on B60. It applies only when all of these hold; otherwise verl's kernels run unchanged:
+lower to 2D block loads. On a B60 the stock kernel needs about 0.44 s for 4096 tokens (forward + backward, hidden size
+1536, verl main of 2026-12-31); the plugin patch `fused_logprob_patch` brings it to about 0.12 s by enabling verl's own
+tensor-descriptor path and a tile measured on B60. It applies only when all of these hold; otherwise verl's kernels run unchanged:
 
 - Triton >= 3.9 with `tl.make_tensor_descriptor` (ships with torch 2.15 XPU wheels; torch 2.14 has Triton 3.8, where the
   tensor-descriptor path is 13x slower, so the patch stays off);
@@ -92,6 +92,10 @@ verl enables that only when `hidden.is_cuda`, so on XPU dHidden was rounded to b
 chunk (16 chunks at vocab 151936: 0.73% vs 0.23% error against fp64 on B60, no measurable time cost). The patch logs a WARNING
 if verl's code changed so this can no longer be applied; `VERL_XPU_FUSED_LOGPROB_FP32_DHIDDEN=0` switches only this
 part off.
+
+It also copies `hidden` or `weight` before the kernels run when it is bf16/fp16 and its address is not 4-byte aligned (a
+view at an odd element offset). Tensor-descriptor loads and PyTorch's XPU matmul return wrong values for such data
+without an error (seen on B60, torch 2.15, Triton 3.9). Tensors at an aligned address are not copied.
 
 ## Docker
 
