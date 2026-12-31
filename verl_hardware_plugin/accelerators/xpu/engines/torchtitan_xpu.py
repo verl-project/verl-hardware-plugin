@@ -30,6 +30,8 @@ import os
 from verl.workers.engine.base import EngineRegistry
 from verl.workers.engine.torchtitan.transformer_impl import TorchTitanEngineWithLMHead
 
+from ._fsdp2_common import force_sum_reduction_on_all_fsdp_modules
+
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
@@ -38,22 +40,6 @@ _CUDA_ONLY_ATTN_TYPES = {
     "varlen": "uses FA2/FA3, which Intel XPU does not have; use attn_type=flex",
     "flex_flash": "needs Hopper/Blackwell (CUDA capability >= 9.0); use attn_type=flex",
 }
-
-
-def _force_sum_reduction_on_all_fsdp_modules(model_parts) -> int:
-    """Enable force-sum reduction on every FSDP2 module of every model part.
-
-    ``fully_shard`` wraps each transformer block and the root separately, and each wrapper has its own
-    communication group that defaults to ``ReduceOp.AVG``, so all of them need the setting. Returns the
-    number of modules changed.
-    """
-    count = 0
-    for part in model_parts:
-        for module in part.modules():
-            if hasattr(module, "set_force_sum_reduction_for_comms"):
-                module.set_force_sum_reduction_for_comms(True)
-                count += 1
-    return count
 
 
 def _align_qkv_dtype_pre_hook(module, args, kwargs):
@@ -91,7 +77,7 @@ class TorchTitanXPUEngineWithLMHead(TorchTitanEngineWithLMHead):
         """Build the model with TorchTitan, then force sum-based gradient reduction on every FSDP2 module."""
         super().initialize()
         parts = self.module if isinstance(self.module, (list, tuple)) else [self.module]
-        count = _force_sum_reduction_on_all_fsdp_modules(parts)
+        count = force_sum_reduction_on_all_fsdp_modules(parts)
         logger.info("Enabled force_sum_reduction_for_comms on %d FSDP module(s) for XPU", count)
         hooked = _register_qkv_dtype_hooks(parts)
         logger.info("Registered the q/k/v dtype alignment hook on %d FlexAttention module(s)", hooked)

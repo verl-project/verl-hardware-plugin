@@ -3,8 +3,8 @@
 
 """TorchTitan >= 0.4 engine for Intel XPU: the shared engine (``torchtitan_v04``) plus what XPU needs.
 
-Everything Intel specific is here or in ``torchtitan_xpu_v04_workarounds``. Import fails on TorchTitan 0.3.x on
-purpose; that is the signal for ``torchtitan_xpu.py`` (the 0.3 engine) to be the one that registers.
+Everything Intel specific is here, in ``torchtitan_xpu_v04_workarounds`` or in ``_fsdp2_common``. Import fails on
+TorchTitan 0.3.x on purpose; that is the signal for ``torchtitan_xpu.py`` (the 0.3 engine) to be the one that registers.
 
 Use flex attention on torch 2.15. Varlen needs the XPU varlen kernel, which the torch 2.17 nightly has (it matches
 Hugging Face there) and torch 2.15 does not.
@@ -16,6 +16,7 @@ import os
 from verl.workers.engine.base import EngineRegistry
 
 from . import torchtitan_xpu_v04_workarounds as workarounds
+from ._fsdp2_common import force_sum_reduction_on_all_fsdp_modules
 from .torchtitan_v04.engine import TorchTitanV04Engine
 
 logger = logging.getLogger(__name__)
@@ -42,7 +43,7 @@ class TorchTitanXPUV04EngineWithLMHead(TorchTitanV04Engine):
         workarounds.maybe_disable_flex_autotune()
 
     def _after_parallelize(self, model_parts) -> None:
-        n_fsdp = workarounds.force_sum_reduction_on_all_fsdp_modules(model_parts)
+        n_fsdp = force_sum_reduction_on_all_fsdp_modules(model_parts)
         n_attn = workarounds.register_qkv_dtype_hooks(model_parts)
         logger.info("XPU: SUM reduction on %d FSDP module(s), q/k/v dtype hook on %d attention(s)", n_fsdp, n_attn)
 

@@ -62,11 +62,12 @@ def test_xpu_layer_calls_every_workaround(monkeypatch):
     for name in (
         "disable_per_edge_p2p",
         "maybe_disable_flex_autotune",
-        "force_sum_reduction_on_all_fsdp_modules",
         "register_qkv_dtype_hooks",
         "single_divide_on_all_fsdp_modules",
     ):
         monkeypatch.setattr(workarounds, name, lambda *a, _name=name: calls.append(_name) or 0)
+    name = "force_sum_reduction_on_all_fsdp_modules"  # shared with the other XPU engines
+    monkeypatch.setattr(xpu_mod, name, lambda *a: calls.append(name) or 0)
     engine = object.__new__(xpu_mod.TorchTitanXPUV04EngineWithLMHead)
     engine.engine_config = SimpleNamespace(
         attn_type="flex", pipeline_parallel_size=2, data_parallel_shard_size=2, data_parallel_replicate_size=1

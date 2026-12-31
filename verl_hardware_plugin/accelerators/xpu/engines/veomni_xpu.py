@@ -6,7 +6,7 @@
 verl-core registers its VeOmni engine for ``device=["cuda", "npu"]`` only, so on
 XPU ``EngineRegistry.get_engine_cls(model_type, "veomni")`` finds nothing. These
 subclasses register the same engine under ``(xpu, intel)`` and add the same
-oneCCL workaround the XPU FSDP engine applies (see ``fsdp_xpu.py``): VeOmni's
+oneCCL workaround the XPU FSDP engine applies (see ``_fsdp2_common.py``): VeOmni's
 FSDP2 wrappers also default to ReduceOp.AVG, which oneCCL can abort on, so
 force SUM + manual division on every FSDP2 module after initialization.
 
@@ -29,7 +29,7 @@ except ModuleNotFoundError:
 from verl.workers.engine.base import EngineRegistry  # noqa: E402
 from verl.workers.engine.veomni.transformer_impl import VeOmniEngineWithLMHead, VeOmniEngineWithValueHead  # noqa: E402
 
-from .fsdp_xpu import _force_sum_reduction_on_all_fsdp_modules  # noqa: E402
+from ._fsdp2_common import force_sum_reduction_on_all_fsdp_modules  # noqa: E402
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -110,7 +110,7 @@ class VeOmniXPUEngineWithLMHead(VeOmniEngineWithLMHead):
 
     def initialize(self):
         super().initialize()
-        _force_sum_reduction_on_all_fsdp_modules(self.module)
+        force_sum_reduction_on_all_fsdp_modules([self.module])
 
 
 @EngineRegistry.register(model_type="value_model", backend=["veomni"], device="xpu", vendor="intel")
@@ -119,4 +119,4 @@ class VeOmniXPUEngineWithValueHead(VeOmniEngineWithValueHead):
 
     def initialize(self):
         super().initialize()
-        _force_sum_reduction_on_all_fsdp_modules(self.module)
+        force_sum_reduction_on_all_fsdp_modules([self.module])

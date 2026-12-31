@@ -41,13 +41,17 @@ that XPU does not support yet.
 
 To remove one: delete its function here and its call in `torchtitan_xpu_v04.py`.
 
+The `ReduceOp.AVG` workaround is not in this file. The FSDP, VeOmni and both TorchTitan engines use PyTorch FSDP2 and
+share one copy, `force_sum_reduction_on_all_fsdp_modules` in `engines/_fsdp2_common.py`. oneCCL does not plan to support
+AVG on its scheduler path, so delete it only when no supported setup reaches that path (multi-node runs with
+`CCL_ENABLE_SYCL_KERNELS=0` do today).
+
 | Function | Bug | Delete when |
 |----------|-----|-------------|
-| `force_sum_reduction_on_all_fsdp_modules` | oneCCL aborts on `ReduceOp.AVG` | oneCCL supports AVG |
 | `single_divide_on_all_fsdp_modules`, `single_divide_on_singleton_groups` | FSDP2 divides a one-rank group's gradient twice when SUM is forced | torch has pytorch#203693 |
 | `register_qkv_dtype_hooks` | q/k dtype differs from v in flex attention; seen with the 0.3 engine only, a safeguard here | q/k/v are confirmed equal on every supported TorchTitan 0.4+ (they are on main) |
 | `maybe_disable_flex_autotune` | flex max-autotune makes the first step take many minutes; cause not investigated | the autotune is fast enough |
-| `disable_per_edge_p2p` | XCCL cannot split per-edge pipeline groups | XCCL can |
+| `disable_per_edge_p2p` | XCCL cannot split per-edge pipeline groups before torch 2.17 | TorchTitan v0.4.0 is dropped (main has torchtitan#5750) |
 | `XPUPipelineComm` staging buffers | oneCCL IPC imports of fresh tensors grow device memory every step | the IPC cache growth is fixed |
 | `XPUPipelineComm.sum_tied` | a oneCCL all-reduce sometimes left one stage with a wrong sum | the all-reduce is fixed |
 

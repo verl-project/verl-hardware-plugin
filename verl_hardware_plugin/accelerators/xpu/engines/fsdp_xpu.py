@@ -57,31 +57,10 @@ from verl.workers.engine.base import EngineRegistry
 from verl.workers.engine.fsdp import FSDPEngineWithLMHead
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithValueHead
 
+from ._fsdp2_common import force_sum_reduction_on_all_fsdp_modules
+
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
-
-
-def _force_sum_reduction_on_all_fsdp_modules(root) -> None:
-    """Apply set_force_sum_reduction_for_comms(True) to root and every nested
-    FSDP2-wrapped submodule, not just the root.
-
-    fully_shard() wraps the transformer layers individually as well as the
-    root model (verl/utils/fsdp_utils.py::apply_fsdp2), so each of those
-    per-layer wrappers has its own communication group that also defaults to
-    ReduceOp.AVG. Only fixing the root leaves per-layer gradient sync using
-    AVG, which is subject to oneCCL's unreliable AVG path selection (see
-    module docstring) instead of the guaranteed-correct SUM+divide path.
-    """
-    if hasattr(root, "set_force_sum_reduction_for_comms"):
-        root.set_force_sum_reduction_for_comms(True)
-    count = 1
-    for submodule in root.modules():
-        if submodule is root:
-            continue
-        if hasattr(submodule, "set_force_sum_reduction_for_comms"):
-            submodule.set_force_sum_reduction_for_comms(True)
-            count += 1
-    logger.info("Enabled force_sum_reduction_for_comms on %d FSDP module(s) for XPU", count)
 
 
 @EngineRegistry.register(model_type="language_model", backend=["fsdp", "fsdp2"], device="xpu", vendor="intel")
@@ -114,7 +93,8 @@ class FSDPXPUEngineWithLMHead(FSDPEngineWithLMHead):
         super().initialize()
         # oneCCL's AVG path selection isn't capability-aware and can abort;
         # force sum-based reduction instead (see module docstring)
-        _force_sum_reduction_on_all_fsdp_modules(self.module)
+        count = force_sum_reduction_on_all_fsdp_modules([self.module])
+        logger.info("Enabled force_sum_reduction_for_comms on %d FSDP module(s) for XPU", count)
 
 
 @EngineRegistry.register(model_type="value_model", backend=["fsdp", "fsdp2"], device="xpu", vendor="intel")
@@ -138,4 +118,5 @@ class FSDPXPUEngineWithValueHead(FSDPEngineWithValueHead):
     def initialize(self):
         """Initialize the FSDP value model, then apply xccl workaround."""
         super().initialize()
-        _force_sum_reduction_on_all_fsdp_modules(self.module)
+        count = force_sum_reduction_on_all_fsdp_modules([self.module])
+        logger.info("Enabled force_sum_reduction_for_comms on %d FSDP module(s) for XPU", count)

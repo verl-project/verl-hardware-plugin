@@ -5,14 +5,15 @@
 
 Everything here exists only because of a problem outside this plugin; each function says when it can be deleted.
 The shared engine is in ``torchtitan_v04`` and does not import this file; ``torchtitan_xpu_v04`` calls it.
+The oneCCL ``ReduceOp.AVG`` workaround is in ``_fsdp2_common``, because the FSDP and VeOmni engines need it too.
 
-- ``force_sum_reduction_on_all_fsdp_modules``: oneCCL aborts on ``ReduceOp.AVG``. Delete when oneCCL supports AVG.
 - ``single_divide_on_singleton_groups``: FSDP2 divides a one-rank group's gradient twice when SUM is forced. Delete
   when torch has pytorch#203693.
 - ``register_qkv_dtype_hooks``: casts q/k to v's dtype for flex attention. Needed by the 0.3 engine (autocast leaves
   Qwen3 q/k in fp32); with TorchTitan main q/k/v already arrive in bf16, so here it is only a safeguard.
 - ``maybe_disable_flex_autotune``: max-autotune makes the first step take many minutes. Cause not investigated.
-- ``disable_per_edge_p2p``: XCCL cannot split per-edge pipeline groups. Delete when it can.
+- ``disable_per_edge_p2p``: XCCL cannot split per-edge pipeline groups before torch 2.17. TorchTitan main already
+  avoids them on XCCL (torchtitan#5750). Delete when TorchTitan v0.4.0 is no longer supported.
 - ``XPUPipelineComm`` staging buffers: fresh tensors make oneCCL's IPC imports grow device memory every step. Delete
   when that is fixed.
 - ``XPUPipelineComm.sum_tied``: a oneCCL all-reduce sometimes left one stage with a wrong sum. Delete when fixed.
@@ -29,20 +30,6 @@ from .torchtitan_v04.pipeline import PipelineComm
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
-
-
-def force_sum_reduction_on_all_fsdp_modules(model_parts) -> int:
-    """oneCCL aborts on ReduceOp.AVG: force sum-based gradient reduction on every FSDP2 module.
-
-    REMOVE WHEN: oneCCL supports AVG (and then `single_divide_on_singleton_groups` goes too).
-    """
-    count = 0
-    for part in model_parts:
-        for module in part.modules():
-            if hasattr(module, "set_force_sum_reduction_for_comms"):
-                module.set_force_sum_reduction_for_comms(True)
-                count += 1
-    return count
 
 
 def _align_qkv_dtype_pre_hook(module, args, kwargs):
@@ -120,7 +107,7 @@ def single_divide_on_all_fsdp_modules(model_parts) -> int:
 
 
 def disable_per_edge_p2p() -> None:
-    """XCCL cannot split per-edge pipeline groups (TorchTitan #5750 gates this on main)."""
+    """XCCL cannot split per-edge pipeline groups; needed for TorchTitan v0.4.0 only (#5750 handles it on main)."""
     try:
         from torch.distributed.distributed_c10d import _config as dist_config
     except ImportError:

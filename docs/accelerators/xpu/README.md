@@ -169,7 +169,7 @@ is fixed.
 
 | Workaround | Bug it avoids | Owner | Delete when |
 |------------|---------------|-------|-------------|
-| FSDP2 reductions use SUM (`set_force_sum_reduction_for_comms`) | oneCCL aborts on `ReduceOp.AVG` | oneCCL | oneCCL supports AVG |
+| FSDP2 reductions use SUM (`set_force_sum_reduction_for_comms`) | oneCCL has no `ReduceOp.AVG` on its scheduler path: it raises or returns wrong values | oneCCL (no fix planned on that path) | no supported setup uses that path (multi-node with `CCL_ENABLE_SYCL_KERNELS=0` does today) |
 | One-rank FSDP groups divide the gradient once | FSDP2 divides a one-rank group's gradient twice when SUM is forced (torch 2.15), which halves expert gradients when `expert_parallel_size` equals the data-parallel size | PyTorch FSDP2 (fixed in PyTorch `main` by pytorch#203693) | torch includes that fix; the workaround is then a no-op |
 | Qwen3 q/k are cast to v's dtype before flex attention | autocast leaves q/k in fp32 in the 0.3 engine; with TorchTitan main q/k/v already arrive in bf16 and the cast does nothing | verl's 0.3 engine | the 0.3 engine is dropped |
 | `VERL_XPU_TORCHTITAN_FLEX_AUTOTUNE=0` | the flex kernel compiles with max-autotune and the first step takes many minutes | not investigated | not investigated |
